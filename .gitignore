@@ -1,0 +1,13 @@
+# Build & dependency artifacts (stored on Z:)
+out/
+build/
+deps/
+*.user
+*.aps
+*.pch
+*.ilk
+*.pdb
+*.VC.db
+*.VC.opendb
+.vs/
+.vscode/

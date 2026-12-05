@@ -1,0 +1,93 @@
+#pragma once
+
+#include "ugnx/assembly/assembly_doc.h"
+#include "ugnx/drafting/drawing_sheet.h"
+#include "ugnx/feature/part_document.h"
+#include "ugnx/ui/horizon_theme.h"
+#include <QWidget>
+#include <optional>
+
+namespace ugnx::ui {
+
+enum class DraftingInteractiveMode {
+    SelectAndMoveView,
+    PlaceBaseView,
+    PlaceProjectedView,
+    PlaceSectionViewAA,
+    PlaceDetailView,
+    AddSmartDimension,
+    AddDiameterDimension,
+    AddRadiusDimension,
+    AddGdtFrame,
+    AddSurfaceRoughness,
+    AddLeaderNote,
+    AddBalloon,
+};
+
+// Dedicated Interactive 2D Paper-Space Engineering Drawing Workbench Canvas
+class DraftingCanvas : public QWidget {
+    Q_OBJECT
+public:
+    explicit DraftingCanvas(QWidget* parent = nullptr);
+
+    void setSheet(DrawingSheet* sheet);
+    [[nodiscard]] DrawingSheet* sheet() const noexcept { return sheet_; }
+    void setSourceDocuments(PartDocument* part, AssemblyDocument* assy = nullptr);
+    void setThemeMode(ThemeMode mode);
+
+    void setInteractiveMode(DraftingInteractiveMode mode);
+    [[nodiscard]] DraftingInteractiveMode interactiveMode() const noexcept { return mode_; }
+    void setPendingBaseOrientation(StandardViewOrientation orient, double scale = 1.0);
+
+    void zoomToFitSheet();
+    void renderSheetToPainter(QPainter& painter, const QRectF& targetPaperRectPx, bool forExport = false) const;
+
+signals:
+    void sheetModified();
+    void statusMessage(const QString& msg);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+
+private:
+    Vec2 widgetToPaperMm(const QPointF& widgetPt) const;
+    QPointF paperMmToWidget(const Vec2& paperMm) const;
+    int hitTestView(const Vec2& paperMm) const;
+
+    struct SnapLineHit {
+        SafeTag viewId = kNullTag;
+        Vec2 p1SheetMm;
+        Vec2 p2SheetMm;
+        bool isArcOrCircle = false;
+        Vec2 centerSheetMm;
+        double trueModelLengthOrDia = 0.0;
+    };
+    std::optional<SnapLineHit> snapViewGeometry(const Vec2& paperMm, double snapTolPaperMm = 4.0) const;
+
+    DrawingSheet* sheet_ = nullptr;
+    PartDocument* partDoc_ = nullptr;
+    AssemblyDocument* assyDoc_ = nullptr;
+    ThemeMode themeMode_ = ThemeMode::HorizonLight;
+    DraftingInteractiveMode mode_ = DraftingInteractiveMode::SelectAndMoveView;
+
+    StandardViewOrientation pendingOrient_ = StandardViewOrientation::Front;
+    double pendingScale_ = 1.0;
+
+    // Paper viewport pan & zoom (px per paper mm)
+    double pxPerMm_ = 2.6;
+    QPointF paperOriginPx_{60.0, 40.0};
+    QPoint lastMousePos_;
+    bool panningPaper_ = false;
+    int draggingViewIndex_ = -1;
+    Vec2 dragViewOffsetMm_{0.0, 0.0};
+    Vec2 currentCursorPaperMm_{150.0, 140.0};
+    std::optional<SnapLineHit> hoverGeometry_;
+    std::optional<SnapLineHit> firstDimAnchor_;
+};
+
+} // namespace ugnx::ui
