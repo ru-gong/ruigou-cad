@@ -1,0 +1,2382 @@
+#include "ugnx/ui/horizon_theme.h"
+#include "ugnx/ui/vector_icons.h"
+#include "ugnx/ui/command_registry.h"
+
+#include <QApplication>
+#include <QConicalGradient>
+#include <QFont>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPen>
+#include <QPolygonF>
+#include <QRadialGradient>
+#include <QStyleFactory>
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <utility>
+
+namespace ugnx::ui {
+
+// ============================================================================
+// HorizonTheme Implementation
+// ============================================================================
+
+ThemeTokens HorizonTheme::tokens(ThemeMode mode) {
+    ThemeTokens t;
+    if (mode == ThemeMode::HorizonLight) {
+        t.windowBg              = QColor("#E5EBF1");
+        t.ribbonBg              = QColor("#EEF2F6");
+        t.ribbonGroupBorder     = QColor("#CFD8E3");
+        t.panelBg               = QColor("#F4F7FA");
+        t.cardBg                = QColor("#FFFFFF");
+        t.inputBg               = QColor("#FFFFFF");
+        t.borderSubtle          = QColor("#CFD8E3");
+        t.textPrimary           = QColor("#18222D");
+        t.textSecondary         = QColor("#536273");
+        t.accentPrimary         = QColor("#006487"); // Authentic Siemens Petrol/Teal
+        t.accentHover           = QColor("#007EA8");
+        t.collectorActiveBg     = QColor("#FFF4E8"); // NX Selection Intent Orange tint
+        t.collectorActiveBorder = QColor("#E87400"); // NX Selection Intent Orange
+        t.viewportTopGrad       = QColor("#CAD8E6"); // Studio sky-to-ice
+        t.viewportBottomGrad    = QColor("#F3F6FA");
+        t.successGreen          = QColor("#15803D");
+        t.warningAmber          = QColor("#D97706");
+        t.errorRed              = QColor("#DC2626");
+    } else {
+        t.windowBg              = QColor("#1B2026");
+        t.ribbonBg              = QColor("#20262E");
+        t.ribbonGroupBorder     = QColor("#333D4A");
+        t.panelBg               = QColor("#242B33");
+        t.cardBg                = QColor("#2B333D");
+        t.inputBg               = QColor("#171C22");
+        t.borderSubtle          = QColor("#36414F");
+        t.textPrimary           = QColor("#E8EEF5");
+        t.textSecondary         = QColor("#9AA8B8");
+        t.accentPrimary         = QColor("#0095C8"); // Bright Cyan-Teal for dark CAD studio
+        t.accentHover           = QColor("#1AB2E8");
+        t.collectorActiveBg     = QColor("#3B2816");
+        t.collectorActiveBorder = QColor("#FF8C1A");
+        t.viewportTopGrad       = QColor("#151C24");
+        t.viewportBottomGrad    = QColor("#283340");
+        t.successGreen          = QColor("#22C55E");
+        t.warningAmber          = QColor("#F59E0B");
+        t.errorRed              = QColor("#EF4444");
+    }
+    return t;
+}
+
+QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
+    const ThemeTokens t = tokens(mode);
+    const bool dark = (mode == ThemeMode::HorizonDark);
+
+    const QString hoverTint   = dark ? QStringLiteral("#2F3B48") : QStringLiteral("#DCE8F2");
+    const QString checkedTint = dark ? QStringLiteral("#18384A") : QStringLiteral("#D2E6F0");
+    const QString pressedTint = dark ? QStringLiteral("#122B39") : QStringLiteral("#BBD8E8");
+    const QString altRowBg    = dark ? QStringLiteral("#212830") : QStringLiteral("#F8FAFC");
+    const QString headerBg    = dark ? QStringLiteral("#1E242B") : QStringLiteral("#E7EDF4");
+    const QString scrollTrack = dark ? QStringLiteral("#1D232A") : QStringLiteral("#EDF1F6");
+    const QString scrollThumb = dark ? QStringLiteral("#465465") : QStringLiteral("#B8C4D2");
+    const QString scrollHover = dark ? QStringLiteral("#5C6E84") : QStringLiteral("#94A3B8");
+    const QString statusBg    = dark ? QStringLiteral("#171C21") : QStringLiteral("#DFE6EE");
+
+    return QString(R"(
+        QWidget {
+            font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+            font-size: 9pt;
+            color: %1;
+        }
+        QMainWindow {
+            background-color: %2;
+        }
+        QSplitter::handle {
+            background-color: %3;
+        }
+        QSplitter::handle:horizontal {
+            width: 1px;
+        }
+        QSplitter::handle:vertical {
+            height: 1px;
+        }
+
+        /* Siemens NX Horizon Flat Ribbon & Tab Bars */
+        QTabWidget::pane {
+            background-color: %4;
+            border-top: 1px solid %3;
+            border-bottom: 1px solid %3;
+            border-left: none;
+            border-right: none;
+        }
+        QTabBar {
+            background-color: transparent;
+        }
+        QTabBar::tab {
+            background-color: transparent;
+            color: %5;
+            padding: 6px 14px 5px 14px;
+            margin-right: 2px;
+            border: none;
+            border-bottom: 3px solid transparent;
+            font-weight: 600;
+        }
+        QTabBar::tab:hover {
+            color: %1;
+            background-color: %10;
+        }
+        QTabBar::tab:selected {
+            color: %7;
+            background-color: %6;
+            border-bottom: 3px solid %7;
+        }
+
+        /* NX Ribbon & Toolbar Buttons */
+        QToolButton {
+            background-color: transparent;
+            color: %1;
+            border: 1px solid transparent;
+            border-radius: 3px;
+            padding: 3px 6px;
+        }
+        QToolButton:hover {
+            background-color: %10;
+            border: 1px solid %3;
+        }
+        QToolButton:pressed {
+            background-color: %12;
+            border: 1px solid %7;
+        }
+        QToolButton:checked {
+            background-color: %11;
+            border: 1px solid %7;
+            font-weight: 600;
+        }
+        QToolButton::menu-indicator {
+            subcontrol-origin: padding;
+            subcontrol-position: bottom right;
+        }
+
+        /* Standard Action Buttons */
+        QPushButton {
+            background-color: %6;
+            color: %1;
+            border: 1px solid %3;
+            border-radius: 3px;
+            padding: 5px 12px;
+            min-height: 20px;
+        }
+        QPushButton:hover {
+            background-color: %10;
+            border-color: %7;
+        }
+        QPushButton:pressed {
+            background-color: %12;
+        }
+        QPushButton:disabled {
+            color: %5;
+            background-color: %4;
+        }
+
+        /* Navigators: Part Tree, Assembly Tree, Tables & Lists */
+        QTreeWidget, QListWidget, QTableWidget {
+            background-color: %6;
+            alternate-background-color: %13;
+            color: %1;
+            border: 1px solid %3;
+            outline: none;
+            gridline-color: %3;
+            selection-background-color: %11;
+            selection-color: %1;
+        }
+        QTreeWidget::item, QListWidget::item {
+            padding: 3px 4px;
+            min-height: 21px;
+            border-radius: 2px;
+        }
+        QTreeWidget::item:hover, QListWidget::item:hover {
+            background-color: %10;
+        }
+        QTreeWidget::item:selected, QListWidget::item:selected, QTableWidget::item:selected {
+            background-color: %11;
+            color: %1;
+        }
+        QHeaderView::section {
+            background-color: %14;
+            color: %5;
+            font-weight: 600;
+            padding: 4px 6px;
+            border: none;
+            border-right: 1px solid %3;
+            border-bottom: 1px solid %3;
+        }
+
+        /* Inputs: Expressions, Command Finder, Combos */
+        QLineEdit {
+            background-color: %9;
+            color: %1;
+            border: 1px solid %3;
+            border-radius: 3px;
+            padding: 3px 7px;
+            min-height: 20px;
+            selection-background-color: %7;
+            selection-color: #FFFFFF;
+        }
+        QLineEdit:focus {
+            border: 1px solid %7;
+        }
+        QComboBox {
+            background-color: %9;
+            color: %1;
+            border: 1px solid %3;
+            border-radius: 3px;
+            padding: 3px 8px;
+            min-height: 20px;
+        }
+        QComboBox:hover, QComboBox:focus {
+            border-color: %7;
+        }
+        QComboBox::drop-down {
+            border: none;
+            width: 20px;
+        }
+        QComboBox QAbstractItemView {
+            background-color: %6;
+            color: %1;
+            border: 1px solid %7;
+            selection-background-color: %11;
+            selection-color: %1;
+        }
+        QCheckBox {
+            spacing: 6px;
+            color: %1;
+        }
+        QSlider::groove:horizontal {
+            height: 4px;
+            background: %3;
+            border-radius: 2px;
+        }
+        QSlider::sub-page:horizontal {
+            background: %7;
+            border-radius: 2px;
+        }
+        QSlider::handle:horizontal {
+            background: %7;
+            border: 1px solid #FFFFFF;
+            width: 12px;
+            margin: -5px 0;
+            border-radius: 6px;
+        }
+        QSlider::handle:horizontal:hover {
+            background: %8;
+        }
+
+        /* Slim Industrial ScrollBars */
+        QScrollBar:vertical {
+            background: %15;
+            width: 9px;
+            margin: 0px;
+        }
+        QScrollBar::handle:vertical {
+            background: %16;
+            min-height: 24px;
+            border-radius: 4px;
+            margin: 1px;
+        }
+        QScrollBar::handle:vertical:hover {
+            background: %17;
+        }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+            height: 0px;
+        }
+        QScrollBar:horizontal {
+            background: %15;
+            height: 9px;
+            margin: 0px;
+        }
+        QScrollBar::handle:horizontal {
+            background: %16;
+            min-width: 24px;
+            border-radius: 4px;
+            margin: 1px;
+        }
+        QScrollBar::handle:horizontal:hover {
+            background: %17;
+        }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+            width: 0px;
+        }
+
+        /* Context & Quick Pick Menus */
+        QMenu {
+            background-color: %6;
+            color: %1;
+            border: 1px solid %3;
+            padding: 4px;
+        }
+        QMenu::item {
+            padding: 5px 24px 5px 12px;
+            border-radius: 2px;
+        }
+        QMenu::item:selected {
+            background-color: %7;
+            color: #FFFFFF;
+        }
+        QMenu::separator {
+            height: 1px;
+            background: %3;
+            margin: 3px 6px;
+        }
+
+        QToolTip {
+            background-color: %6;
+            color: %1;
+            border: 1px solid %7;
+            padding: 4px 6px;
+        }
+
+        /* Bottom NX Prompt & Coordinate Status Bar */
+        QStatusBar {
+            background-color: %18;
+            color: %1;
+            border-top: 1px solid %3;
+            min-height: 24px;
+        }
+        QStatusBar::item {
+            border: none;
+        }
+    )")
+        .arg(t.textPrimary.name())   // %1
+        .arg(t.windowBg.name())      // %2
+        .arg(t.borderSubtle.name())  // %3
+        .arg(t.ribbonBg.name())      // %4
+        .arg(t.textSecondary.name()) // %5
+        .arg(t.cardBg.name())        // %6
+        .arg(t.accentPrimary.name()) // %7
+        .arg(t.accentHover.name())   // %8
+        .arg(t.inputBg.name())       // %9
+        .arg(hoverTint)              // %10
+        .arg(checkedTint)            // %11
+        .arg(pressedTint)            // %12
+        .arg(altRowBg)               // %13
+        .arg(headerBg)               // %14
+        .arg(scrollTrack)            // %15
+        .arg(scrollThumb)            // %16
+        .arg(scrollHover)            // %17
+        .arg(statusBg);              // %18
+}
+
+void HorizonTheme::applyToApplication(QApplication& app, ThemeMode mode) {
+    if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
+        app.setStyle(fusion);
+    }
+
+    QFont uiFont(QStringLiteral("Microsoft YaHei UI"), 9);
+    uiFont.setStyleHint(QFont::SansSerif);
+    app.setFont(uiFont);
+
+    const ThemeTokens t = tokens(mode);
+    QPalette pal;
+    pal.setColor(QPalette::Window, t.windowBg);
+    pal.setColor(QPalette::WindowText, t.textPrimary);
+    pal.setColor(QPalette::Base, t.inputBg);
+    pal.setColor(QPalette::AlternateBase, t.panelBg);
+    pal.setColor(QPalette::ToolTipBase, t.cardBg);
+    pal.setColor(QPalette::ToolTipText, t.textPrimary);
+    pal.setColor(QPalette::Text, t.textPrimary);
+    pal.setColor(QPalette::PlaceholderText, t.textSecondary);
+    pal.setColor(QPalette::Button, t.cardBg);
+    pal.setColor(QPalette::ButtonText, t.textPrimary);
+    pal.setColor(QPalette::BrightText, Qt::white);
+    pal.setColor(QPalette::Highlight, t.accentPrimary);
+    pal.setColor(QPalette::HighlightedText, Qt::white);
+
+    app.setPalette(pal);
+    app.setStyleSheet(buildStyleSheet(mode));
+}
+
+// ============================================================================
+// VectorIcons Implementation (HiDPI Multi-Tone Isometric CAD Icon Engine)
+// ============================================================================
+
+namespace {
+
+struct IconPalette {
+    QColor outline;
+    QColor steelTop;
+    QColor steelLeft;
+    QColor steelRight;
+    QColor orangeActive;
+    QColor orangeLight;
+    QColor tealCurve;
+    QColor greenOk;
+    QColor redAlert;
+    QColor paperBg;
+    QColor subtleGrid;
+};
+
+IconPalette makeIconPalette(bool darkTheme) {
+    IconPalette p;
+    p.outline      = darkTheme ? QColor("#DCE6F2") : QColor("#1F2D3D");
+    p.steelTop     = darkTheme ? QColor("#8EC5EA") : QColor("#9CC8E8");
+    p.steelLeft    = darkTheme ? QColor("#5896C8") : QColor("#619ED0");
+    p.steelRight   = darkTheme ? QColor("#366C9C") : QColor("#3D76A8");
+    p.orangeActive = darkTheme ? QColor("#FF9224") : QColor("#E87400");
+    p.orangeLight  = darkTheme ? QColor("#FFC069") : QColor("#FDBA74");
+    p.tealCurve    = darkTheme ? QColor("#29C5E6") : QColor("#007A99");
+    p.greenOk      = darkTheme ? QColor("#34D399") : QColor("#16A34A");
+    p.redAlert     = darkTheme ? QColor("#F87171") : QColor("#DC2626");
+    p.paperBg      = darkTheme ? QColor("#2E3844") : QColor("#F8FAFC");
+    p.subtleGrid   = darkTheme ? QColor("#526378") : QColor("#94A3B8");
+    return p;
+}
+
+void drawIsoBox(
+    QPainter& p,
+    double cx, double cy,
+    double rx, double ry, double h,
+    const QColor& topCol,
+    const QColor& leftCol,
+    const QColor& rightCol,
+    const QPen& pen) {
+    const QPointF topCenter(cx, cy - h * 0.5);
+    const QPointF pTop(cx, topCenter.y() - ry);
+    const QPointF pRight(cx + rx, topCenter.y());
+    const QPointF pMid(cx, topCenter.y() + ry);
+    const QPointF pLeft(cx - rx, topCenter.y());
+
+    const QPointF bRight(cx + rx, topCenter.y() + h);
+    const QPointF bMid(cx, topCenter.y() + ry + h);
+    const QPointF bLeft(cx - rx, topCenter.y() + h);
+
+    p.setPen(pen);
+    p.setBrush(leftCol);
+    p.drawPolygon(QPolygonF{pLeft, pMid, bMid, bLeft});
+    p.setBrush(rightCol);
+    p.drawPolygon(QPolygonF{pMid, pRight, bRight, bMid});
+    p.setBrush(topCol);
+    p.drawPolygon(QPolygonF{pTop, pRight, pMid, pLeft});
+}
+
+void drawIsoCylinder(
+    QPainter& p,
+    double cx, double topY,
+    double rx, double ry, double h,
+    const QColor& topCol,
+    const QColor& bodyLight,
+    const QColor& bodyDark,
+    const QPen& pen) {
+    QPainterPath body;
+    body.moveTo(cx - rx, topY);
+    body.lineTo(cx - rx, topY + h);
+    body.arcTo(QRectF(cx - rx, topY + h - ry, 2.0 * rx, 2.0 * ry), 180.0, 180.0);
+    body.lineTo(cx + rx, topY);
+    body.closeSubpath();
+
+    QLinearGradient grad(cx - rx, topY, cx + rx, topY);
+    grad.setColorAt(0.0, bodyLight);
+    grad.setColorAt(0.45, topCol);
+    grad.setColorAt(1.0, bodyDark);
+
+    p.setPen(pen);
+    p.setBrush(grad);
+    p.drawPath(body);
+
+    p.setBrush(topCol);
+    p.drawEllipse(QPointF(cx, topY), rx, ry);
+}
+
+void drawArrow(
+    QPainter& p,
+    const QPointF& a,
+    const QPointF& b,
+    const QColor& col,
+    double width = 2.2,
+    double headLen = 5.2) {
+    QPen pen(col, width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.drawLine(a, b);
+
+    const double dx = b.x() - a.x();
+    const double dy = b.y() - a.y();
+    const double len = std::hypot(dx, dy);
+    if (len < 1e-3) return;
+    const double ux = dx / len;
+    const double uy = dy / len;
+    const double nx = -uy;
+    const double ny = ux;
+
+    QPolygonF head;
+    head << b
+         << QPointF(b.x() - ux * headLen + nx * headLen * 0.58,
+                    b.y() - uy * headLen + ny * headLen * 0.58)
+         << QPointF(b.x() - ux * headLen - nx * headLen * 0.58,
+                    b.y() - uy * headLen - ny * headLen * 0.58);
+    p.setPen(Qt::NoPen);
+    p.setBrush(col);
+    p.drawPolygon(head);
+}
+
+void drawVertexDot(QPainter& p, const QPointF& pt, const QColor& fill, const QColor& border) {
+    p.setPen(QPen(border, 1.0));
+    p.setBrush(fill);
+    p.drawEllipse(pt, 2.3, 2.3);
+}
+
+void drawDocumentSheet(QPainter& p, const IconPalette& pal, const QString& badge, const QColor& badgeCol) {
+    QPainterPath page;
+    page.moveTo(6, 3);
+    page.lineTo(20, 3);
+    page.lineTo(26, 9);
+    page.lineTo(26, 29);
+    page.lineTo(6, 29);
+    page.closeSubpath();
+
+    p.setPen(QPen(pal.outline, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(pal.paperBg);
+    p.drawPath(page);
+
+    QPainterPath fold;
+    fold.moveTo(20, 3);
+    fold.lineTo(20, 9);
+    fold.lineTo(26, 9);
+    p.drawPath(fold);
+
+    if (!badge.isEmpty()) {
+        QRectF pill(4, 17, 24, 9.5);
+        p.setPen(Qt::NoPen);
+        p.setBrush(badgeCol);
+        p.drawRoundedRect(pill, 2.2, 2.2);
+
+        QFont f(QStringLiteral("Segoe UI"), 6);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(Qt::white);
+        p.drawText(pill, Qt::AlignCenter, badge);
+    }
+}
+
+void drawDrawingSheetFrame(QPainter& p, const IconPalette& pal) {
+    p.setPen(QPen(pal.outline, 1.3));
+    p.setBrush(pal.paperBg);
+    p.drawRect(QRectF(3.5, 5.0, 25.0, 22.0));
+    p.setPen(QPen(pal.subtleGrid, 0.9));
+    p.drawRect(QRectF(18.5, 21.5, 10.0, 5.5));
+}
+
+} // namespace
+
+QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool darkTheme) {
+    const int safeLogical = std::max(12, logicalSizePx);
+    const qreal safeDpr = std::max<qreal>(1.0, dpr);
+    const int pxSize = std::max(12, qRound(safeLogical * safeDpr));
+
+    QPixmap pm(pxSize, pxSize);
+    pm.setDevicePixelRatio(safeDpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+    const qreal scale = safeLogical / 32.0;
+    p.scale(scale, scale);
+
+    const IconPalette pal = makeIconPalette(darkTheme);
+    const QPen edgePen(pal.outline, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    const QPen thinPen(pal.outline, 1.05, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    const QPen curvePen(pal.tealCurve, 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    const QPen orangePen(pal.orangeActive, 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+
+    switch (id) {
+    case CadIconId::AppLogo: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#006487"));
+        p.drawRoundedRect(QRectF(2.5, 2.5, 27.0, 27.0), 5.0, 5.0);
+        drawIsoBox(p, 16.0, 15.5, 7.5, 4.2, 8.0, QColor("#7CE0FF"), QColor("#29A8D8"), QColor("#004A66"),
+                   QPen(Qt::white, 1.1));
+        QFont f(QStringLiteral("Segoe UI"), 6);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(QColor("#FFB04A"));
+        p.drawText(QRectF(3, 21.5, 26, 8), Qt::AlignCenter, QStringLiteral("NX"));
+        break;
+    }
+    case CadIconId::FileNew: {
+        drawDocumentSheet(p, pal, QString(), QColor());
+        p.setPen(QPen(pal.greenOk, 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(16, 13), QPointF(16, 23));
+        p.drawLine(QPointF(11, 18), QPointF(21, 18));
+        break;
+    }
+    case CadIconId::FileOpen: {
+        QPainterPath back;
+        back.moveTo(4, 9);
+        back.lineTo(12, 9);
+        back.lineTo(14.5, 11.5);
+        back.lineTo(26, 11.5);
+        back.lineTo(26, 26);
+        back.lineTo(4, 26);
+        back.closeSubpath();
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeLight);
+        p.drawPath(back);
+
+        QPolygonF flap{QPointF(4, 26), QPointF(8, 15), QPointF(29, 15), QPointF(25.5, 26)};
+        p.setBrush(pal.orangeActive);
+        p.drawPolygon(flap);
+        break;
+    }
+    case CadIconId::FileSave: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawRoundedRect(QRectF(5, 4, 22, 24), 2.5, 2.5);
+        p.setBrush(pal.paperBg);
+        p.drawRect(QRectF(9, 4, 13, 8));
+        p.drawRect(QRectF(8, 16, 16, 12));
+        p.setBrush(pal.orangeActive);
+        p.drawRect(QRectF(17, 5.5, 3, 5));
+        break;
+    }
+    case CadIconId::ExportStep:
+        drawDocumentSheet(p, pal, QStringLiteral("STEP"), QColor("#006487"));
+        break;
+    case CadIconId::ExportDxf:
+        drawDocumentSheet(p, pal, QStringLiteral("DXF"), QColor("#D97706"));
+        break;
+    case CadIconId::ExportPdf:
+        drawDocumentSheet(p, pal, QStringLiteral("PDF"), QColor("#DC2626"));
+        break;
+    case CadIconId::Undo: {
+        QPainterPath arc;
+        arc.moveTo(11, 11);
+        arc.cubicTo(24, 9, 27, 23, 14, 25);
+        p.setPen(QPen(pal.tealCurve, 2.6, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(arc);
+        drawArrow(p, QPointF(14, 11), QPointF(6.5, 11), pal.tealCurve, 2.4, 6.0);
+        break;
+    }
+    case CadIconId::Redo: {
+        QPainterPath arc;
+        arc.moveTo(21, 11);
+        arc.cubicTo(8, 9, 5, 23, 18, 25);
+        p.setPen(QPen(pal.tealCurve, 2.6, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(arc);
+        drawArrow(p, QPointF(18, 11), QPointF(25.5, 11), pal.tealCurve, 2.4, 6.0);
+        break;
+    }
+    case CadIconId::CommandFinder: {
+        p.setPen(QPen(pal.tealCurve, 2.5));
+        p.setBrush(pal.paperBg);
+        p.drawEllipse(QPointF(13.5, 13.5), 7.5, 7.5);
+        p.setPen(QPen(pal.orangeActive, 3.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(19.2, 19.2), QPointF(27.0, 27.0));
+        break;
+    }
+    case CadIconId::ThemeSwitch: {
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeLight);
+        p.drawEllipse(QPointF(16, 16), 10, 10);
+        QPainterPath half;
+        half.moveTo(16, 6);
+        half.arcTo(QRectF(6, 6, 20, 20), 90, -180);
+        half.closeSubpath();
+        p.setBrush(pal.steelRight);
+        p.drawPath(half);
+        break;
+    }
+    case CadIconId::JournalMacro: {
+        drawDocumentSheet(p, pal, QString(), QColor());
+        QPolygonF play{QPointF(12, 12), QPointF(22, 17.5), QPointF(12, 23)};
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.orangeActive);
+        p.drawPolygon(play);
+        break;
+    }
+
+    // --- Workbenches ---
+    case CadIconId::AppGateway: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(4, 4, 10, 10));
+        p.setBrush(pal.orangeLight);
+        p.drawRect(QRectF(18, 4, 10, 10));
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(4, 18, 10, 10));
+        p.setBrush(pal.tealCurve);
+        p.drawRect(QRectF(18, 18, 10, 10));
+        break;
+    }
+    case CadIconId::AppModeling:
+    case CadIconId::Block: {
+        drawIsoBox(p, 16, 16.5, 10.5, 6.0, 11.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        if (id == CadIconId::AppModeling) {
+            drawIsoCylinder(p, 16, 8.2, 4.6, 2.5, 4.2, pal.orangeLight, pal.orangeActive, pal.orangeActive, thinPen);
+        }
+        break;
+    }
+    case CadIconId::AppSketch:
+    case CadIconId::SketchCreate: {
+        p.setPen(QPen(pal.subtleGrid, 0.9, Qt::DotLine));
+        for (int g = 7; g <= 25; g += 6) {
+            p.drawLine(QPointF(5, g), QPointF(27, g));
+            p.drawLine(QPointF(g, 5), QPointF(g, 27));
+        }
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(7, 10, 14, 13));
+        p.setPen(orangePen);
+        p.drawEllipse(QPointF(21, 12), 5.5, 5.5);
+        drawVertexDot(p, QPointF(7, 10), pal.orangeLight, pal.outline);
+        drawVertexDot(p, QPointF(21, 23), pal.orangeLight, pal.outline);
+        break;
+    }
+    case CadIconId::AppSurface:
+    case CadIconId::SurfThroughCurves: {
+        QPainterPath srf;
+        srf.moveTo(4, 21);
+        srf.cubicTo(10, 9, 18, 11, 28, 7);
+        srf.lineTo(27, 22);
+        srf.cubicTo(19, 27, 12, 23, 4, 21);
+        QLinearGradient g(4, 7, 28, 25);
+        g.setColorAt(0.0, pal.steelTop);
+        g.setColorAt(0.6, pal.tealCurve);
+        g.setColorAt(1.0, pal.orangeLight);
+        p.setPen(edgePen);
+        p.setBrush(g);
+        p.drawPath(srf);
+        break;
+    }
+    case CadIconId::AppSheetMetal:
+    case CadIconId::SmdFlange: {
+        QPolygonF base{QPointF(5, 22), QPointF(18, 27), QPointF(28, 21), QPointF(15, 16)};
+        QPolygonF wall{QPointF(18, 27), QPointF(28, 21), QPointF(28, 8), QPointF(18, 14)};
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawPolygon(base);
+        p.setBrush(pal.orangeLight);
+        p.drawPolygon(wall);
+        drawArrow(p, QPointF(14, 14), QPointF(19, 7), pal.orangeActive, 2.0, 4.8);
+        break;
+    }
+    case CadIconId::AppAssembly: {
+        drawIsoBox(p, 11.5, 19.0, 6.5, 3.8, 7.0, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        drawIsoBox(p, 20.5, 13.5, 6.5, 3.8, 7.0, pal.orangeLight, pal.orangeActive, QColor("#B45309"), thinPen);
+        break;
+    }
+    case CadIconId::AppPmi:
+    case CadIconId::PmiDimension: {
+        drawIsoBox(p, 14, 19, 8.0, 4.5, 8.0, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        p.setPen(QPen(pal.orangeActive, 1.6));
+        p.drawLine(QPointF(6, 11), QPointF(6, 5));
+        p.drawLine(QPointF(22, 11), QPointF(22, 5));
+        drawArrow(p, QPointF(14, 7), QPointF(6.5, 7), pal.orangeActive, 1.5, 3.8);
+        drawArrow(p, QPointF(14, 7), QPointF(21.5, 7), pal.orangeActive, 1.5, 3.8);
+        break;
+    }
+    case CadIconId::AppDrafting:
+    case CadIconId::DraftThreeViewAuto: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(QPen(pal.tealCurve, 1.4));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(6.5, 15.5, 8.0, 7.5)); // Front
+        p.drawRect(QRectF(6.5, 8.0, 8.0, 5.0));  // Top
+        p.drawRect(QRectF(17.0, 15.5, 5.5, 7.5)); // Right
+        break;
+    }
+
+    // --- Sketch Tools ---
+    case CadIconId::SketchFinish: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.greenOk);
+        p.drawEllipse(QPointF(16, 16), 12, 12);
+        QPainterPath chk;
+        chk.moveTo(9.5, 16.5);
+        chk.lineTo(14.2, 21.2);
+        chk.lineTo(23.0, 11.2);
+        p.setPen(QPen(Qt::white, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(chk);
+        break;
+    }
+    case CadIconId::SketchProfile: {
+        QPainterPath prof;
+        prof.moveTo(5, 24);
+        prof.lineTo(13, 8);
+        prof.lineTo(21, 14);
+        prof.arcTo(QRectF(18, 12, 9, 11), 90, -180);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(prof);
+        drawVertexDot(p, QPointF(5, 24), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(13, 8), pal.orangeLight, pal.outline);
+        drawVertexDot(p, QPointF(21, 14), pal.orangeLight, pal.outline);
+        break;
+    }
+    case CadIconId::SketchLine: {
+        p.setPen(curvePen);
+        p.drawLine(QPointF(6, 25), QPointF(26, 7));
+        drawVertexDot(p, QPointF(6, 25), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(26, 7), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchCircle: {
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(16, 16), 10.5, 10.5);
+        drawVertexDot(p, QPointF(16, 16), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchArc: {
+        QPainterPath arc;
+        arc.moveTo(6, 23);
+        arc.arcTo(QRectF(5, 6, 22, 22), 200, -145);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(arc);
+        drawVertexDot(p, QPointF(6, 23), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(16, 6), pal.orangeLight, pal.outline);
+        drawVertexDot(p, QPointF(26, 18), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchRect: {
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(6, 8, 20, 16));
+        drawVertexDot(p, QPointF(6, 8), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(26, 24), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchSlot: {
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(QRectF(4.5, 10.5, 23.0, 11.0), 5.5, 5.5);
+        p.setPen(QPen(pal.orangeActive, 1.2, Qt::DashLine));
+        p.drawLine(QPointF(10, 16), QPointF(22, 16));
+        drawVertexDot(p, QPointF(10, 16), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(22, 16), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchPolygon: {
+        QPolygonF hex;
+        for (int i = 0; i < 6; ++i) {
+            const double a = i * 3.141592653589793 / 3.0;
+            hex << QPointF(16.0 + 10.5 * std::cos(a), 16.0 + 10.5 * std::sin(a));
+        }
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(hex);
+        drawVertexDot(p, QPointF(16, 16), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchSpline:
+    case CadIconId::Curve3DSpline: {
+        QPainterPath sp;
+        sp.moveTo(4, 24);
+        sp.cubicTo(10, 4, 21, 28, 28, 8);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(sp);
+        drawVertexDot(p, QPointF(4, 24), pal.orangeActive, pal.outline);
+        drawVertexDot(p, QPointF(12, 12), pal.orangeLight, pal.outline);
+        drawVertexDot(p, QPointF(20, 20), pal.orangeLight, pal.outline);
+        drawVertexDot(p, QPointF(28, 8), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::SketchQuickTrim: {
+        p.setPen(curvePen);
+        p.drawLine(QPointF(5, 23), QPointF(16, 15));
+        p.drawLine(QPointF(9, 7), QPointF(23, 27));
+        p.setPen(QPen(pal.redAlert, 2.2, Qt::DashLine));
+        p.drawLine(QPointF(16, 15), QPointF(27, 7));
+        p.setPen(QPen(pal.orangeActive, 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(20, 7), QPointF(26, 13));
+        p.drawLine(QPointF(26, 7), QPointF(20, 13));
+        break;
+    }
+    case CadIconId::SketchFillet: {
+        p.setPen(QPen(pal.subtleGrid, 1.3, Qt::DashLine));
+        p.drawLine(QPointF(7, 7), QPointF(7, 17));
+        p.drawLine(QPointF(7, 7), QPointF(17, 7));
+        p.setPen(curvePen);
+        p.drawLine(QPointF(7, 17), QPointF(7, 27));
+        p.drawLine(QPointF(17, 7), QPointF(27, 7));
+        QPainterPath fArc;
+        fArc.moveTo(7, 17);
+        fArc.arcTo(QRectF(7, 7, 20, 20), 180, -90);
+        p.setPen(orangePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(fArc);
+        break;
+    }
+    case CadIconId::SketchOffset: {
+        QPainterPath c1;
+        c1.moveTo(6, 25);
+        c1.lineTo(15, 11);
+        c1.lineTo(27, 11);
+        QPainterPath c2;
+        c2.moveTo(11, 27);
+        c2.lineTo(18, 16);
+        c2.lineTo(27, 16);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(c1);
+        p.setPen(orangePen);
+        p.drawPath(c2);
+        break;
+    }
+    case CadIconId::SketchMirror: {
+        p.setPen(QPen(pal.orangeActive, 1.6, Qt::DashDotLine));
+        p.drawLine(QPointF(16, 4), QPointF(16, 28));
+        QPolygonF leftTri{QPointF(5, 23), QPointF(13, 9), QPointF(13, 23)};
+        QPolygonF rightTri{QPointF(27, 23), QPointF(19, 9), QPointF(19, 23)};
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(leftTri);
+        p.setPen(orangePen);
+        p.drawPolygon(rightTri);
+        break;
+    }
+    case CadIconId::SketchProject: {
+        drawIsoBox(p, 16, 12, 8.0, 4.2, 6.0, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        p.setPen(orangePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(QPolygonF{QPointF(8, 25), QPointF(16, 29), QPointF(24, 25), QPointF(16, 21)});
+        drawArrow(p, QPointF(16, 16), QPointF(16, 23), pal.orangeActive, 1.8, 4.2);
+        break;
+    }
+    case CadIconId::SketchConstraint: {
+        p.setPen(curvePen);
+        p.drawLine(QPointF(6, 24), QPointF(26, 24));
+        p.setPen(orangePen);
+        p.drawLine(QPointF(16, 24), QPointF(16, 7));
+        p.setPen(QPen(pal.orangeActive, 1.4));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(16, 19, 5, 5));
+        break;
+    }
+    case CadIconId::SketchDimension:
+    case CadIconId::DraftSmartDim: {
+        p.setPen(curvePen);
+        p.drawLine(QPointF(6, 24), QPointF(26, 24));
+        p.setPen(QPen(pal.orangeActive, 1.4));
+        p.drawLine(QPointF(6, 24), QPointF(6, 9));
+        p.drawLine(QPointF(26, 24), QPointF(26, 9));
+        drawArrow(p, QPointF(16, 12), QPointF(6.5, 12), pal.orangeActive, 1.6, 4.2);
+        drawArrow(p, QPointF(16, 12), QPointF(25.5, 12), pal.orangeActive, 1.6, 4.2);
+        break;
+    }
+
+    // --- Solid Modeling & Datums ---
+    case CadIconId::Extrude: {
+        drawIsoBox(p, 16, 18.5, 9.5, 5.2, 8.5, pal.orangeLight, pal.steelLeft, pal.steelRight, edgePen);
+        p.setPen(QPen(pal.tealCurve, 2.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(QPolygonF{QPointF(6.5, 22.8), QPointF(16, 28.0), QPointF(25.5, 22.8)});
+        drawArrow(p, QPointF(16, 15.5), QPointF(16, 3.5), pal.orangeActive, 2.5, 5.8);
+        break;
+    }
+    case CadIconId::Revolve: {
+        p.setPen(QPen(pal.tealCurve, 1.5, Qt::DashDotLine));
+        p.drawLine(QPointF(16, 3), QPointF(16, 29));
+        drawIsoCylinder(p, 16, 11.5, 8.5, 4.2, 11.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        QPainterPath revArc;
+        revArc.moveTo(8, 8);
+        revArc.arcTo(QRectF(6, 4, 20, 9), 165, -210);
+        p.setPen(orangePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(revArc);
+        drawArrow(p, QPointF(9, 10), QPointF(6.5, 7.0), pal.orangeActive, 2.0, 4.8);
+        break;
+    }
+    case CadIconId::Sweep: {
+        QPainterPath spine;
+        spine.moveTo(6, 25);
+        spine.cubicTo(8, 12, 18, 18, 26, 7);
+        p.setPen(QPen(pal.steelLeft, 6.5, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(spine);
+        p.setPen(orangePen);
+        p.drawPath(spine);
+        p.setBrush(pal.orangeLight);
+        p.drawEllipse(QPointF(6, 25), 3.6, 2.4);
+        break;
+    }
+    case CadIconId::Tube: {
+        QPainterPath tubePath;
+        tubePath.moveTo(6, 24);
+        tubePath.cubicTo(6, 10, 20, 10, 26, 10);
+        p.setPen(QPen(pal.steelRight, 8.0, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(tubePath);
+        p.setPen(QPen(pal.steelTop, 4.5, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(tubePath);
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeActive);
+        p.drawEllipse(QPointF(6, 24), 4.0, 2.3);
+        break;
+    }
+    case CadIconId::Loft: {
+        QPolygonF bot{QPointF(5, 25), QPointF(16, 29), QPointF(27, 25), QPointF(16, 21)};
+        QLinearGradient g(8, 7, 24, 26);
+        g.setColorAt(0.0, pal.orangeLight);
+        g.setColorAt(1.0, pal.steelLeft);
+        QPainterPath body;
+        body.moveTo(5, 25);
+        body.lineTo(10, 9);
+        body.lineTo(22, 9);
+        body.lineTo(27, 25);
+        body.closeSubpath();
+        p.setPen(edgePen);
+        p.setBrush(g);
+        p.drawPath(body);
+        p.setBrush(pal.steelRight);
+        p.drawPolygon(bot);
+        p.setPen(orangePen);
+        p.setBrush(pal.orangeLight);
+        p.drawEllipse(QPointF(16, 9), 6.0, 3.0);
+        break;
+    }
+    case CadIconId::Hole: {
+        drawIsoBox(p, 16, 17, 10.5, 5.8, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        p.setPen(QPen(pal.orangeActive, 1.6));
+        p.setBrush(pal.orangeActive);
+        p.drawEllipse(QPointF(16, 11.5), 4.4, 2.4);
+        p.setPen(QPen(pal.orangeLight, 1.3, Qt::DashLine));
+        p.drawLine(QPointF(11.6, 11.5), QPointF(11.6, 22.0));
+        p.drawLine(QPointF(20.4, 11.5), QPointF(20.4, 22.0));
+        break;
+    }
+    case CadIconId::Thread: {
+        drawIsoCylinder(p, 16, 7.5, 7.5, 3.5, 17.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        p.setPen(QPen(pal.orangeActive, 1.8));
+        for (int y = 12; y <= 22; y += 3) {
+            p.drawArc(QRectF(8.5, y - 2.0, 15.0, 5.0), 190 * 16, 160 * 16);
+        }
+        break;
+    }
+    case CadIconId::EdgeBlend: {
+        drawIsoBox(p, 16, 17, 10.0, 5.6, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        QPainterPath blendStrip;
+        blendStrip.moveTo(16, 17.4);
+        blendStrip.quadTo(21.5, 15.5, 26, 11.8);
+        blendStrip.lineTo(26, 14.5);
+        blendStrip.quadTo(21.5, 18.2, 16, 20.2);
+        blendStrip.closeSubpath();
+        p.setPen(QPen(pal.orangeActive, 1.2));
+        p.setBrush(pal.orangeActive);
+        p.drawPath(blendStrip);
+        break;
+    }
+    case CadIconId::Chamfer: {
+        drawIsoBox(p, 16, 17, 10.0, 5.6, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        QPolygonF bevel{QPointF(6, 11.8), QPointF(16, 17.4), QPointF(16, 20.4), QPointF(6, 14.8)};
+        p.setPen(QPen(pal.orangeActive, 1.2));
+        p.setBrush(pal.orangeActive);
+        p.drawPolygon(bevel);
+        break;
+    }
+    case CadIconId::Shell: {
+        drawIsoBox(p, 16, 17, 10.5, 5.8, 10.5, pal.orangeLight, pal.steelLeft, pal.steelRight, edgePen);
+        QPolygonF cavity{QPointF(16, 8.2), QPointF(23.0, 11.8), QPointF(16, 15.4), QPointF(9.0, 11.8)};
+        p.setPen(edgePen);
+        p.setBrush(pal.steelRight.darker(130));
+        p.drawPolygon(cavity);
+        break;
+    }
+    case CadIconId::Draft: {
+        QPolygonF front{QPointF(6, 25), QPointF(16, 29), QPointF(16, 14), QPointF(9, 10)};
+        QPolygonF right{QPointF(16, 29), QPointF(26, 25), QPointF(23, 10), QPointF(16, 14)};
+        QPolygonF top{QPointF(9, 10), QPointF(16, 6.5), QPointF(23, 10), QPointF(16, 14)};
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawPolygon(front);
+        p.setBrush(pal.orangeActive);
+        p.drawPolygon(right);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(top);
+        break;
+    }
+    case CadIconId::Rib: {
+        QPolygonF lWall{QPointF(6, 7), QPointF(11, 7), QPointF(11, 22), QPointF(26, 22), QPointF(26, 27), QPointF(6, 27)};
+        QPolygonF gusset{QPointF(11, 9), QPointF(24, 22), QPointF(11, 22)};
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawPolygon(lWall);
+        p.setBrush(pal.orangeActive);
+        p.drawPolygon(gusset);
+        break;
+    }
+    case CadIconId::Cylinder: {
+        drawIsoCylinder(p, 16, 8.0, 8.5, 4.2, 16.0, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        break;
+    }
+    case CadIconId::Cone: {
+        QPainterPath cone;
+        cone.moveTo(16, 5);
+        cone.lineTo(7, 23);
+        cone.arcTo(QRectF(7, 19, 18, 8), 180, 180);
+        cone.closeSubpath();
+        QLinearGradient g(7, 15, 25, 15);
+        g.setColorAt(0.0, pal.steelTop);
+        g.setColorAt(1.0, pal.steelRight);
+        p.setPen(edgePen);
+        p.setBrush(g);
+        p.drawPath(cone);
+        break;
+    }
+    case CadIconId::Sphere: {
+        QRadialGradient rg(QPointF(12.5, 11.5), 13.0);
+        rg.setColorAt(0.0, Qt::white);
+        rg.setColorAt(0.35, pal.steelTop);
+        rg.setColorAt(1.0, pal.steelRight);
+        p.setPen(edgePen);
+        p.setBrush(rg);
+        p.drawEllipse(QPointF(16, 16), 11.0, 11.0);
+        break;
+    }
+    case CadIconId::BoolUnite: {
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeLight);
+        p.drawEllipse(QPointF(12.5, 16), 8.0, 8.0);
+        p.drawEllipse(QPointF(19.5, 16), 8.0, 8.0);
+        break;
+    }
+    case CadIconId::BoolSubtract: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawEllipse(QPointF(12.5, 16), 8.2, 8.2);
+        p.setPen(QPen(pal.orangeActive, 1.8, Qt::DashLine));
+        p.setBrush(pal.paperBg);
+        p.drawEllipse(QPointF(20.0, 14.5), 7.2, 7.2);
+        break;
+    }
+    case CadIconId::BoolIntersect: {
+        p.setPen(QPen(pal.subtleGrid, 1.2, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(12.5, 16), 8.2, 8.2);
+        p.drawEllipse(QPointF(19.5, 16), 8.2, 8.2);
+        QPainterPath a, b;
+        a.addEllipse(QPointF(12.5, 16), 8.2, 8.2);
+        b.addEllipse(QPointF(19.5, 16), 8.2, 8.2);
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeActive);
+        p.drawPath(a.intersected(b));
+        break;
+    }
+    case CadIconId::SplitBody: {
+        drawIsoBox(p, 16, 17, 9.5, 5.2, 9.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        p.setPen(QPen(pal.orangeActive, 2.4));
+        p.drawLine(QPointF(5, 8), QPointF(27, 25));
+        break;
+    }
+    case CadIconId::PatternLinear: {
+        for (int r = 0; r < 2; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                p.setPen(thinPen);
+                p.setBrush((r == 0 && c == 0) ? pal.orangeActive : pal.steelLeft);
+                p.drawRect(QRectF(5 + c * 8, 7 + r * 10, 6, 6));
+            }
+        }
+        break;
+    }
+    case CadIconId::PatternCircular: {
+        p.setPen(QPen(pal.subtleGrid, 1.0, Qt::DashLine));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(16, 16), 9.5, 9.5);
+        for (int i = 0; i < 6; ++i) {
+            const double a = i * 3.141592653589793 / 3.0 - 1.5708;
+            const QPointF pt(16.0 + 9.5 * std::cos(a), 16.0 + 9.5 * std::sin(a));
+            p.setPen(thinPen);
+            p.setBrush(i == 0 ? pal.orangeActive : pal.steelLeft);
+            p.drawEllipse(pt, 2.8, 2.8);
+        }
+        break;
+    }
+    case CadIconId::MirrorBody: {
+        p.setPen(QPen(pal.orangeActive, 1.6, Qt::DashDotLine));
+        p.drawLine(QPointF(16, 3), QPointF(16, 29));
+        drawIsoBox(p, 9.2, 17.5, 5.2, 3.0, 7.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        drawIsoBox(p, 22.8, 17.5, 5.2, 3.0, 7.5, pal.orangeLight, pal.orangeActive, QColor("#B45309"), thinPen);
+        break;
+    }
+    case CadIconId::DatumCsys: {
+        const QPointF o(13, 19);
+        drawArrow(p, o, QPointF(27, 23), QColor("#DC2626"), 2.2, 5.0);
+        drawArrow(p, o, QPointF(5, 25), QColor("#16A34A"), 2.2, 5.0);
+        drawArrow(p, o, QPointF(13, 5), QColor("#2563EB"), 2.2, 5.0);
+        drawVertexDot(p, o, pal.orangeLight, pal.outline);
+        break;
+    }
+    case CadIconId::DatumPlane: {
+        QPolygonF pl{QPointF(5, 19), QPointF(17, 26), QPointF(27, 13), QPointF(15, 6)};
+        QColor fill = pal.tealCurve;
+        fill.setAlpha(95);
+        p.setPen(QPen(pal.tealCurve, 1.7));
+        p.setBrush(fill);
+        p.drawPolygon(pl);
+        break;
+    }
+    case CadIconId::DatumAxis: {
+        p.setPen(QPen(pal.tealCurve, 2.2, Qt::DashDotLine));
+        p.drawLine(QPointF(6, 26), QPointF(26, 6));
+        drawArrow(p, QPointF(21, 11), QPointF(26.5, 5.5), pal.orangeActive, 2.0, 5.0);
+        break;
+    }
+
+    // --- Synchronous Modeling (ADM) ---
+    case CadIconId::SyncMoveFace: {
+        drawIsoBox(p, 14, 17.5, 8.5, 4.8, 9.0, pal.steelTop, pal.steelLeft, pal.orangeActive, edgePen);
+        drawArrow(p, QPointF(19, 17), QPointF(29, 13), pal.orangeActive, 2.3, 5.2);
+        break;
+    }
+    case CadIconId::SyncPullFace: {
+        drawIsoBox(p, 16, 19, 9.0, 5.0, 8.5, pal.orangeActive, pal.steelLeft, pal.steelRight, edgePen);
+        drawArrow(p, QPointF(16, 13), QPointF(16, 4), pal.orangeActive, 2.4, 5.4);
+        break;
+    }
+    case CadIconId::SyncDeleteFace: {
+        drawIsoBox(p, 16, 17, 9.5, 5.2, 9.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        p.setPen(QPen(pal.redAlert, 2.6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(18, 15), QPointF(25, 22));
+        p.drawLine(QPointF(25, 15), QPointF(18, 22));
+        break;
+    }
+    case CadIconId::SyncResizeBlend: {
+        drawIsoBox(p, 16, 17.5, 9.5, 5.2, 9.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        p.setPen(QPen(pal.orangeActive, 2.8));
+        p.drawArc(QRectF(13, 9, 12, 12), 0, 120 * 16);
+        drawArrow(p, QPointF(21, 12), QPointF(27, 6), pal.orangeActive, 1.8, 4.5);
+        break;
+    }
+    case CadIconId::SyncResizeFace: {
+        drawIsoCylinder(p, 16, 9, 7.0, 3.5, 14.0, pal.orangeLight, pal.orangeActive, QColor("#B45309"), edgePen);
+        drawArrow(p, QPointF(9, 16), QPointF(3, 16), pal.tealCurve, 1.8, 4.2);
+        drawArrow(p, QPointF(23, 16), QPointF(29, 16), pal.tealCurve, 1.8, 4.2);
+        break;
+    }
+
+    // --- Curves & Surfaces ---
+    case CadIconId::CurveHelix: {
+        QPainterPath hx;
+        hx.moveTo(9, 26);
+        for (int i = 1; i <= 40; ++i) {
+            const double t = i / 40.0;
+            const double ang = t * 3.0 * 2.0 * 3.141592653589793;
+            hx.lineTo(16.0 + 8.5 * std::cos(ang), 26.0 - t * 21.0 + 2.2 * std::sin(ang));
+        }
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(hx);
+        break;
+    }
+    case CadIconId::CurveBridge: {
+        p.setPen(curvePen);
+        p.drawLine(QPointF(4, 25), QPointF(10, 13));
+        p.drawLine(QPointF(22, 13), QPointF(28, 25));
+        QPainterPath br;
+        br.moveTo(10, 13);
+        br.cubicTo(13, 6, 19, 6, 22, 13);
+        p.setPen(orangePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(br);
+        break;
+    }
+    case CadIconId::CurveIntersect: {
+        p.setPen(thinPen);
+        p.setBrush(pal.steelLeft);
+        p.drawPolygon(QPolygonF{QPointF(4, 20), QPointF(18, 27), QPointF(28, 15), QPointF(14, 8)});
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(QPolygonF{QPointF(9, 6), QPointF(23, 6), QPointF(23, 25), QPointF(9, 25)});
+        p.setPen(QPen(pal.orangeActive, 2.8));
+        p.drawLine(QPointF(9, 13), QPointF(23, 20));
+        break;
+    }
+    case CadIconId::SurfRuled: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(QPolygonF{QPointF(5, 24), QPointF(9, 8), QPointF(25, 10), QPointF(27, 25)});
+        p.setPen(orangePen);
+        p.drawLine(QPointF(9, 8), QPointF(25, 10));
+        p.drawLine(QPointF(5, 24), QPointF(27, 25));
+        break;
+    }
+    case CadIconId::SurfFillNSided: {
+        QPolygonF poly;
+        for (int i = 0; i < 5; ++i) {
+            const double a = i * 2.0 * 3.141592653589793 / 5.0 - 1.5708;
+            poly << QPointF(16.0 + 11.0 * std::cos(a), 16.5 + 11.0 * std::sin(a));
+        }
+        p.setPen(orangePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(poly);
+        break;
+    }
+    case CadIconId::SurfOffset: {
+        QPainterPath s1;
+        s1.moveTo(5, 23);
+        s1.quadTo(16, 15, 27, 23);
+        QPainterPath s2;
+        s2.moveTo(5, 13);
+        s2.quadTo(16, 5, 27, 13);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(s1);
+        p.setPen(orangePen);
+        p.drawPath(s2);
+        drawArrow(p, QPointF(16, 18), QPointF(16, 10), pal.orangeActive, 1.8, 4.2);
+        break;
+    }
+    case CadIconId::SurfTrim: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(5, 7, 22, 18));
+        p.setBrush(pal.paperBg);
+        p.setPen(orangePen);
+        p.drawEllipse(QPointF(19, 16), 5.5, 5.5);
+        break;
+    }
+    case CadIconId::SurfSew: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(4, 7, 12, 18));
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(16, 7, 12, 18));
+        p.setPen(QPen(pal.orangeActive, 2.0));
+        for (int y = 10; y <= 22; y += 4) {
+            p.drawLine(QPointF(13, y), QPointF(19, y));
+        }
+        break;
+    }
+    case CadIconId::SurfThicken: {
+        drawIsoBox(p, 16, 17, 10.5, 5.5, 4.5, pal.orangeLight, pal.orangeActive, pal.steelRight, edgePen);
+        drawArrow(p, QPointF(16, 11), QPointF(16, 4), pal.tealCurve, 2.0, 4.5);
+        break;
+    }
+
+    // --- Sheet Metal ---
+    case CadIconId::SmdTab: {
+        drawIsoBox(p, 16, 18, 11.0, 6.0, 3.2, pal.steelTop, pal.orangeActive, pal.steelRight, edgePen);
+        break;
+    }
+    case CadIconId::SmdContourFlange: {
+        QPainterPath cf;
+        cf.moveTo(5, 23);
+        cf.lineTo(5, 11);
+        cf.lineTo(17, 11);
+        cf.lineTo(22, 23);
+        cf.lineTo(28, 23);
+        p.setPen(QPen(pal.orangeActive, 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(cf);
+        break;
+    }
+    case CadIconId::SmdHem: {
+        QPainterPath hem;
+        hem.moveTo(5, 23);
+        hem.lineTo(24, 23);
+        hem.arcTo(QRectF(20, 13, 8, 10), -90, 180);
+        hem.lineTo(13, 13);
+        p.setPen(QPen(pal.orangeActive, 3.2, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(hem);
+        break;
+    }
+    case CadIconId::SmdUnbend: {
+        p.setPen(QPen(pal.subtleGrid, 2.2, Qt::DashLine));
+        p.drawLine(QPointF(15, 23), QPointF(15, 9));
+        p.setPen(QPen(pal.steelLeft, 3.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(5, 23), QPointF(15, 23));
+        p.setPen(QPen(pal.orangeActive, 3.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(15, 23), QPointF(27, 23));
+        drawArrow(p, QPointF(17, 11), QPointF(25, 19), pal.orangeActive, 1.8, 4.5);
+        break;
+    }
+    case CadIconId::SmdCutout: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(QPolygonF{QPointF(4, 18), QPointF(16, 25), QPointF(28, 18), QPointF(16, 11)});
+        p.setPen(orangePen);
+        p.setBrush(pal.paperBg);
+        p.drawPolygon(QPolygonF{QPointF(12, 18), QPointF(16, 20.5), QPointF(20, 18), QPointF(16, 15.5)});
+        break;
+    }
+    case CadIconId::SmdDimple: {
+        p.setPen(QPen(pal.steelLeft, 3.0));
+        p.drawLine(QPointF(4, 14), QPointF(10, 14));
+        p.drawLine(QPointF(22, 14), QPointF(28, 14));
+        p.setPen(QPen(pal.orangeActive, 3.0));
+        p.drawLine(QPointF(10, 14), QPointF(12, 22));
+        p.drawLine(QPointF(12, 22), QPointF(20, 22));
+        p.drawLine(QPointF(20, 22), QPointF(22, 14));
+        break;
+    }
+    case CadIconId::SmdFlatPattern: {
+        QPolygonF cross{
+            QPointF(11, 4), QPointF(21, 4), QPointF(21, 11), QPointF(28, 11),
+            QPointF(28, 21), QPointF(21, 21), QPointF(21, 28), QPointF(11, 28),
+            QPointF(11, 21), QPointF(4, 21), QPointF(4, 11), QPointF(11, 11)};
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(cross);
+        p.setPen(QPen(pal.orangeActive, 1.2, Qt::DashLine));
+        p.drawRect(QRectF(11, 11, 10, 10));
+        break;
+    }
+
+    // --- Assembly & Reuse ---
+    case CadIconId::AssyAddComp: {
+        drawIsoBox(p, 13, 18, 8.0, 4.5, 8.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.greenOk);
+        p.drawEllipse(QPointF(23.5, 9.5), 5.5, 5.5);
+        p.setPen(QPen(Qt::white, 2.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(23.5, 6.8), QPointF(23.5, 12.2));
+        p.drawLine(QPointF(20.8, 9.5), QPointF(26.2, 9.5));
+        break;
+    }
+    case CadIconId::AssyMoveComp: {
+        drawIsoBox(p, 13, 18, 7.0, 4.0, 7.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        drawArrow(p, QPointF(16, 12), QPointF(16, 3.5), pal.tealCurve, 2.0, 4.5);
+        drawArrow(p, QPointF(19, 17), QPointF(28.5, 17), pal.orangeActive, 2.0, 4.5);
+        break;
+    }
+    case CadIconId::AssyMateTouch: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(5, 7, 9, 18));
+        p.setBrush(pal.orangeLight);
+        p.drawRect(QRectF(18, 7, 9, 18));
+        p.setPen(QPen(pal.orangeActive, 2.4));
+        p.drawLine(QPointF(14, 7), QPointF(14, 25));
+        p.drawLine(QPointF(18, 7), QPointF(18, 25));
+        break;
+    }
+    case CadIconId::AssyMateConcentric: {
+        p.setPen(QPen(pal.tealCurve, 2.2));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(16, 16), 10.5, 10.5);
+        p.setPen(QPen(pal.orangeActive, 2.2));
+        p.drawEllipse(QPointF(16, 16), 5.2, 5.2);
+        drawVertexDot(p, QPointF(16, 16), pal.orangeActive, pal.outline);
+        break;
+    }
+    case CadIconId::AssyMateDistance: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(4, 8, 6, 16));
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(22, 8, 6, 16));
+        drawArrow(p, QPointF(16, 16), QPointF(10.5, 16), pal.orangeActive, 1.8, 4.0);
+        drawArrow(p, QPointF(16, 16), QPointF(21.5, 16), pal.orangeActive, 1.8, 4.0);
+        break;
+    }
+    case CadIconId::AssyExplode: {
+        drawIsoBox(p, 16, 16, 5.0, 3.0, 5.0, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        drawArrow(p, QPointF(16, 10), QPointF(16, 3), pal.orangeActive, 1.8, 4.2);
+        drawArrow(p, QPointF(10, 20), QPointF(3.5, 25), pal.orangeActive, 1.8, 4.2);
+        drawArrow(p, QPointF(22, 20), QPointF(28.5, 25), pal.orangeActive, 1.8, 4.2);
+        break;
+    }
+    case CadIconId::AssyInterference: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(5, 8, 13, 13));
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(14, 12, 13, 13));
+        p.setBrush(pal.redAlert);
+        p.drawRect(QRectF(14, 12, 4, 9));
+        break;
+    }
+    case CadIconId::ReuseBolt: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(QPolygonF{QPointF(7, 8), QPointF(11, 5), QPointF(21, 5), QPointF(25, 8), QPointF(25, 12), QPointF(7, 12)});
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(12, 12, 8, 16));
+        p.setPen(QPen(pal.orangeActive, 1.4));
+        for (int y = 16; y <= 25; y += 3) {
+            p.drawLine(QPointF(12, y), QPointF(20, y - 1.2));
+        }
+        break;
+    }
+    case CadIconId::ReuseNut: {
+        QPolygonF hex;
+        for (int i = 0; i < 6; ++i) {
+            const double a = i * 3.141592653589793 / 3.0;
+            hex << QPointF(16.0 + 11.0 * std::cos(a), 16.0 + 11.0 * std::sin(a));
+        }
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPolygon(hex);
+        p.setBrush(pal.paperBg);
+        p.setPen(orangePen);
+        p.drawEllipse(QPointF(16, 16), 5.0, 5.0);
+        break;
+    }
+    case CadIconId::ReuseBearing: {
+        p.setPen(edgePen);
+        p.setBrush(pal.steelLeft);
+        p.drawEllipse(QPointF(16, 16), 11.5, 11.5);
+        p.setBrush(pal.paperBg);
+        p.drawEllipse(QPointF(16, 16), 8.2, 8.2);
+        p.setBrush(pal.steelTop);
+        p.drawEllipse(QPointF(16, 16), 5.0, 5.0);
+        p.setBrush(pal.paperBg);
+        p.drawEllipse(QPointF(16, 16), 2.8, 2.8);
+        for (int i = 0; i < 8; ++i) {
+            const double a = i * 2.0 * 3.141592653589793 / 8.0;
+            p.setPen(Qt::NoPen);
+            p.setBrush(pal.orangeActive);
+            p.drawEllipse(QPointF(16.0 + 6.6 * std::cos(a), 16.0 + 6.6 * std::sin(a)), 1.45, 1.45);
+        }
+        break;
+    }
+    case CadIconId::ReuseGear: {
+        QPainterPath gear;
+        const int teeth = 8;
+        for (int i = 0; i < teeth * 2; ++i) {
+            const double r = (i % 2 == 0) ? 12.0 : 9.0;
+            const double a1 = (i * 3.141592653589793) / teeth - 0.14;
+            const double a2 = (i * 3.141592653589793) / teeth + 0.14;
+            const QPointF p1(16.0 + r * std::cos(a1), 16.0 + r * std::sin(a1));
+            const QPointF p2(16.0 + r * std::cos(a2), 16.0 + r * std::sin(a2));
+            if (i == 0) gear.moveTo(p1);
+            else gear.lineTo(p1);
+            gear.lineTo(p2);
+        }
+        gear.closeSubpath();
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawPath(gear);
+        p.setBrush(pal.paperBg);
+        p.setPen(orangePen);
+        p.drawEllipse(QPointF(16, 16), 4.2, 4.2);
+        break;
+    }
+
+    // --- View, PMI & Analysis ---
+    case CadIconId::ViewFit: {
+        drawIsoBox(p, 16, 16.5, 6.5, 3.8, 6.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
+        p.setPen(QPen(pal.orangeActive, 2.0));
+        p.drawLine(QPointF(4, 10), QPointF(4, 4));  p.drawLine(QPointF(4, 4), QPointF(10, 4));
+        p.drawLine(QPointF(28, 10), QPointF(28, 4)); p.drawLine(QPointF(28, 4), QPointF(22, 4));
+        p.drawLine(QPointF(4, 22), QPointF(4, 28)); p.drawLine(QPointF(4, 28), QPointF(10, 28));
+        p.drawLine(QPointF(28, 22), QPointF(28, 28)); p.drawLine(QPointF(28, 28), QPointF(22, 28));
+        break;
+    }
+    case CadIconId::ViewSection: {
+        drawIsoBox(p, 15, 17, 9.5, 5.2, 9.5, pal.steelTop, pal.steelLeft, pal.orangeLight, edgePen);
+        p.setPen(QPen(pal.orangeActive, 1.3));
+        for (int s = 0; s < 4; ++s) {
+            p.drawLine(QPointF(16 + s * 2.2, 22 - s * 1.1), QPointF(19 + s * 2.0, 14 - s * 0.8));
+        }
+        break;
+    }
+    case CadIconId::ViewShadedEdges: {
+        drawIsoBox(p, 16, 16.5, 10.0, 5.6, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight,
+                   QPen(pal.outline, 1.8));
+        break;
+    }
+    case CadIconId::ViewWireframe: {
+        p.setPen(QPen(pal.tealCurve, 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawPolygon(QPolygonF{QPointF(16, 5), QPointF(26, 10.5), QPointF(16, 16), QPointF(6, 10.5)});
+        p.drawPolygon(QPolygonF{QPointF(16, 17), QPointF(26, 22.5), QPointF(16, 28), QPointF(6, 22.5)});
+        p.drawLine(QPointF(6, 10.5), QPointF(6, 22.5));
+        p.drawLine(QPointF(16, 16), QPointF(16, 28));
+        p.drawLine(QPointF(26, 10.5), QPointF(26, 22.5));
+        break;
+    }
+    case CadIconId::ViewZebra: {
+        QPainterPath clipCircle;
+        clipCircle.addEllipse(QPointF(16, 16), 11.0, 11.0);
+        p.save();
+        p.setClipPath(clipCircle);
+        p.fillRect(QRectF(4, 4, 24, 24), Qt::white);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#18222D"));
+        for (int i = -2; i < 6; ++i) {
+            QPolygonF stripe{
+                QPointF(2 + i * 6, 4), QPointF(5.2 + i * 6, 4),
+                QPointF(11.2 + i * 6, 28), QPointF(8 + i * 6, 28)};
+            p.drawPolygon(stripe);
+        }
+        p.restore();
+        p.setPen(edgePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(16, 16), 11.0, 11.0);
+        break;
+    }
+    case CadIconId::Measure: {
+        p.save();
+        p.translate(16, 16);
+        p.rotate(-35);
+        p.setPen(edgePen);
+        p.setBrush(pal.orangeLight);
+        p.drawRect(QRectF(-13, -4.5, 26, 9));
+        p.setPen(thinPen);
+        for (int x = -10; x <= 10; x += 4) {
+            p.drawLine(QPointF(x, -4.5), QPointF(x, (x % 8 == 0) ? 0.5 : -1.5));
+        }
+        p.restore();
+        break;
+    }
+    case CadIconId::Expressions: {
+        p.setPen(Qt::NoPen);
+        p.setBrush(darkTheme ? QColor("#0086B3") : QColor("#006487"));
+        p.drawRoundedRect(QRectF(4, 6, 24, 20), 4, 4);
+        QFont f(QStringLiteral("Georgia"), 11);
+        f.setItalic(true);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(4, 5, 24, 21), Qt::AlignCenter, QStringLiteral("fx"));
+        break;
+    }
+    case CadIconId::MaterialAssign: {
+        QConicalGradient cg(QPointF(16, 16), 45.0);
+        cg.setColorAt(0.0, QColor("#E2E8F0"));
+        cg.setColorAt(0.25, QColor("#64748B"));
+        cg.setColorAt(0.5, QColor("#F59E0B"));
+        cg.setColorAt(0.75, QColor("#94A3B8"));
+        cg.setColorAt(1.0, QColor("#E2E8F0"));
+        p.setPen(edgePen);
+        p.setBrush(cg);
+        p.drawEllipse(QPointF(16, 16), 11.0, 11.0);
+        break;
+    }
+    case CadIconId::Layers: {
+        const std::array<QColor, 3> cols{pal.steelRight, pal.steelLeft, pal.orangeLight};
+        for (int i = 0; i < 3; ++i) {
+            const double y = 21.0 - i * 5.0;
+            p.setPen(thinPen);
+            p.setBrush(cols[static_cast<std::size_t>(i)]);
+            p.drawPolygon(QPolygonF{QPointF(5, y), QPointF(16, y + 5), QPointF(27, y), QPointF(16, y - 5)});
+        }
+        break;
+    }
+    case CadIconId::AnalyzeDraft:
+    case CadIconId::AnalyzeThickness:
+    case CadIconId::AnalyzeCurvature:
+    case CadIconId::AnalyzeDeviation: {
+        QLinearGradient rainbow(5, 6, 27, 26);
+        rainbow.setColorAt(0.0, QColor("#2563EB"));
+        rainbow.setColorAt(0.25, QColor("#06B6D4"));
+        rainbow.setColorAt(0.5, QColor("#22C55E"));
+        rainbow.setColorAt(0.75, QColor("#EAB308"));
+        rainbow.setColorAt(1.0, QColor("#EF4444"));
+        p.setPen(edgePen);
+        p.setBrush(rainbow);
+        if (id == CadIconId::AnalyzeCurvature) {
+            p.drawEllipse(QPointF(16, 18), 10.5, 7.5);
+            p.setPen(QPen(pal.orangeActive, 1.4));
+            for (int x = 8; x <= 24; x += 4) {
+                p.drawLine(QPointF(x, 12), QPointF(x, 4));
+            }
+        } else if (id == CadIconId::AnalyzeThickness) {
+            p.drawRoundedRect(QRectF(5, 8, 22, 16), 3, 3);
+            drawArrow(p, QPointF(16, 8), QPointF(16, 14), Qt::white, 1.6, 3.6);
+            drawArrow(p, QPointF(16, 24), QPointF(16, 18), Qt::white, 1.6, 3.6);
+        } else {
+            p.drawPolygon(QPolygonF{QPointF(16, 5), QPointF(27, 11), QPointF(24, 26), QPointF(8, 26), QPointF(5, 11)});
+        }
+        break;
+    }
+    case CadIconId::PmiGdt:
+    case CadIconId::DraftGdt: {
+        p.setPen(edgePen);
+        p.setBrush(pal.paperBg);
+        p.drawRect(QRectF(3.5, 10.0, 25.0, 12.0));
+        p.drawLine(QPointF(11.5, 10.0), QPointF(11.5, 22.0));
+        p.drawLine(QPointF(21.5, 10.0), QPointF(21.5, 22.0));
+        p.setPen(QPen(pal.orangeActive, 1.5));
+        p.drawEllipse(QPointF(7.5, 16.0), 2.3, 2.3);
+        p.drawLine(QPointF(4.8, 16.0), QPointF(10.2, 16.0));
+        p.drawLine(QPointF(7.5, 13.3), QPointF(7.5, 18.7));
+        QFont f(QStringLiteral("Segoe UI"), 6);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(pal.outline);
+        p.drawText(QRectF(11.5, 10, 10, 12), Qt::AlignCenter, QStringLiteral("0.02"));
+        p.drawText(QRectF(21.5, 10, 7, 12), Qt::AlignCenter, QStringLiteral("A"));
+        break;
+    }
+
+    // --- 2D Drafting ---
+    case CadIconId::DraftNewSheet: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(QPen(pal.greenOk, 2.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(12, 11), QPointF(12, 19));
+        p.drawLine(QPointF(8, 15), QPointF(16, 15));
+        break;
+    }
+    case CadIconId::DraftBaseView: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(QPen(pal.tealCurve, 1.8));
+        p.setBrush(pal.steelTop);
+        p.drawRect(QRectF(7.5, 9.5, 11.0, 9.5));
+        break;
+    }
+    case CadIconId::DraftProjView: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(thinPen);
+        p.setBrush(pal.steelLeft);
+        p.drawRect(QRectF(6, 10, 8, 8));
+        drawArrow(p, QPointF(15, 14), QPointF(20, 14), pal.orangeActive, 1.6, 3.8);
+        p.setPen(QPen(pal.orangeActive, 1.6));
+        p.setBrush(pal.orangeLight);
+        p.drawRect(QRectF(20.5, 10, 5.5, 8));
+        break;
+    }
+    case CadIconId::DraftSectionView: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(QPen(pal.tealCurve, 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(7, 9, 13, 10));
+        p.setPen(QPen(pal.orangeActive, 1.2));
+        for (int s = 0; s < 4; ++s) {
+            p.drawLine(QPointF(8 + s * 3, 18), QPointF(11 + s * 3, 10));
+        }
+        break;
+    }
+    case CadIconId::DraftDetailView: {
+        drawDrawingSheetFrame(p, pal);
+        p.setPen(QPen(pal.orangeActive, 1.8));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(QPointF(14, 15), 5.5, 5.5);
+        p.setPen(thinPen);
+        p.drawLine(QPointF(9, 15), QPointF(19, 15));
+        p.drawLine(QPointF(14, 10), QPointF(14, 20));
+        break;
+    }
+    case CadIconId::DraftRoughness: {
+        QPainterPath ra;
+        ra.moveTo(7, 17);
+        ra.lineTo(12, 25);
+        ra.lineTo(20, 9);
+        ra.lineTo(27, 9);
+        p.setPen(QPen(pal.orangeActive, 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(ra);
+        p.drawLine(QPointF(9.5, 17), QPointF(17.0, 17));
+        break;
+    }
+    case CadIconId::DraftBalloon: {
+        p.setPen(QPen(pal.orangeActive, 1.8));
+        p.drawLine(QPointF(6, 26), QPointF(14, 17));
+        p.setBrush(pal.paperBg);
+        p.drawEllipse(QPointF(19, 12), 7.5, 7.5);
+        QFont f(QStringLiteral("Segoe UI"), 8);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(pal.outline);
+        p.drawText(QRectF(11.5, 4.5, 15, 15), Qt::AlignCenter, QStringLiteral("1"));
+        break;
+    }
+    case CadIconId::DraftBomTable: {
+        p.setPen(edgePen);
+        p.setBrush(pal.paperBg);
+        p.drawRect(QRectF(4, 6, 24, 20));
+        p.setBrush(pal.tealCurve);
+        p.drawRect(QRectF(4, 6, 24, 6));
+        p.setPen(thinPen);
+        p.drawLine(QPointF(4, 16), QPointF(28, 16));
+        p.drawLine(QPointF(4, 21), QPointF(28, 21));
+        p.drawLine(QPointF(11, 6), QPointF(11, 26));
+        p.drawLine(QPointF(21, 6), QPointF(21, 26));
+        break;
+    }
+    }
+
+    return pm;
+}
+
+QIcon VectorIcons::icon(CadIconId id, bool darkTheme) {
+    static std::mutex cacheMutex;
+    static std::map<std::pair<int, bool>, QIcon> iconCache;
+
+    const auto key = std::make_pair(static_cast<int>(id), darkTheme);
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto it = iconCache.find(key);
+        if (it != iconCache.end()) {
+            return it->second;
+        }
+    }
+
+    QIcon ico;
+    for (int sz : {16, 24, 32, 48}) {
+        ico.addPixmap(pixmap(id, sz, 1.0, darkTheme), QIcon::Normal, QIcon::Off);
+        ico.addPixmap(pixmap(id, sz, 2.0, darkTheme), QIcon::Normal, QIcon::Off);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        iconCache.emplace(key, ico);
+    }
+    return ico;
+}
+
+// ============================================================================
+// CommandRegistry Implementation (120+ Authentic Siemens NX Commands)
+// ============================================================================
+
+namespace {
+
+CommandDef makeCmd(
+    const char* id,
+    const char* zh,
+    const char* en,
+    const char* tipZh,
+    const char* shortcut,
+    CadIconId icon,
+    bool largeBtn,
+    const char* tabZh,
+    const char* tabEn,
+    const char* grpZh,
+    const char* grpEn,
+    QStringList keywords,
+    std::vector<AppWorkbench> wbs) {
+    CommandDef c;
+    c.id = QString::fromUtf8(id);
+    c.titleZh = QString::fromUtf8(zh);
+    c.titleEn = QString::fromUtf8(en);
+    c.tooltipZh = QString::fromUtf8(tipZh);
+    c.shortcut = QString::fromUtf8(shortcut);
+    c.icon = icon;
+    c.largeRibbonButton = largeBtn;
+    c.ribbonTabZh = QString::fromUtf8(tabZh);
+    c.ribbonTabEn = QString::fromUtf8(tabEn);
+    c.ribbonGroupZh = QString::fromUtf8(grpZh);
+    c.ribbonGroupEn = QString::fromUtf8(grpEn);
+    c.searchKeywords = std::move(keywords);
+    c.workbenches = std::move(wbs);
+    return c;
+}
+
+} // namespace
+
+const std::vector<CommandDef>& CommandRegistry::allCommands() {
+    static const std::vector<CommandDef> kCommands = [] {
+        using W = AppWorkbench;
+        const std::vector<W> allWbs{
+            W::Gateway, W::Modeling, W::SketchTask, W::ShapeStudio,
+            W::SheetMetal, W::Assemblies, W::PmiAnalysis, W::Drafting};
+        const std::vector<W> all3D{
+            W::Modeling, W::ShapeStudio, W::SheetMetal, W::Assemblies, W::PmiAnalysis};
+
+        std::vector<CommandDef> v;
+        v.reserve(130);
+
+        // --- 1. File, Exchange & Edit (Gateway + Global) ---
+        v.push_back(makeCmd("UG_FILE_NEW", "新建部件", "New Part", "创建新的参数化 .ugnx 部件文档 (Ctrl+N)", "Ctrl+N",
+            CadIconId::FileNew, true, "文件", "File", "文档", "Document",
+            {"new", "新建", "part", "部件", "xj"}, {W::Gateway, W::Modeling}));
+        v.push_back(makeCmd("UG_FILE_OPEN", "打开部件", "Open Part", "打开本地 .ugnx 参数化部件存档 (Ctrl+O)", "Ctrl+O",
+            CadIconId::FileOpen, true, "文件", "File", "文档", "Document",
+            {"open", "打开", "load", "ugnx", "dk"}, {W::Gateway, W::Modeling}));
+        v.push_back(makeCmd("UG_FILE_SAVE", "保存部件", "Save Part", "保存完整特征历史、表达式、草图与 PMI 到 .ugnx (Ctrl+S)", "Ctrl+S",
+            CadIconId::FileSave, true, "文件", "File", "文档", "Document",
+            {"save", "保存", "ugnx", "bc"}, {W::Gateway, W::Modeling}));
+        v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "Ctrl+I",
+            CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
+            {"import", "step", "stp", "iges", "igs", "导入"}, {W::Gateway, W::Modeling, W::Assemblies}));
+        v.push_back(makeCmd("UG_FILE_EXPORT_STEP", "导出 STEP", "Export STEP", "导出精确 AP214/AP242 STEP 实体交换文件 (.step)", "",
+            CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
+            {"export", "step", "stp", "导出"}, {W::Gateway, W::Modeling, W::SheetMetal, W::Assemblies}));
+        v.push_back(makeCmd("UG_FILE_EXPORT_DXF", "导出 DXF", "Export DXF", "导出工程图或钣金展开轮廓为 AutoCAD R14/2018 DXF (.dxf)", "",
+            CadIconId::ExportDxf, false, "文件", "File", "数据交换", "Exchange",
+            {"export", "dxf", "dwg", "flat", "展开", "导出"}, {W::Gateway, W::SheetMetal, W::Drafting}));
+        v.push_back(makeCmd("UG_FILE_EXPORT_PDF", "导出 PDF", "Export PDF", "导出国标矢量工程图 PDF 图档 (.pdf)", "",
+            CadIconId::ExportPdf, false, "文件", "File", "数据交换", "Exchange",
+            {"export", "pdf", "print", "打印", "工程图"}, {W::Gateway, W::Drafting}));
+        v.push_back(makeCmd("UG_FILE_EXPORT_STL", "导出 STL", "Export STL", "导出高精度三角网格供 3D 打印 (.stl)", "",
+            CadIconId::ExportStep, false, "文件", "File", "数据交换", "Exchange",
+            {"export", "stl", "mesh", "3d打印"}, {W::Gateway, W::Modeling}));
+        v.push_back(makeCmd("UG_EDIT_UNDO", "撤销", "Undo", "回退上一步参数化建模操作 (Ctrl+Z)", "Ctrl+Z",
+            CadIconId::Undo, false, "文件", "File", "编辑", "Edit",
+            {"undo", "撤销", "回退"}, allWbs));
+        v.push_back(makeCmd("UG_EDIT_REDO", "重做", "Redo", "恢复已撤销的建模操作 (Ctrl+Y)", "Ctrl+Y",
+            CadIconId::Redo, false, "文件", "File", "编辑", "Edit",
+            {"redo", "重做", "恢复"}, allWbs));
+        v.push_back(makeCmd("UG_UI_THEME_TOGGLE", "切换主题", "Toggle Theme", "在 NX Horizon 浅色工业银蓝与深色工作室主题间切换", "",
+            CadIconId::ThemeSwitch, false, "视图", "View", "界面", "Interface",
+            {"theme", "dark", "light", "主题", "深色", "浅色"}, allWbs));
+
+        // --- 2. Showcase Builders (Gateway + All) ---
+        v.push_back(makeCmd("UG_DEMO_GEARBOX", "减速箱体样板", "Gearbox Housing Demo", "一键生成全参数化减速器轴承座箱体（草图+拉伸+凸台+沉头孔群+筋板+抽壳+圆角+倒角）", "",
+            CadIconId::AppModeling, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
+            {"demo", "gearbox", "减速器", "箱体", "样板", "示例"}, {W::Gateway, W::Modeling}));
+        v.push_back(makeCmd("UG_DEMO_SHEETMETAL", "电控机箱钣金样板", "Sheet Metal Enclosure Demo", "一键生成钣金电控盒（基体突出块+四边折弯边+卷边+百叶冲孔+折弯展开图）", "",
+            CadIconId::AppSheetMetal, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
+            {"demo", "sheetmetal", "钣金", "机箱", "展开"}, {W::Gateway, W::SheetMetal}));
+        v.push_back(makeCmd("UG_DEMO_ASSEMBLY", "齿轮传动装配样板", "Gear Assembly Demo", "一键构建渐开线齿轮副+深沟球轴承+GB5783六角螺栓装配体及约束求解/爆炸视图", "",
+            CadIconId::ReuseGear, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
+            {"demo", "assembly", "gear", "装配", "齿轮", "螺栓", "爆炸图"}, {W::Gateway, W::Assemblies}));
+        v.push_back(makeCmd("UG_DEMO_DRAWING", "国标工程图样板", "GB Standard Drawing Demo", "一键生成 A3 国标三视图+全剖视图+智能尺寸+形位公差+表面粗糙度+BOM明细表", "",
+            CadIconId::AppDrafting, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
+            {"demo", "drawing", "gb", "工程图", "三视图", "剖视图", "bom"}, {W::Gateway, W::Drafting}));
+
+        // --- 3. Sketch Task Environment (UG_SKETCH_*) ---
+        v.push_back(makeCmd("UG_SKETCH_CREATE", "草图", "Sketch", "在基准平面或实体平面上新建/进入任务环境草图", "S",
+            CadIconId::SketchCreate, true, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"sketch", "草图", "ct", "2d"}, {W::Modeling, W::ShapeStudio, W::SheetMetal}));
+        v.push_back(makeCmd("UG_SKETCH_FINISH", "完成草图", "Finish Sketch", "求解草图约束并退出草图任务环境返回三维建模 (Ctrl+Q)", "Ctrl+Q",
+            CadIconId::SketchFinish, true, "草图", "Sketch", "任务", "Task",
+            {"finish", "exit", "完成草图", "退出草图"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_PROFILE", "轮廓", "Profile", "连续绘制相连直线与相切圆弧轮廓链 (Z)", "Z",
+            CadIconId::SketchProfile, true, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"profile", "轮廓", "连续线", "lk"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_LINE", "直线", "Line", "绘制两点草图直线段并自动推理水平/竖直约束 (L)", "L",
+            CadIconId::SketchLine, true, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"line", "直线", "线段", "zx"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_CIRCLE", "圆", "Circle", "以圆心与半径/直径绘制草图圆 (O)", "O",
+            CadIconId::SketchCircle, true, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"circle", "圆", "yuan"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_ARC", "圆弧", "Arc", "通过三点（起点、弧上点、终点）绘制草图圆弧 (A)", "A",
+            CadIconId::SketchArc, true, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"arc", "圆弧", "yh"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_RECTANGLE", "矩形", "Rectangle", "通过两个对角顶点绘制带水平/竖直约束的矩形 (R)", "",
+            CadIconId::SketchRect, true, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"rectangle", "rect", "矩形", "jx"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_CENTER_RECT", "中心矩形", "Center Rectangle", "以中心点与宽高对称绘制中心矩形", "",
+            CadIconId::SketchRect, false, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"center rectangle", "中心矩形"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_SLOT", "长圆槽", "Obround Slot", "绘制带相切半圆端头的标准键槽/腰形孔轮廓", "",
+            CadIconId::SketchSlot, false, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"slot", "obround", "键槽", "腰形孔", "长圆槽"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_POLYGON", "多边形", "Polygon", "绘制内接或外切正六边形/正多边形", "",
+            CadIconId::SketchPolygon, false, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"polygon", "hexagon", "多边形", "六边形"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_SPLINE", "艺术样条", "Studio Spline", "通过插值型值点创建光滑 C2 样条曲线", "",
+            CadIconId::SketchSpline, false, "草图", "Sketch", "草图曲线", "Sketch Curves",
+            {"spline", "样条", "艺术样条"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_QUICK_TRIM", "快速修剪", "Quick Trim", "点击或划过曲线段在交点处精确打断修剪 (T)", "T",
+            CadIconId::SketchQuickTrim, true, "草图", "Sketch", "编辑曲线", "Edit Curves",
+            {"trim", "quick trim", "修剪", "快速修剪", "剪刀"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_FILLET", "草图圆角", "Sketch Fillet", "在两条相交草图直线拐角处创建相切圆弧过渡", "",
+            CadIconId::SketchFillet, true, "草图", "Sketch", "编辑曲线", "Edit Curves",
+            {"fillet", "corner", "草图圆角", "倒圆"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_OFFSET", "偏置曲线", "Offset Curve", "将选定草图曲线链按指定距离等距偏置", "",
+            CadIconId::SketchOffset, false, "草图", "Sketch", "编辑曲线", "Edit Curves",
+            {"offset", "偏置", "等距"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_MIRROR", "镜像曲线", "Mirror Curve", "绕中心线对称镜像复制草图实体并添加对称约束", "",
+            CadIconId::SketchMirror, false, "草图", "Sketch", "编辑曲线", "Edit Curves",
+            {"mirror", "镜像曲线", "对称"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_PROJECT", "投影曲线", "Project Curve", "将三维实体边或面边界正交投影到当前草图平面", "",
+            CadIconId::SketchProject, false, "草图", "Sketch", "编辑曲线", "Edit Curves",
+            {"project", "投影", "引用边"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_CONSTRAINT", "几何约束", "Geometric Constraints", "添加重合、相切、垂直、平行、同心、等长等 19 类草图几何约束 (C)", "C",
+            CadIconId::SketchConstraint, true, "草图", "Sketch", "约束与尺寸", "Constraints",
+            {"constraint", "几何约束", "相切", "同心", "垂直", "平行"}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_DIMENSION", "快速尺寸", "Rapid Dimension", "标注驱动尺寸（支持表达式公式联动与双击在线修改）(D)", "D",
+            CadIconId::SketchDimension, true, "草图", "Sketch", "约束与尺寸", "Constraints",
+            {"dimension", "rapid", "快速尺寸", "标注", "cc"}, {W::SketchTask}));
+
+        // --- 4. Datums & Parametric Solid Modeling (UG_MODELING_* / UG_DATUM_*) ---
+        v.push_back(makeCmd("UG_DATUM_PLANE", "基准平面", "Datum Plane", "按偏置距离、角度或两面中分面创建参数化基准平面", "",
+            CadIconId::DatumPlane, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"datum plane", "基准平面", "参考面"}, {W::Modeling, W::ShapeStudio, W::SheetMetal}));
+        v.push_back(makeCmd("UG_DATUM_AXIS", "基准轴", "Datum Axis", "通过圆柱轴心、两平面交线或两点创建基准轴", "",
+            CadIconId::DatumAxis, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"datum axis", "基准轴", "中心轴"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_DATUM_CSYS", "基准坐标系", "Datum CSYS", "创建右手正交 XC-YC-ZC 参数化基准坐标系", "",
+            CadIconId::DatumCsys, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"datum csys", "基准坐标系", "wcs"}, {W::Modeling, W::ShapeStudio}));
+
+        v.push_back(makeCmd("UG_MODELING_EXTRUDED_FEATURE", "拉伸", "Extrude", "将草图截面沿方向拉伸（支持对称、拔模、薄壁及布尔求并/求差/求交）(X)", "X",
+            CadIconId::Extrude, true, "主页", "Home", "设计特征", "Design Features",
+            {"extrude", "拉伸", "凸台", "挖槽", "ls"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_MODELING_REVOLVED_FEATURE", "旋转", "Revolve", "将草图截面绕回转轴旋转生成轴盘类实体或回转切除", "",
+            CadIconId::Revolve, true, "主页", "Home", "设计特征", "Design Features",
+            {"revolve", "旋转", "回转", "xz"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_MODELING_HOLE_FEATURE", "孔", "Hole", "创建直孔、沉头孔 (Counterbore)、埋头孔 (Countersink) 及标准钻尖角孔特征 (H)", "H",
+            CadIconId::Hole, true, "主页", "Home", "设计特征", "Design Features",
+            {"hole", "counterbore", "countersink", "孔", "沉头孔", "钻孔"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_THREAD_FEATURE", "螺纹", "Thread", "在圆柱外表面或内孔生成真实三维螺旋牙型螺纹特征", "",
+            CadIconId::Thread, false, "主页", "Home", "设计特征", "Design Features",
+            {"thread", "helix", "螺纹", "丝扣"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SWEEP_FEATURE", "扫掠", "Sweep", "将截面轮廓沿三维引导线路径扫掠成形", "",
+            CadIconId::Sweep, false, "主页", "Home", "扫掠与放样", "Sweep & Loft",
+            {"sweep", "扫掠", "沿引导线扫掠"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_MODELING_TUBE_FEATURE", "管", "Tube", "沿三维空间曲线直接生成指定外径与内径的圆管/线缆实体", "",
+            CadIconId::Tube, false, "主页", "Home", "扫掠与放样", "Sweep & Loft",
+            {"tube", "pipe", "管", "管道"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_MODELING_LOFT_FEATURE", "通过曲线组", "Through Curves (Loft)", "在多个截面轮廓间光顺放样生成实体或片体", "",
+            CadIconId::Loft, false, "主页", "Home", "扫掠与放样", "Sweep & Loft",
+            {"loft", "through curves", "放样", "通过曲线组"}, {W::Modeling, W::ShapeStudio}));
+
+        v.push_back(makeCmd("UG_MODELING_BLOCK_FEATURE", "长方体", "Block", "按原点与长宽高快速创建参数化长方体基本体", "",
+            CadIconId::Block, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"block", "box", "cube", "长方体", "方块"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_CYLINDER_FEATURE", "圆柱", "Cylinder", "按轴向、直径与高度创建参数化圆柱体", "",
+            CadIconId::Cylinder, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"cylinder", "圆柱", "圆棒"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_CONE_FEATURE", "圆锥", "Cone", "按底部直径、顶部直径与高度创建圆锥/圆台体", "",
+            CadIconId::Cone, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"cone", "圆锥", "圆台"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SPHERE_FEATURE", "球", "Sphere", "按球心与直径创建参数化球体", "",
+            CadIconId::Sphere, false, "主页", "Home", "基本体与草图", "Base & Sketch",
+            {"sphere", "ball", "球", "球体"}, {W::Modeling}));
+
+        v.push_back(makeCmd("UG_MODELING_BLENDS_EDGE", "边倒圆", "Edge Blend", "对选定边或相切边链执行等半径/变半径 G1 圆角过渡", "",
+            CadIconId::EdgeBlend, true, "主页", "Home", "细节特征", "Detail Features",
+            {"blend", "fillet", "边倒圆", "圆角", "倒圆"}, {W::Modeling, W::SheetMetal}));
+        v.push_back(makeCmd("UG_MODELING_CHAMFER_FEATURE", "倒斜角", "Chamfer", "对选定边执行对称距离、非对称距离或距离-角度倒斜角", "",
+            CadIconId::Chamfer, true, "主页", "Home", "细节特征", "Detail Features",
+            {"chamfer", "bevel", "倒斜角", "倒角"}, {W::Modeling, W::SheetMetal}));
+        v.push_back(makeCmd("UG_MODELING_HOLLOW_FEATURE", "抽壳", "Shell", "移除选定穿透面并将实体按指定壁厚掏空成薄壳腔体", "",
+            CadIconId::Shell, true, "主页", "Home", "细节特征", "Detail Features",
+            {"shell", "hollow", "抽壳", "薄壳"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_DRAFT_FEATURE", "拔模", "Draft", "相对于脱模方向与中性面为模具侧壁赋予拔模斜度", "",
+            CadIconId::Draft, false, "主页", "Home", "细节特征", "Detail Features",
+            {"draft", "拔模", "脱模斜度"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_RIB_FEATURE", "筋", "Rib", "由开敞草图轮廓向相邻腔壁自动延伸生成加强筋板", "",
+            CadIconId::Rib, false, "主页", "Home", "细节特征", "Detail Features",
+            {"rib", "web", "筋", "加强筋"}, {W::Modeling}));
+
+        v.push_back(makeCmd("UG_MODELING_UNITE", "合并", "Unite", "将目标体与工具体执行精确布尔求并运算", "",
+            CadIconId::BoolUnite, true, "主页", "Home", "组合", "Combine",
+            {"unite", "union", "boolean", "合并", "求并"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SUBTRACT", "减去", "Subtract", "从目标体中布尔切除工具体体积", "",
+            CadIconId::BoolSubtract, true, "主页", "Home", "组合", "Combine",
+            {"subtract", "cut", "boolean", "减去", "求差", "切除"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_INTERSECT", "相交", "Intersect", "保留目标体与工具体的公共布尔交集体积", "",
+            CadIconId::BoolIntersect, false, "主页", "Home", "组合", "Combine",
+            {"intersect", "boolean", "相交", "求交"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SPLIT_FEATURE", "拆分体", "Split Body", "使用基准平面或曲面将实体分割为多个独立实体", "",
+            CadIconId::SplitBody, false, "主页", "Home", "组合", "Combine",
+            {"split", "拆分体", "分割"}, {W::Modeling}));
+
+        v.push_back(makeCmd("UG_MODELING_PATTERN_LINEAR", "线性阵列", "Linear Pattern", "沿一个或两个方向等距阵列复制特征或实体", "",
+            CadIconId::PatternLinear, false, "主页", "Home", "关联复制", "Associative Copy",
+            {"pattern", "linear", "线性阵列", "矩形阵列"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_PATTERN_CIRCULAR", "圆形阵列", "Circular Pattern", "绕基准轴或圆柱轴线圆周均布阵列特征或实体", "",
+            CadIconId::PatternCircular, false, "主页", "Home", "关联复制", "Associative Copy",
+            {"pattern", "circular", "圆形阵列", "圆周阵列"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_MIRROR_FEATURE", "镜像几何体", "Mirror Geometry", "关于基准平面对称镜像实体或特征", "",
+            CadIconId::MirrorBody, false, "主页", "Home", "关联复制", "Associative Copy",
+            {"mirror", "镜像", "镜像几何体"}, {W::Modeling}));
+
+        // --- 5. Synchronous Modeling (ADM: UG_ADM_*) ---
+        v.push_back(makeCmd("UG_ADM_MOVE_FACE", "移动面", "Move Face", "同步建模：无需历史树直接平移/旋转选定面并自动延伸邻接拓扑", "",
+            CadIconId::SyncMoveFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {"move face", "adm", "同步建模", "移动面"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_PULL_FACE", "拉出面", "Pull Face", "同步建模：沿面法向直接偏置推拉平面或曲面（支持外部 STEP 模型！）", "",
+            CadIconId::SyncPullFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {"pull face", "offset region", "拉出面", "偏置区域"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_DELETE_FACE", "删除面", "Delete Face", "同步建模：移除圆角、孔或凹槽面并自动愈合延伸相邻面 (Defeaturing)", "",
+            CadIconId::SyncDeleteFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {"delete face", "heal", "删除面", "去特征"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RESIZE_BLEND", "调整圆角大小", "Resize Blend", "同步建模：直接修改已有圆角面（含无历史导入 STEP 圆角）的半径", "",
+            CadIconId::SyncResizeBlend, true, "同步建模", "Synchronous", "细节重设", "Resize",
+            {"resize blend", "调整圆角", "改圆角半径"}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RESIZE_FACE", "调整面大小", "Resize Face", "同步建模：直接修改圆柱孔或轴外圆面的直径尺寸", "",
+            CadIconId::SyncResizeFace, true, "同步建模", "Synchronous", "细节重设", "Resize",
+            {"resize face", "diameter", "调整面大小", "改孔径"}, {W::Modeling}));
+
+        // --- 6. 3D Curves & Shape Studio Surfaces (UG_CURVE_* / UG_SURF_*) ---
+        v.push_back(makeCmd("UG_CURVE_HELIX", "螺旋线", "Helix", "按螺距、圈数、直径与锥度生成精确三维螺旋曲线", "",
+            CadIconId::CurveHelix, true, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {"helix", "spiral", "螺旋线", "弹簧线"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_STUDIO_SPLINE", "三维艺术样条", "3D Studio Spline", "通过空间三维型值点构造高阶 NURBS 自由曲线", "",
+            CadIconId::Curve3DSpline, true, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {"3d spline", "nurbs", "三维样条", "空间曲线"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_BRIDGE", "桥接曲线", "Bridge Curve", "在两条空间边或曲线之间创建 G1/G2 连续桥接过渡曲线", "",
+            CadIconId::CurveBridge, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {"bridge", "桥接曲线", "混接曲线"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_INTERSECT", "相交曲线", "Intersection Curve", "求取两组曲面或实体面之间的精确三维交线", "",
+            CadIconId::CurveIntersect, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {"intersection curve", "相交曲线", "面交线"}, {W::Modeling, W::ShapeStudio}));
+
+        v.push_back(makeCmd("UG_SURF_RULED", "直纹面", "Ruled Surface", "在两条截面曲线之间线性扫掠生成直纹片体", "",
+            CadIconId::SurfRuled, true, "曲线与曲面", "Curves & Surfaces", "曲面造型", "Surfaces",
+            {"ruled", "直纹面", "曲面"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_THROUGH_CURVES", "通过曲线组曲面", "Through Curves Surface", "通过多条空间截面曲线蒙皮生成自由造型 NURBS 片体", "",
+            CadIconId::SurfThroughCurves, true, "曲线与曲面", "Curves & Surfaces", "曲面造型", "Surfaces",
+            {"through curves", "loft surface", "通过曲线组曲面", "蒙皮"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_FILL_NSIDED", "N边曲面", "N-Sided Surface", "用 G1 连续能量极小曲面补片封闭任意多边形边界孔洞", "",
+            CadIconId::SurfFillNSided, true, "曲线与曲面", "Curves & Surfaces", "曲面造型", "Surfaces",
+            {"n-sided", "fill", "patch", "n边曲面", "填充曲面"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_OFFSET", "偏置曲面", "Offset Surface", "将选定面沿法向等距偏置生成新片体", "",
+            CadIconId::SurfOffset, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {"offset surface", "偏置曲面"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_TRIM", "修剪片体", "Trim Sheet", "使用曲线或平面裁剪片体边界", "",
+            CadIconId::SurfTrim, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {"trim sheet", "修剪片体", "裁剪曲面"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_SEW", "缝合", "Sew", "将相邻片体沿公差边界缝合为壳体或封闭水密实体", "",
+            CadIconId::SurfSew, true, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {"sew", "stitch", "缝合", "片体转实体"}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_THICKEN", "加厚", "Thicken", "将曲面片体按指定正负厚度加厚为三维实体", "",
+            CadIconId::SurfThicken, true, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {"thicken", "加厚", "曲面加厚"}, {W::Modeling, W::ShapeStudio}));
+
+        // --- 7. Sheet Metal (UG_SMD_*) ---
+        v.push_back(makeCmd("UG_SMD_TAB", "突出块", "Tab", "由闭合轮廓按板厚 t 创建钣金基础平板特征", "",
+            CadIconId::SmdTab, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {"tab", "base", "突出块", "钣金基体"}, {W::SheetMetal, W::Modeling}));
+        v.push_back(makeCmd("UG_SMD_FLANGE", "弯边", "Flange", "在平板直边上按折弯半径、折弯角与止裂槽自动生成折弯边", "",
+            CadIconId::SmdFlange, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {"flange", "bend", "弯边", "折弯"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_CONTOUR_FLANGE", "轮廓弯边", "Contour Flange", "沿开敞多段折线草图按板厚与内折弯半径挤压连续钣金件", "",
+            CadIconId::SmdContourFlange, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {"contour flange", "轮廓弯边"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_HEM", "卷边", "Hem Flange", "在钣金边缘制作 180° 安全压死边或水滴卷边", "",
+            CadIconId::SmdHem, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {"hem", "卷边", "压死边"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_UNBEND_TOGGLE", "伸直 / 重新折弯", "Unbend / Rebend", "按中性层 K 因子展开计算 BA = α·(R + K·t) 在三维折叠态与伸直态切换", "",
+            CadIconId::SmdUnbend, true, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {"unbend", "rebend", "伸直", "重新折弯", "k因子"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_CUTOUT", "法向除料", "Normal Cutout", "垂直于钣金表面冲裁穿透切口", "",
+            CadIconId::SmdCutout, false, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {"cutout", "punch", "法向除料", "冲孔"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_DIMPLE", "凹坑", "Dimple", "在钣金平板上冲压成形沉凹坑或百叶特征", "",
+            CadIconId::SmdDimple, false, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {"dimple", "louver", "凹坑", "冲压"}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_FLAT_PATTERN", "展平图样", "Flat Pattern", "生成带折弯中心线、折弯上下行标注与下料外框的激光切割展开图（可导出 DXF）", "",
+            CadIconId::SmdFlatPattern, true, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {"flat pattern", "dxf", "展平图样", "钣金展开", "激光下料"}, {W::SheetMetal}));
+
+        // --- 8. Assemblies & GB/ISO Standard Reuse Library (UG_ASSY_* / UG_REUSE_*) ---
+        v.push_back(makeCmd("UG_ASSY_ADD_COMPONENT", "添加组件", "Add Component", "将当前部件或外部 .ugnx/.step 零件实例化装入装配体", "",
+            CadIconId::AssyAddComp, true, "装配", "Assemblies", "组件", "Components",
+            {"add component", "添加组件", "装入零件"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MOVE_COMPONENT", "移动组件", "Move Component", "调整选定装配组件的六自由度空间位姿", "",
+            CadIconId::AssyMoveComp, true, "装配", "Assemblies", "组件", "Components",
+            {"move component", "移动组件"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MATE_TOUCH", "接触对齐", "Touch / Align", "添加两平面贴合接触或共面法向对齐装配约束", "",
+            CadIconId::AssyMateTouch, true, "装配", "Assemblies", "装配约束", "Assembly Constraints",
+            {"touch", "align", "mate", "接触对齐", "贴合"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MATE_CONCENTRIC", "同心约束", "Concentric", "使两个圆柱孔/轴或圆边同轴共心配合", "",
+            CadIconId::AssyMateConcentric, true, "装配", "Assemblies", "装配约束", "Assembly Constraints",
+            {"concentric", "coaxial", "同心", "同轴"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MATE_DISTANCE", "距离约束", "Distance Mate", "控制两个组件基准面或平面之间的精确偏置间距", "",
+            CadIconId::AssyMateDistance, false, "装配", "Assemblies", "装配约束", "Assembly Constraints",
+            {"distance mate", "距离约束", "间隙配合"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_EXPLODE_TOGGLE", "爆炸图切换", "Exploded View", "自动计算轴向/径向拆装矢量并切换三维爆炸视图显示", "",
+            CadIconId::AssyExplode, true, "装配", "Assemblies", "爆炸与检验", "Explode & Check",
+            {"explode", "爆炸图", "分解视图"}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_INTERFERENCE", "间隙与干涉检查", "Clearance & Interference", "对所有可见组件执行精确布尔求交干涉检查并用亮红色高亮干涉体积", "",
+            CadIconId::AssyInterference, true, "装配", "Assemblies", "爆炸与检验", "Explode & Check",
+            {"interference", "clearance", "clash", "干涉检查", "碰撞检查"}, {W::Assemblies, W::PmiAnalysis}));
+
+        v.push_back(makeCmd("UG_REUSE_HEX_BOLT", "外六角螺栓 GB5783", "Hex Bolt GB/T 5783", "重用库：参数化生成国标 GB/T 5783 外六角全螺纹螺栓 (M4~M24)", "",
+            CadIconId::ReuseBolt, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
+            {"bolt", "gb5783", "六角螺栓", "标准件", "紧固件"}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_REUSE_SOCKET_SCREW", "内六角螺钉 GB70", "Socket Cap Screw GB/T 70.1", "重用库：参数化生成国标 GB/T 70.1 圆柱头内六角螺钉 (M3~M20)", "",
+            CadIconId::ReuseBolt, false, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
+            {"socket screw", "gb70", "内六角螺钉", "标准件"}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_REUSE_HEX_NUT", "六角螺母 GB6170", "Hex Nut GB/T 6170", "重用库：参数化生成国标 GB/T 6170 I型六角螺母 (M4~M24)", "",
+            CadIconId::ReuseNut, false, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
+            {"nut", "gb6170", "六角螺母", "螺母"}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_REUSE_BEARING", "深沟球轴承 GB276", "Deep Groove Bearing GB/T 276", "重用库：参数化生成内外圈滚道+球组深沟球轴承 (6000~6308)", "",
+            CadIconId::ReuseBearing, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
+            {"bearing", "gb276", "轴承", "深沟球轴承"}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_REUSE_SPUR_GEAR", "渐开线直齿轮", "Involute Spur Gear", "重用库：按模数 m、齿数 z、压力角 α=20° 精确生成渐开线齿廓直齿圆柱齿轮", "",
+            CadIconId::ReuseGear, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
+            {"gear", "involute", "spur gear", "齿轮", "渐开线齿轮"}, {W::Assemblies, W::Modeling}));
+
+        // --- 9. Tools, Engineering Analysis & 3D PMI (UG_TOOLS_* / UG_ANALYZE_* / UG_PMI_*) ---
+        v.push_back(makeCmd("UG_TOOLS_EXPRESSIONS", "表达式", "Expressions", "打开参数化公式编辑器（支持变量依赖拓扑重算、单位换算与条件函数）(Ctrl+E)", "Ctrl+E",
+            CadIconId::Expressions, true, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
+            {"expressions", "formula", "表达式", "参数", "公式"}, all3D));
+        v.push_back(makeCmd("UG_TOOLS_MATERIAL", "指派材料", "Assign Material", "从内置金属/工程塑料材料库指派密度、弹性模量与屈服强度并计算质量属性", "",
+            CadIconId::MaterialAssign, true, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
+            {"material", "density", "mass", "指派材料", "材质", "密度"}, all3D));
+        v.push_back(makeCmd("UG_TOOLS_LAYERS", "图层设置", "Layer Settings", "管理 NX 1~256 图层可见性、可选性与分类分配 (Ctrl+L)", "Ctrl+L",
+            CadIconId::Layers, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
+            {"layer", "图层", "图层设置", "隐藏"}, all3D));
+        v.push_back(makeCmd("UG_TOOLS_JOURNAL_RECORD", "录制/回放日志", "Journal Macro", "导出或回放 JSON 自动化建模事务脚本 (Journal)", "",
+            CadIconId::JournalMacro, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
+            {"journal", "macro", "script", "日志", "宏"}, all3D));
+
+        v.push_back(makeCmd("UG_ANALYZE_MEASURE", "测量", "Measure", "精确测量点/边/面/体最小距离、法向夹角、直径、面积、体积与重心坐标 (M)", "M",
+            CadIconId::Measure, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"measure", "distance", "mass", "测量", "距离", "体积", "重量"}, all3D));
+        v.push_back(makeCmd("UG_ANALYZE_MASS_PROPS", "质量属性", "Mass Properties", "计算当前实体的精确体积、表面积、质量、重心 (COG) 与惯性张量", "",
+            CadIconId::MaterialAssign, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"mass", "volume", "inertia", "cog", "质量属性", "重心", "转动惯量"}, all3D));
+        v.push_back(makeCmd("UG_ANALYZE_DRAFT", "拔模分析", "Draft Analysis", "计算相对于脱模方向的拔模角分布并渲染三维彩虹云图", "",
+            CadIconId::AnalyzeDraft, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"draft analysis", "拔模分析", "模具检测"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
+        v.push_back(makeCmd("UG_ANALYZE_THICKNESS", "壁厚分析", "Wall Thickness", "射线投射计算全模型局部壁厚分布并渲染三维彩虹云图", "",
+            CadIconId::AnalyzeThickness, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"thickness", "wall", "壁厚分析", "肉厚"}, {W::Modeling, W::PmiAnalysis}));
+        v.push_back(makeCmd("UG_ANALYZE_CURVATURE", "曲率与梳分析", "Curvature & Comb", "渲染曲面平均/高斯曲率云图或选定边的三维曲率梳刺线", "",
+            CadIconId::AnalyzeCurvature, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"curvature", "comb", "曲率分析", "曲率梳"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
+        v.push_back(makeCmd("UG_ANALYZE_DEVIATION", "偏差分析", "Deviation Gauge", "对比两个实体表面之间的三维法向偏差云图", "",
+            CadIconId::AnalyzeDeviation, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"deviation", "偏差分析", "比对"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
+        v.push_back(makeCmd("UG_ANALYZE_ZEBRA", "反射斑马纹", "Zebra Stripes", "开启实时视线反射斑马条纹评估曲面 G1/G2 连续性", "",
+            CadIconId::ViewZebra, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {"zebra", "reflection", "斑马纹", "反射条纹"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
+
+        v.push_back(makeCmd("UG_PMI_LINEAR_DIM", "PMI 三维尺寸", "PMI Linear Dimension", "在三维模型空间直接创建带引线的 MBD 三维产品制造尺寸标注", "",
+            CadIconId::PmiDimension, true, "三维标注 PMI", "3D PMI", "MBD 标注", "MBD Annotations",
+            {"pmi", "mbd", "3d dimension", "三维尺寸", "三维标注"}, {W::PmiAnalysis, W::Modeling}));
+        v.push_back(makeCmd("UG_PMI_GDT_FCF", "PMI 形位公差", "PMI GD&T Frame", "在三维实体上附加 ISO/GB 14类几何特征公差控制框 (FCF) 与基准符号", "",
+            CadIconId::PmiGdt, true, "三维标注 PMI", "3D PMI", "MBD 标注", "MBD Annotations",
+            {"pmi", "gdt", "fcf", "形位公差", "几何公差", "位置度", "平面度"}, {W::PmiAnalysis, W::Modeling}));
+
+        // --- 10. View & Section Controls (UG_VIEW_*) ---
+        v.push_back(makeCmd("UG_VIEW_FIT", "适合窗口", "Fit View", "自动缩放并居中相机以完整显示全部三维几何体或图纸 (F)", "F",
+            CadIconId::ViewFit, true, "视图", "View", "视图导航", "Navigation",
+            {"fit", "zoom", "适合窗口", "全屏居中"}, allWbs));
+        v.push_back(makeCmd("UG_VIEW_SNAP_ORTHO", "捕捉正交视图", "Snap Orthographic", "将当前相机姿态自动对齐至最近的标准正交平面视图 (F8)", "F8",
+            CadIconId::ViewFit, false, "视图", "View", "视图导航", "Navigation",
+            {"f8", "ortho", "正交", "摆正视图"}, all3D));
+        v.push_back(makeCmd("UG_VIEW_SECTION_TOGGLE", "动态截面", "Dynamic Section", "开启或关闭 GLSL 实时剖切平面裁剪透视腔体内部结构 (Ctrl+H)", "Ctrl+H",
+            CadIconId::ViewSection, true, "视图", "View", "显示样式", "Display Style",
+            {"section", "clip", "动态截面", "剖切"}, all3D));
+        v.push_back(makeCmd("UG_VIEW_SHADED_EDGES", "带边着色", "Shaded with Edges", "切换为标准 NX 工作室金属光照带锐边着色显示模式", "",
+            CadIconId::ViewShadedEdges, false, "视图", "View", "显示样式", "Display Style",
+            {"shaded", "edges", "带边着色"}, all3D));
+        v.push_back(makeCmd("UG_VIEW_WIREFRAME", "静态线框", "Static Wireframe", "切换为纯 B-Rep 拓扑边界线框透视显示模式", "",
+            CadIconId::ViewWireframe, false, "视图", "View", "显示样式", "Display Style",
+            {"wireframe", "线框", "静态线框"}, all3D));
+        v.push_back(makeCmd("UG_VIEW_XRAY", "半透明透视", "Translucent X-Ray", "切换为半透明透视 X-Ray 模式以观察内部孔道与装配配合", "",
+            CadIconId::ViewShadedEdges, false, "视图", "View", "显示样式", "Display Style",
+            {"xray", "translucent", "半透明", "透视"}, all3D));
+
+        // --- 11. 2D Engineering Drafting (UG_DRAFT_*) ---
+        v.push_back(makeCmd("UG_DRAFT_NEW_SHEET", "新建图纸页", "New Sheet", "创建符合 GB/T 14689 标准图框与标题栏的 A4~A0 图纸页", "",
+            CadIconId::DraftNewSheet, true, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"new sheet", "a3", "a4", "新建图纸", "图框"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_AUTO_3VIEW", "标准三视图", "Standard 3-View", "通过 OCCT HLRBRep_Algo 精确消隐一键生成主视图、俯视图、左视图与等轴测图", "",
+            CadIconId::DraftThreeViewAuto, true, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"3view", "three view", "hlr", "标准三视图", "一键三视图"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_BASE_VIEW", "基本视图", "Base View", "在图纸上放置指定投影方向与比例的精确消隐基本视图", "",
+            CadIconId::DraftBaseView, true, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"base view", "基本视图", "主视图"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_PROJ_VIEW", "投影视图", "Projected View", "由父视图正交投影派俯视、左视、右视或仰视图", "",
+            CadIconId::DraftProjView, true, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"projected view", "投影视图"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_SECTION_VIEW", "剖视图", "Section View", "沿剖切平面布尔切割实体并自动填充 45° ANSI31 金属剖面线生成 A-A 剖视图", "",
+            CadIconId::DraftSectionView, true, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"section view", "hatch", "剖视图", "全剖", "剖面线"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_DETAIL_VIEW", "局部放大图", "Detail View", "以圆形边界局部放大显示细小槽、倒角或螺纹退刀槽结构", "",
+            CadIconId::DraftDetailView, false, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {"detail view", "局部放大图", "放大视图"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_SMART_DIM", "线性尺寸", "Smart Linear Dimension", "在工程图视图上标注带公差代号（如 ±0.05、H7/g6）的线性尺寸", "",
+            CadIconId::DraftSmartDim, true, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {"dimension", "linear", "线性尺寸", "工程图标注"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_DIAMETER_DIM", "直径/半径标注", "Diameter / Radius", "在工程图圆孔或圆弧上添加 Φ 直径或 R 半径标注", "",
+            CadIconId::DraftSmartDim, true, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {"diameter", "radius", "phi", "直径标注", "半径标注"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_GDT", "形位公差框", "Feature Control Frame", "放置国标 GB/T 1182 形位公差特征控制框（平面度、位置度、同轴度、跳动等）", "",
+            CadIconId::DraftGdt, true, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {"gdt", "tolerance", "形位公差", "几何公差"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_ROUGHNESS", "表面粗糙度", "Surface Finish", "放置国标表面粗糙度符号（Ra 0.8 / Ra 1.6 / Ra 3.2 / Ra 6.3）", "",
+            CadIconId::DraftRoughness, true, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {"roughness", "ra", "表面粗糙度", "光洁度"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_BALLOON", "零件序号球标", "Item Balloon", "添加关联装配组件序号的圆形引线球标", "",
+            CadIconId::DraftBalloon, true, "制图", "Drafting", "表格与注释", "Tables & Notes",
+            {"balloon", "球标", "零件序号", "引线"}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_BOM_UPDATE", "BOM 明细表", "Parts List (BOM)", "从装配体自动汇总件号、名称、材料、数量与单重生成标题栏上方明细栏", "",
+            CadIconId::DraftBomTable, true, "制图", "Drafting", "表格与注释", "Tables & Notes",
+            {"bom", "parts list", "明细表", "明细栏", "物料清单"}, {W::Drafting}));
+
+        return v;
+    }();
+    return kCommands;
+}
+
+const CommandDef* CommandRegistry::findById(const QString& id) {
+    const auto& cmds = allCommands();
+    for (const auto& cmd : cmds) {
+        if (cmd.id.compare(id, Qt::CaseInsensitive) == 0) {
+            return &cmd;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<const CommandDef*> CommandRegistry::commandsForWorkbench(AppWorkbench wb) {
+    std::vector<const CommandDef*> out;
+    const auto& cmds = allCommands();
+    out.reserve(cmds.size());
+
+    for (const auto& cmd : cmds) {
+        if (cmd.workbenches.empty()) {
+            if (wb != AppWorkbench::Gateway && wb != AppWorkbench::Drafting) {
+                out.push_back(&cmd);
+            }
+            continue;
+        }
+        if (std::find(cmd.workbenches.begin(), cmd.workbenches.end(), wb) != cmd.workbenches.end()) {
+            out.push_back(&cmd);
+        }
+    }
+    return out;
+}
+
+std::vector<const CommandDef*> CommandRegistry::search(const QString& query) {
+    const QString q = query.trimmed();
+    const auto& cmds = allCommands();
+
+    if (q.isEmpty()) {
+        std::vector<const CommandDef*> all;
+        all.reserve(cmds.size());
+        for (const auto& c : cmds) {
+            all.push_back(&c);
+        }
+        return all;
+    }
+
+    struct ScoredCmd {
+        int score = 0;
+        const CommandDef* cmd = nullptr;
+    };
+    std::vector<ScoredCmd> hits;
+
+    for (const auto& c : cmds) {
+        int s = 0;
+        if (c.id.compare(q, Qt::CaseInsensitive) == 0 ||
+            c.titleZh.compare(q, Qt::CaseInsensitive) == 0 ||
+            c.titleEn.compare(q, Qt::CaseInsensitive) == 0 ||
+            (!c.shortcut.isEmpty() && c.shortcut.compare(q, Qt::CaseInsensitive) == 0)) {
+            s += 100;
+        }
+        if (c.titleZh.startsWith(q, Qt::CaseInsensitive) ||
+            c.titleEn.startsWith(q, Qt::CaseInsensitive)) {
+            s += 60;
+        } else if (c.titleZh.contains(q, Qt::CaseInsensitive) ||
+                   c.titleEn.contains(q, Qt::CaseInsensitive)) {
+            s += 40;
+        }
+        if (c.id.contains(q, Qt::CaseInsensitive)) {
+            s += 30;
+        }
+        for (const QString& kw : c.searchKeywords) {
+            if (kw.compare(q, Qt::CaseInsensitive) == 0) {
+                s += 50;
+            } else if (kw.contains(q, Qt::CaseInsensitive)) {
+                s += 25;
+            }
+        }
+        if (c.tooltipZh.contains(q, Qt::CaseInsensitive) ||
+            c.ribbonGroupZh.contains(q, Qt::CaseInsensitive)) {
+            s += 10;
+        }
+        if (s > 0) {
+            hits.push_back({s, &c});
+        }
+    }
+
+    std::stable_sort(hits.begin(), hits.end(), [](const ScoredCmd& a, const ScoredCmd& b) {
+        return a.score > b.score;
+    });
+
+    std::vector<const CommandDef*> result;
+    result.reserve(hits.size());
+    for (const auto& h : hits) {
+        result.push_back(h.cmd);
+    }
+    return result;
+}
+
+} // namespace ugnx::ui

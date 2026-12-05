@@ -1,0 +1,139 @@
+#pragma once
+
+#include "ugnx/core/expression.h"
+#include "ugnx/core/types.h"
+#include "ugnx/kernel/brep_body.h"
+#include <QComboBox>
+#include <QCheckBox>
+#include <QFrame>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QVBoxLayout>
+#include <QWidget>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ugnx::ui {
+
+// NX Selection Intent Collector Pill (Orange active border + selected entity count badge)
+class SelectionCollectorWidget : public QFrame {
+    Q_OBJECT
+public:
+    explicit SelectionCollectorWidget(
+        const QString& slotKey,
+        const QString& promptLabel,
+        SubshapeKind expectedKind,
+        bool allowMultiple = true,
+        QWidget* parent = nullptr);
+
+    [[nodiscard]] const QString& slotKey() const noexcept { return slotKey_; }
+    [[nodiscard]] SubshapeKind expectedKind() const noexcept { return expectedKind_; }
+    [[nodiscard]] bool allowMultiple() const noexcept { return allowMultiple_; }
+    [[nodiscard]] bool isActiveSlot() const noexcept { return active_; }
+
+    void setActiveSlot(bool active);
+    void setSelectedRefs(const std::vector<TopoRef>& refs);
+    void addOrToggleRef(const TopoRef& ref);
+    void clearRefs();
+    [[nodiscard]] const std::vector<TopoRef>& selectedRefs() const noexcept { return refs_; }
+
+signals:
+    void activated(const QString& slotKey);
+    void selectionModified();
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override;
+
+private:
+    void updateVisuals();
+    QString slotKey_;
+    QString promptLabel_;
+    SubshapeKind expectedKind_;
+    bool allowMultiple_ = true;
+    bool active_ = false;
+    std::vector<TopoRef> refs_;
+    QLabel* titleLbl_ = nullptr;
+    QLabel* countBadge_ = nullptr;
+    QPushButton* clearBtn_ = nullptr;
+};
+
+// Authentic Non-Modal Left-Docked NX Block UI Styler Feature Dialog
+class BlockUiDialogPanel : public QFrame {
+    Q_OBJECT
+public:
+    explicit BlockUiDialogPanel(QWidget* parent = nullptr);
+
+    void beginCommand(const QString& commandId, const QString& titleText, SafeTag editingFeatureTag = kNullTag);
+    void clearPanel();
+
+    [[nodiscard]] bool isCommandActive() const noexcept { return !activeCommandId_.isEmpty(); }
+    [[nodiscard]] const QString& activeCommandId() const noexcept { return activeCommandId_; }
+    [[nodiscard]] SafeTag editingFeatureTag() const noexcept { return editingFeatureTag_; }
+
+    // Collapsible Accordion Group Builder
+    QVBoxLayout* addBlockGroup(const QString& groupTitle);
+
+    // Block UI Controls (61 NX widget semantics distilled into composable industrial builders)
+    SelectionCollectorWidget* addCollector(
+        QVBoxLayout* group,
+        const QString& key,
+        const QString& label,
+        SubshapeKind kind,
+        bool allowMultiple = true);
+
+    QLineEdit* addExpressionField(
+        QVBoxLayout* group,
+        const QString& key,
+        const QString& label,
+        const QString& defaultFormula,
+        const QString& unitSuffix = "mm");
+
+    QComboBox* addEnumCombo(
+        QVBoxLayout* group,
+        const QString& key,
+        const QString& label,
+        const QStringList& items,
+        int defaultIndex = 0);
+
+    QCheckBox* addToggle(
+        QVBoxLayout* group,
+        const QString& key,
+        const QString& label,
+        bool defaultChecked = false);
+
+    // Parameter value accessors
+    [[nodiscard]] QString textValue(const QString& key) const;
+    void setTextValue(const QString& key, const QString& val);
+    [[nodiscard]] double evalDouble(const QString& key, const ExpressionTable& exprs, double fallback = 0.0) const;
+    [[nodiscard]] int enumIndex(const QString& key) const;
+    [[nodiscard]] bool boolValue(const QString& key) const;
+    [[nodiscard]] std::vector<TopoRef> collectorRefs(const QString& key) const;
+    [[nodiscard]] SelectionCollectorWidget* activeCollector() const noexcept { return activeCollector_; }
+    void activateCollector(const QString& key);
+
+    void setStatusBanner(const QString& message, bool isError = false);
+
+signals:
+    void parametersChanged(); // Fires live for SIMPL 3D translucent preview + 3D Manipulator sync!
+    void okRequested();
+    void applyRequested();
+    void cancelRequested();
+
+private:
+    QString activeCommandId_;
+    SafeTag editingFeatureTag_ = kNullTag;
+    QLabel* headerTitle_ = nullptr;
+    QLabel* statusBanner_ = nullptr;
+    QVBoxLayout* groupsContainerLayout_ = nullptr;
+    SelectionCollectorWidget* activeCollector_ = nullptr;
+
+    std::map<QString, SelectionCollectorWidget*> collectors_;
+    std::map<QString, QLineEdit*> lineEdits_;
+    std::map<QString, QComboBox*> combos_;
+    std::map<QString, QCheckBox*> checks_;
+};
+
+} // namespace ugnx::ui
