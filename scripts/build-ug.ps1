@@ -89,10 +89,14 @@ Stage-RuntimeDlls -TargetDir $buildDir
 Copy-Item (Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\bin\Qt6Test.dll') -Destination $buildDir -Force -ErrorAction SilentlyContinue
 
 if ($RunTests) {
-    Write-Host "=== Running Full UG NX Studio Test Suite ==="
+    Write-Host "=== Running UX Acceptance Test Suite ==="
     $env:TEMP = $origTemp
     $env:TMP = $origTmp
     $env:QT_QPA_PLATFORM = 'windows'
+    & (Join-Path $buildDir 'ugnx_ux_tests.exe')
+    if ($LASTEXITCODE -ne 0) { throw "UX test suite failed ($LASTEXITCODE)" }
+
+    Write-Host "=== Running Full UG NX Studio Test Suite ==="
     & (Join-Path $buildDir 'ugnx_full_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "Test suite failed ($LASTEXITCODE)" }
 }

@@ -1,4 +1,6 @@
 #include "ugnx/ui/main_window.h"
+#include "ugnx/ui/command_finder.h"
+#include "ugnx/ui/ribbon_bar.h"
 
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
@@ -7,6 +9,8 @@
 #include <QEventLoop>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QScrollArea>
+#include <QSettings>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <algorithm>
@@ -377,6 +381,102 @@ void captureV4Suite(MainWindow& win, const QDir& dir) {
     win.draftingCanvas()->zoomToFitSheet();
     saveWindow(win, dir, "v4_08_gbt_drafting_hole_callout_weld.png");
 }
+
+void captureV41UxSuite(MainWindow& win, const QDir& dir) {
+    require(QDir().mkpath(dir.absolutePath()), "Cannot create capture directory: " + dir.absolutePath().toStdString());
+    const auto settle = [](int ms) {
+        QEventLoop loop;
+        QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+    };
+    const auto grab = [&](const QString& filename, QSize pixels = QSize(1600, 960)) {
+        require(win.size() == pixels, "Unexpected window size for " + filename.toStdString());
+        if (win.viewport3D()->isVisible()) {
+            require(win.viewport3D()->isValid(), "OpenGL viewport unavailable for " + filename.toStdString());
+            win.viewport3D()->repaint();
+        }
+        QImage image = win.grab().toImage();
+        require(!image.isNull(), "Empty window capture: " + filename.toStdString());
+        // A high-DPI grab has more device pixels than the verified window layout.
+        if (image.size() != pixels) image = image.scaled(pixels, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        QSaveFile file(dir.filePath(filename));
+        require(file.open(QIODevice::WriteOnly) && image.save(&file, "PNG") && file.commit(),
+                "Cannot save " + file.fileName().toStdString());
+    };
+
+    // Show both overlays at full opacity while still exercising the finder's normal debounce.
+    const bool previous = win.interactivePromptsSuppressed();
+    win.setInteractivePromptsSuppressed(true);
+    auto restore = qScopeGuard([&] { win.setInteractivePromptsSuppressed(previous); });
+
+    if (QSettings("UGNXStudio", "Studio4").value("ui/darkTheme", false).toBool())
+        trigger(win, "UG_UI_THEME_TOGGLE");
+    win.switchWorkbench(AppWorkbench::Gateway);
+    settle(150);
+    auto* gateway = win.findChild<QScrollArea*>("GatewayScroll");
+    auto* guide = win.findChild<QFrame*>("GatewayGuide");
+    require(gateway && guide && guide->isVisible(), "Missing Gateway gesture guide");
+    gateway->ensureWidgetVisible(guide, 0, 0);
+    grab("v41_09_gateway.png");
+
+    win.switchWorkbench(AppWorkbench::Modeling);
+    trigger(win, "UG_DEMO_GEARBOX");
+    const auto edits = win.findChildren<QLineEdit*>();
+    const auto finder = std::find_if(edits.begin(), edits.end(), [](const QLineEdit* edit) {
+        const auto hint = edit->placeholderText();
+        return edit->isVisible() && (hint.contains(QStringLiteral("查找命令")) || hint.contains("Ctrl+K"));
+    });
+    require(finder != edits.end(), "Missing command finder input");
+    auto* edit = *finder;
+    win.activateWindow();
+    edit->setFocus(Qt::ShortcutFocusReason);
+    edit->setText("ls");
+    settle(150);
+    auto* popup = win.findChild<CommandFinderPopup*>();
+    require(popup && popup->isVisible() && popup->resultCount() > 0, "No visible command finder results for ls");
+    grab("v41_10_command_finder.png");
+    popup->hide();
+    edit->clear();
+    win.viewport3D()->setFocus();
+
+    auto* sheet = win.findChild<ShortcutCheatSheet*>();
+    require(sheet != nullptr, "Missing shortcut cheat sheet");
+    sheet->showOverlay(AppWorkbench::Modeling);
+    settle(100);
+    require(sheet->isVisible(), "Shortcut cheat sheet did not open");
+    grab("v41_11_cheatsheet.png");
+    sheet->hideOverlay();
+
+    trigger(win, "UG_UI_THEME_TOGGLE");
+    trigger(win, "UG_MODELING_EXTRUDED_FEATURE");
+    auto* panel = win.blockUiPanel();
+    require(panel->isVisible() && panel->activeCommandId() == "UG_MODELING_EXTRUDED_FEATURE", "Missing extrude panel");
+    panel->setTextValue("endDistanceMm", "120/4");
+    settle(150);
+    const auto fields = panel->findChildren<QLineEdit*>();
+    const auto distance = std::find_if(fields.begin(), fields.end(), [](const QLineEdit* field) {
+        return field->isVisible() && field->text() == "120/4" && field->toolTip().startsWith("= 30");
+    });
+    require(distance != fields.end(), "Missing end distance formula preview for 120/4");
+    if (auto* scroll = panel->findChild<QScrollArea*>()) scroll->ensureWidgetVisible(*distance);
+    auto* cue = panel->findChild<StepCueBanner*>();
+    auto* toolbar = win.viewport3D()->findChild<QFrame*>("HeadsUpViewToolbar");
+    require(cue && cue->isVisible(), "Missing extrude step cue");
+    require(toolbar && toolbar->isVisible(), "Missing heads-up view toolbar");
+    grab("v41_12_dark_modeling_dialog.png");
+    panel->cancelRequested();
+    trigger(win, "UG_UI_THEME_TOGGLE");
+
+    win.setMinimumSize(800, 600);
+    win.setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    win.resize(1280, 800);
+    trigger(win, "UG_DEMO_ASSEMBLY");
+    settle(150);
+    auto* ribbon = win.findChild<RibbonBar*>("UgRibbonTabs");
+    require(win.currentWorkbench() == AppWorkbench::Assemblies && ribbon && ribbon->isVisible(), "Missing assembly ribbon");
+    require(ribbon->elidedButtonCount() == 0, "Ribbon elision at 1280px");
+    grab("v41_13_ribbon_assembly_1280.png", QSize(1280, 800));
+}
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -396,6 +496,7 @@ int main(int argc, char* argv[]) {
 
     QString captureDir;
     QString v4Dir;
+    QString v41Dir;
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
         if (args[i] == "--capture-suite" && i + 1 < args.size()) {
@@ -406,6 +507,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             v4Dir = args[++i];
+        } else if (args[i] == "--capture-v41-ux-suite") {
+            if (i + 1 == args.size() || args[i + 1].isEmpty() || args[i + 1].startsWith("--")) {
+                std::cerr << "Usage: --capture-v41-ux-suite <dir>\n";
+                return 1;
+            }
+            v41Dir = args[++i];
         }
     }
 
@@ -527,6 +634,17 @@ int main(int argc, char* argv[]) {
             pumpAndGrab("v3_06_gbt_drafting_iso286_section.png");
 
             app.quit();
+        });
+    } else if (!v41Dir.isEmpty()) {
+        win.setFixedSize(1600, 960);
+        QTimer::singleShot(450, &win, [&win, &app, v41Dir] {
+            try {
+                captureV41UxSuite(win, QDir(v41Dir));
+                app.exit(0);
+            } catch (const std::exception& error) {
+                std::cerr << "v4.1 UX capture failed: " << error.what() << '\n';
+                app.exit(1);
+            }
         });
     }
 

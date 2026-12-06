@@ -4,14 +4,21 @@
 
 #include <QApplication>
 #include <QConicalGradient>
+#include <QDir>
 #include <QFont>
+#include <QImage>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
 #include <QPolygonF>
 #include <QRadialGradient>
-#include <QStyleFactory>
+#include <QPixmapCache>
+#include <QProxyStyle>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QStyleOption>
+#include "ugnx/ui/ui_design_tokens.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,67 +32,52 @@ namespace ugnx::ui {
 // HorizonTheme Implementation
 // ============================================================================
 
-ThemeTokens HorizonTheme::tokens(ThemeMode mode) {
-    ThemeTokens t;
-    if (mode == ThemeMode::HorizonLight) {
-        t.windowBg              = QColor("#E5EBF1");
-        t.ribbonBg              = QColor("#EEF2F6");
-        t.ribbonGroupBorder     = QColor("#CFD8E3");
-        t.panelBg               = QColor("#F4F7FA");
-        t.cardBg                = QColor("#FFFFFF");
-        t.inputBg               = QColor("#FFFFFF");
-        t.borderSubtle          = QColor("#CFD8E3");
-        t.textPrimary           = QColor("#18222D");
-        t.textSecondary         = QColor("#536273");
-        t.accentPrimary         = QColor("#006487"); // Authentic Siemens Petrol/Teal
-        t.accentHover           = QColor("#007EA8");
-        t.collectorActiveBg     = QColor("#FFF4E8"); // NX Selection Intent Orange tint
-        t.collectorActiveBorder = QColor("#E87400"); // NX Selection Intent Orange
-        t.viewportTopGrad       = QColor("#CAD8E6"); // Studio sky-to-ice
-        t.viewportBottomGrad    = QColor("#F3F6FA");
-        t.successGreen          = QColor("#15803D");
-        t.warningAmber          = QColor("#D97706");
-        t.errorRed              = QColor("#DC2626");
-    } else {
-        t.windowBg              = QColor("#1B2026");
-        t.ribbonBg              = QColor("#20262E");
-        t.ribbonGroupBorder     = QColor("#333D4A");
-        t.panelBg               = QColor("#242B33");
-        t.cardBg                = QColor("#2B333D");
-        t.inputBg               = QColor("#171C22");
-        t.borderSubtle          = QColor("#36414F");
-        t.textPrimary           = QColor("#E8EEF5");
-        t.textSecondary         = QColor("#9AA8B8");
-        t.accentPrimary         = QColor("#0095C8"); // Bright Cyan-Teal for dark CAD studio
-        t.accentHover           = QColor("#1AB2E8");
-        t.collectorActiveBg     = QColor("#3B2816");
-        t.collectorActiveBorder = QColor("#FF8C1A");
-        t.viewportTopGrad       = QColor("#151C24");
-        t.viewportBottomGrad    = QColor("#283340");
-        t.successGreen          = QColor("#22C55E");
-        t.warningAmber          = QColor("#F59E0B");
-        t.errorRed              = QColor("#EF4444");
+namespace {
+
+QString cacheStyleSheetPng(const QString& fileName, const QImage& image) {
+    const QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+    const QString path = QDir::fromNativeSeparators(cache.filePath(fileName));
+    QSaveFile file(path);
+    if (!cache.mkpath(QStringLiteral(".")) || !file.open(QIODevice::WriteOnly)
+        || !image.save(&file, "PNG") || !file.commit()) {
+        qWarning("Could not cache the stylesheet image at %s", qPrintable(path));
     }
-    return t;
+    return path;
+}
+
+QString cacheCheckmark() {
+    QImage image(28, 28, QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPolyline(QPolygonF{{2.5, 7.0}, {5.6, 10.0}, {11.5, 3.8}});
+    painter.end();
+    return cacheStyleSheetPng(QStringLiteral("ugnx_check.png"), image);
+}
+
+QString cacheChevron(CadIconId icon, bool dark) {
+    const auto fileName = QStringLiteral("ugnx_chevron_%1_%2.png").arg(
+        icon == CadIconId::UiChevronLeft ? QStringLiteral("left") : QStringLiteral("right"),
+        dark ? QStringLiteral("dark") : QStringLiteral("light"));
+    return cacheStyleSheetPng(fileName, VectorIcons::pixmap(icon, 12, 2.0, dark).toImage());
+}
+
+} // namespace
+
+ThemeTokens HorizonTheme::tokens(ThemeMode mode) {
+    const auto p = ds::palette(mode);
+    return {p.window, p.ribbon, p.divider, p.panel, p.card, p.input, p.borderSubtle,
+            p.textPrimary, p.textSecondary, p.accent, p.accentHover, p.slot1Bg, p.slot1,
+            p.viewportTop, p.viewportBottom, p.success, p.warning, p.error};
 }
 
 QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
-    const ThemeTokens t = tokens(mode);
-    const bool dark = (mode == ThemeMode::HorizonDark);
-
-    const QString hoverTint   = dark ? QStringLiteral("#2F3B48") : QStringLiteral("#DCE8F2");
-    const QString checkedTint = dark ? QStringLiteral("#18384A") : QStringLiteral("#D2E6F0");
-    const QString pressedTint = dark ? QStringLiteral("#122B39") : QStringLiteral("#BBD8E8");
-    const QString altRowBg    = dark ? QStringLiteral("#212830") : QStringLiteral("#F8FAFC");
-    const QString headerBg    = dark ? QStringLiteral("#1E242B") : QStringLiteral("#E7EDF4");
-    const QString scrollTrack = dark ? QStringLiteral("#1D232A") : QStringLiteral("#EDF1F6");
-    const QString scrollThumb = dark ? QStringLiteral("#465465") : QStringLiteral("#B8C4D2");
-    const QString scrollHover = dark ? QStringLiteral("#5C6E84") : QStringLiteral("#94A3B8");
-    const QString statusBg    = dark ? QStringLiteral("#171C21") : QStringLiteral("#DFE6EE");
-
-    return QString(R"(
+    const auto p = ds::palette(mode);
+    QString qss = QStringLiteral(R"(
         QWidget {
-            font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+            font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
             font-size: 9pt;
             color: %1;
         }
@@ -218,10 +210,10 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             color: %1;
             border: 1px solid %3;
             border-radius: 3px;
-            padding: 3px 7px;
+            padding: 2px 7px;
             min-height: 20px;
             selection-background-color: %7;
-            selection-color: #FFFFFF;
+            selection-color: %19;
         }
         QLineEdit:focus {
             border: 1px solid %7;
@@ -231,7 +223,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             color: %1;
             border: 1px solid %3;
             border-radius: 3px;
-            padding: 3px 8px;
+            padding: 2px 8px;
             min-height: 20px;
         }
         QComboBox:hover, QComboBox:focus {
@@ -263,7 +255,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
         QSlider::handle:horizontal {
             background: %7;
-            border: 1px solid #FFFFFF;
+            border: 1px solid %19;
             width: 12px;
             margin: -5px 0;
             border-radius: 6px;
@@ -321,7 +313,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
         QMenu::item:selected {
             background-color: %7;
-            color: #FFFFFF;
+            color: %19;
         }
         QMenu::separator {
             height: 1px;
@@ -347,51 +339,131 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             border: none;
         }
     )")
-        .arg(t.textPrimary.name())   // %1
-        .arg(t.windowBg.name())      // %2
-        .arg(t.borderSubtle.name())  // %3
-        .arg(t.ribbonBg.name())      // %4
-        .arg(t.textSecondary.name()) // %5
-        .arg(t.cardBg.name())        // %6
-        .arg(t.accentPrimary.name()) // %7
-        .arg(t.accentHover.name())   // %8
-        .arg(t.inputBg.name())       // %9
-        .arg(hoverTint)              // %10
-        .arg(checkedTint)            // %11
-        .arg(pressedTint)            // %12
-        .arg(altRowBg)               // %13
-        .arg(headerBg)               // %14
-        .arg(scrollTrack)            // %15
-        .arg(scrollThumb)            // %16
-        .arg(scrollHover)            // %17
-        .arg(statusBg);              // %18
+        .arg(p.textPrimary.name(), p.window.name(), p.borderSubtle.name(), p.ribbon.name(), p.textSecondary.name(),
+             p.card.name(), p.accent.name(), p.accentHover.name(), p.input.name(), p.hover.name(), p.checked.name(),
+             p.pressed.name(), p.panel.name(), p.chrome.name(), p.ribbonTabBar.name(), p.borderStrong.name(),
+             p.textTertiary.name(), p.chrome.name(), p.textOnAccent.name());
+
+    qss += QStringLiteral(R"(
+        QMenuBar { background: %1; }
+        QMenuBar::item { background: transparent; padding: 4px 10px; }
+        QMenuBar[compact="true"]::item { padding: 4px 5px; }
+        QMenuBar::item:selected { background: %2; }
+        QTabWidget#UgRibbonTabs::pane {
+            background: %3; border: none; border-top: 1px solid %4; border-bottom: 1px solid %4;
+        }
+        QTabWidget#UgRibbonTabs > QTabBar { background: %5; }
+        QTabWidget#UgRibbonTabs > QTabBar::tab {
+            height: 25px; padding: 0 14px; border-bottom: 3px solid transparent; font-weight: 600;
+        }
+        QTabWidget#UgRibbonTabs > QTabBar::tab:selected { background: %3; border-bottom: 3px solid %6; }
+        QFrame#RibbonGroupFrame { background: transparent; border: none; }
+        QLabel#RibbonGroupTitle { color: %7; font-size: 8pt; }
+        QFrame#RibbonGroupDivider, QFrame#StatusDivider { background: %8; max-width: 1px; border: none; }
+        QToolButton[ribbonLarge="true"], QToolButton[ribbonSmall="true"] {
+            padding: 0; border: 1px solid transparent; border-radius: 3px;
+        }
+        QToolButton[ribbonLarge="true"]:hover, QToolButton[ribbonSmall="true"]:hover {
+            background: %2; border-color: %4;
+        }
+        QToolButton[ribbonLarge="true"]:pressed, QToolButton[ribbonSmall="true"]:pressed { background: %9; }
+        QScrollArea#RibbonScroller QScrollBar:horizontal { height: 0px; }
+        QStatusBar QLabel { padding: 0 8px; }
+    )").arg(p.chrome.name(), p.hover.name(), p.ribbon.name(), p.borderSubtle.name(), p.ribbonTabBar.name(),
+            p.accent.name(), p.textTertiary.name(), p.divider.name(), p.pressed.name());
+    qss += QStringLiteral(R"(
+        QTabBar#UgDocTabs::scroller { width: 40px; }
+        QTabBar#UgDocTabs QToolButton { background: %1; border: none; border-left: 1px solid %2; width: 20px; padding: 0; }
+        QTabBar#UgDocTabs QToolButton:hover { background: %3; }
+        QTabBar#UgDocTabs QToolButton::left-arrow { image: url("%4"); width: 12px; height: 12px; }
+        QTabBar#UgDocTabs QToolButton::right-arrow { image: url("%5"); width: 12px; height: 12px; }
+    )").arg(p.chrome.name(), p.divider.name(), p.hover.name(),
+            cacheChevron(CadIconId::UiChevronLeft, p.dark), cacheChevron(CadIconId::UiChevronRight, p.dark));
+    qss += QStringLiteral(R"(
+        QTabBar#UgDocTabs::tab {
+            height: 28px; max-width: 240px; padding: 0 10px; color: %1; border: none; border-top: 2px solid transparent;
+        }
+        QTabBar#UgDocTabs::tab:selected { background: %2; border-top: 2px solid %3; color: %4; font-weight: 600; }
+        QTabBar#UgDocTabs::close-button { width: 16px; height: 16px; }
+        QPushButton[primary="true"] { background: %3; border-color: %3; color: %5; font-weight: 600; }
+        QPushButton[primary="true"]:hover { background: %6; }
+        QPushButton[primary="true"]:pressed { background: %7; }
+        QPushButton[chip="true"] { background: %2; border: 1px solid %8; border-radius: 12px; min-height: 22px; padding: 0 8px; }
+        QPushButton[chip="true"]:hover { background: %9; color: %10; }
+        QLineEdit:focus, QComboBox:focus { border: 1px solid %11; }
+        QLineEdit[invalid="true"] { border: 1px solid %12; background: %13; }
+        QComboBox QAbstractItemView::item { padding: 4px 8px; }
+        QToolTip { background: %2; color: %4; border: 1px solid %14; padding: 6px 8px; }
+        QLineEdit:disabled, QComboBox:disabled { background: %15; color: %16; }
+        QCheckBox::indicator {
+            width: 14px; height: 14px; border: 1px solid %14; border-radius: 3px; background: %17;
+        }
+        QCheckBox::indicator:hover { border-color: %3; }
+        QCheckBox::indicator:checked { background: %3; border-color: %3; image: url("%18"); }
+        QCheckBox::indicator:disabled { background: %15; border-color: %8; }
+    )").arg(p.textSecondary.name(), p.card.name(), p.accent.name(), p.textPrimary.name(),
+            p.textOnAccent.name(), p.accentHover.name(), p.accentPressed.name(), p.borderSubtle.name(),
+            p.accentSubtle.name(), p.accentText.name(), p.focusRing.name(), p.error.name(),
+            p.errorBg.name(), p.borderStrong.name(), p.inputDisabled.name(), p.textDisabled.name(),
+            p.input.name(), cacheCheckmark());
+    return qss;
 }
 
-void HorizonTheme::applyToApplication(QApplication& app, ThemeMode mode) {
-    if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
-        app.setStyle(fusion);
+namespace {
+
+// Qt's tab close button paints this primitive. Keep its native hit target and tabCloseRequested signal.
+class HorizonStyle final : public QProxyStyle {
+public:
+    explicit HorizonStyle(ThemeMode mode) : QProxyStyle(QStringLiteral("Fusion")), mode_(mode) {}
+
+    void drawPrimitive(PrimitiveElement element, const QStyleOption* option, QPainter* painter,
+                       const QWidget* widget = nullptr) const override {
+        // The stylesheet proxy forwards the tab bar itself when resolving ::close-button.
+        if (element == PE_IndicatorTabClose && widget
+            && (widget->objectName() == QStringLiteral("UgDocTabs") ||
+                (widget->parentWidget() && widget->parentWidget()->objectName() == QStringLiteral("UgDocTabs")))) {
+            const auto p = ds::palette(mode_);
+            QPixmap glyph = VectorIcons::pixmap(CadIconId::UiClose, 16, widget->devicePixelRatioF(), p.dark);
+            if (option->state & State_MouseOver) {
+                QPainter tint(&glyph);
+                tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+                tint.fillRect(glyph.rect(), p.error);
+            }
+            drawItemPixmap(painter, option->rect, Qt::AlignCenter, glyph);
+            return;
+        }
+        QProxyStyle::drawPrimitive(element, option, painter, widget);
     }
+private:
+    ThemeMode mode_;
+};
 
-    QFont uiFont(QStringLiteral("Microsoft YaHei UI"), 9);
-    uiFont.setStyleHint(QFont::SansSerif);
-    app.setFont(uiFont);
+} // namespace
 
-    const ThemeTokens t = tokens(mode);
+void HorizonTheme::applyToApplication(QApplication& app, ThemeMode mode) {
+    app.setStyle(new HorizonStyle(mode));
+    app.setFont(ds::uiFont());
+
+    const auto p = ds::palette(mode);
     QPalette pal;
-    pal.setColor(QPalette::Window, t.windowBg);
-    pal.setColor(QPalette::WindowText, t.textPrimary);
-    pal.setColor(QPalette::Base, t.inputBg);
-    pal.setColor(QPalette::AlternateBase, t.panelBg);
-    pal.setColor(QPalette::ToolTipBase, t.cardBg);
-    pal.setColor(QPalette::ToolTipText, t.textPrimary);
-    pal.setColor(QPalette::Text, t.textPrimary);
-    pal.setColor(QPalette::PlaceholderText, t.textSecondary);
-    pal.setColor(QPalette::Button, t.cardBg);
-    pal.setColor(QPalette::ButtonText, t.textPrimary);
-    pal.setColor(QPalette::BrightText, Qt::white);
-    pal.setColor(QPalette::Highlight, t.accentPrimary);
-    pal.setColor(QPalette::HighlightedText, Qt::white);
-
+    pal.setColor(QPalette::Window, p.window);
+    pal.setColor(QPalette::WindowText, p.textPrimary);
+    pal.setColor(QPalette::Base, p.input);
+    pal.setColor(QPalette::AlternateBase, p.panel);
+    pal.setColor(QPalette::ToolTipBase, p.card);
+    pal.setColor(QPalette::ToolTipText, p.textPrimary);
+    pal.setColor(QPalette::Text, p.textPrimary);
+    pal.setColor(QPalette::PlaceholderText, p.textTertiary);
+    pal.setColor(QPalette::Button, p.card);
+    pal.setColor(QPalette::ButtonText, p.textPrimary);
+    pal.setColor(QPalette::BrightText, p.textOnAccent);
+    pal.setColor(QPalette::Highlight, p.accent);
+    pal.setColor(QPalette::HighlightedText, p.textOnAccent);
+    pal.setColor(QPalette::Accent, p.accent);
+    pal.setColor(QPalette::Link, p.accentText);
+    pal.setColor(QPalette::Disabled, QPalette::Base, p.inputDisabled);
+    for (auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText})
+        pal.setColor(QPalette::Disabled, role, p.textDisabled);
     app.setPalette(pal);
     app.setStyleSheet(buildStyleSheet(mode));
 }
@@ -565,6 +637,163 @@ void drawDrawingSheetFrame(QPainter& p, const IconPalette& pal) {
     p.drawRect(QRectF(18.5, 21.5, 10.0, 5.5));
 }
 
+
+void drawUiGlyph(QPainter& p, CadIconId id, bool dark) {
+    using I = CadIconId;
+    const auto pal = ds::palette(dark ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
+    const QColor ink = dark ? QColor("#D7E0EA") : pal.textSecondary;
+    const QPen stroke(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.save();
+    p.scale(32.0 / 20, 32.0 / 20);
+    p.setPen(stroke);
+    p.setBrush(Qt::NoBrush);
+    const auto line = [&p](QPolygonF points) { p.drawPolyline(points); };
+    switch (id) {
+    case I::UiHome:
+        line({{2,9}, {10,2}, {18,9}});
+        line({{4,8}, {4,17}, {8,17}, {8,12}, {12,12}, {12,17}, {16,17}, {16,8}});
+        break;
+    case I::UiRotateCcw:
+    case I::UiRotateCw:
+        if (id == I::UiRotateCcw) { p.translate(20, 0); p.scale(-1, 1); }
+        p.drawArc(QRectF(3,3,14,14), 52*16, 287*16);
+        line({{12,7}, {17,7}, {17,2}});
+        break;
+    case I::UiEye:
+    case I::UiEyeOff: {
+        QPainterPath eye({2,10});
+        eye.cubicTo(6,2,14,2,18,10);
+        eye.cubicTo(14,18,6,18,2,10);
+        p.drawPath(eye);
+        p.drawEllipse(QPointF(10,10), 2.4, 2.4);
+        if (id == I::UiEyeOff) line({{3,3}, {17,17}});
+        break;
+    }
+    case I::UiChevronLeft:  line({{13,4}, {7,10}, {13,16}}); break;
+    case I::UiChevronRight: line({{7,4}, {13,10}, {7,16}}); break;
+    case I::UiChevronDown:  line({{4,7}, {10,13}, {16,7}}); break;
+    case I::UiKeyboard:
+        p.drawRoundedRect(QRectF(1.5,4,17,12), 2,2);
+        for (int y : {7,10})
+            for (int x : {5,8,11,14}) p.drawPoint(QPointF(x,y));
+        line({{6,13}, {14,13}});
+        break;
+    case I::UiSearch:
+    case I::UiZoomIn:
+    case I::UiZoomOut:
+        p.drawEllipse(QPointF(8,8), 5.6, 5.6);
+        line({{12.2,12.2}, {17.5,17.5}});
+        if (id != I::UiSearch) line({{5.6,8}, {10.4,8}});
+        if (id == I::UiZoomIn) line({{8,5.6}, {8,10.4}});
+        break;
+    case I::UiClose:
+        line({{4.5,4.5}, {15.5,15.5}});
+        line({{4.5,15.5}, {15.5,4.5}});
+        break;
+    case I::UiMouseLeft:
+    case I::UiMouseMiddle:
+    case I::UiMouseRight: {
+        QPainterPath shell;
+        shell.addRoundedRect(QRectF(4,1.5,12,17), 5.5,5.5);
+        p.save();
+        p.setClipPath(shell);
+        if (id == I::UiMouseLeft) p.fillRect(QRectF(4,1.5,6,7.5), pal.accentText);
+        if (id == I::UiMouseRight) p.fillRect(QRectF(10,1.5,6,7.5), pal.accentText);
+        p.restore();
+        p.drawPath(shell);
+        line({{4,9}, {16,9}});
+        line({{10,2}, {10,8}});
+        if (id == I::UiMouseMiddle) {
+            p.setBrush(pal.accentText);
+            p.drawRoundedRect(QRectF(8,3,4,7), 2,2);
+        }
+        break;
+    }
+    case I::UiStatusOk:
+    case I::UiStepDone:
+    case I::UiStatusWarning:
+    case I::UiStatusError:
+    case I::UiStatusRollback:
+    case I::UiStatusSuppressed: {
+        QColor fill = pal.textTertiary;
+        if (id == I::UiStatusOk || id == I::UiStepDone) fill = pal.success;
+        if (id == I::UiStatusWarning) fill = pal.warning;
+        if (id == I::UiStatusError) fill = pal.error;
+        p.setPen(Qt::NoPen);
+        p.setBrush(fill);
+        p.drawEllipse(QRectF(0.75,0.75,18.5,18.5));
+        p.setPen(QPen(pal.textOnAccent, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        if (id == I::UiStatusWarning) { line({{10,5}, {10,10.5}}); p.drawPoint(QPointF(10,14)); }
+        else if (id == I::UiStatusError) { line({{6.5,6.5},{13.5,13.5}}); line({{6.5,13.5},{13.5,6.5}}); }
+        else if (id == I::UiStatusRollback) { line({{9,5.5},{5,9},{9,12.5}}); line({{5,9},{14,9},{14,14}}); }
+        else if (id == I::UiStatusSuppressed) line({{5.5,10},{14.5,10}});
+        else line({{5,10},{8.5,13.5},{15,6.5}});
+        break;
+    }
+    case I::UiActualSize:
+        line({{2,7},{5,4},{5,16}});
+        line({{13,7},{16,4},{16,16}});
+        p.drawPoint(QPointF(10,8));
+        p.drawPoint(QPointF(10,13));
+        break;
+    case I::UiFitSheet:
+        line({{2,7},{2,3},{7,3}}); line({{13,3},{18,3},{18,7}});
+        line({{18,13},{18,17},{13,17}}); line({{7,17},{2,17},{2,13}});
+        p.drawRect(QRectF(6,7,8,6));
+        break;
+    case I::UiOrthoLock:
+        line({{3,3},{3,17},{17,17}}); line({{3,12},{8,12},{8,17}});
+        p.drawRoundedRect(QRectF(10,7,7,6),1,1);
+        p.drawArc(QRectF(11.5,3,4,8),0,180*16);
+        break;
+    case I::UiGridSnap:
+        for (int pos : {5,10,15}) {
+            line({{double(pos),2},{double(pos),18}});
+            line({{2,double(pos)},{18,double(pos)}});
+        }
+        p.setBrush(pal.accentText);
+        p.drawEllipse(QPointF(10,10),2.2,2.2);
+        break;
+    case I::UiDocPart:
+    case I::UiDocAssembly: {
+        const auto cad = makeIconPalette(dark);
+        if (id == I::UiDocPart)
+            drawIsoBox(p,10,10,7.5,3.6,8,cad.steelTop,cad.steelLeft,cad.steelRight,stroke);
+        else {
+            drawIsoBox(p,7,7.5,5.5,2.8,6,cad.steelTop,cad.steelLeft,cad.steelRight,stroke);
+            drawIsoBox(p,12.5,13,5.5,2.8,6,cad.steelTop,cad.steelLeft,cad.steelRight,stroke);
+        }
+        break;
+    }
+    case I::UiDocDrawing:
+        p.drawRect(QRectF(2,4,16,12));
+        line({{9,16},{9,12},{18,12}});
+        line({{13,12},{13,16}});
+        p.drawEllipse(QPointF(6.5,8.5),2,2);
+        break;
+    case I::UiDatums:
+        line({{4,2},{4,15},{18,15}}); line({{4,15},{11,8}});
+        line({{2,5},{4,2},{6,5}}); line({{15,13},{18,15},{15,17}});
+        break;
+    case I::UiSketchCurves: {
+        QPainterPath curve({2,15});
+        curve.cubicTo(7,-4,12,24,18,5);
+        p.drawPath(curve);
+        p.drawRect(QRectF(1,14,2,2));
+        p.drawRect(QRectF(17,4,2,2));
+        break;
+    }
+    case I::UiInfo:
+        p.drawEllipse(QRectF(2,2,16,16));
+        p.drawPoint(QPointF(10,6));
+        line({{9,10},{10,10},{10,14}});
+        break;
+    default: break;
+    }
+    p.restore();
+}
+
 } // namespace
 
 QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool darkTheme) {
@@ -572,7 +801,11 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     const qreal safeDpr = std::max<qreal>(1.0, dpr);
     const int pxSize = std::max(12, qRound(safeLogical * safeDpr));
 
-    QPixmap pm(pxSize, pxSize);
+    const QString key = QStringLiteral("ugnx/icon/%1|%2|%3|%4").arg(static_cast<int>(id))
+        .arg(safeLogical).arg(safeDpr, 0, 'g', 17).arg(darkTheme);
+    QPixmap pm;
+    if (QPixmapCache::find(key, &pm)) return pm;
+    pm = QPixmap(pxSize, pxSize);
     pm.setDevicePixelRatio(safeDpr);
     pm.fill(Qt::transparent);
 
@@ -1877,8 +2110,19 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(21, 6), QPointF(21, 26));
         break;
     }
+    default:
+        if (id >= CadIconId::UiHome && id <= CadIconId::UiStepDone) {
+            drawUiGlyph(p, id, darkTheme);
+            break;
+        }
+        p.setPen(edgePen);
+        p.setBrush(pal.steelTop);
+        p.drawRoundedRect(QRectF(6, 6, 20, 20), 4, 4);
+        break;
     }
 
+    p.end();
+    QPixmapCache::insert(key, pm);
     return pm;
 }
 
@@ -1896,7 +2140,7 @@ QIcon VectorIcons::icon(CadIconId id, bool darkTheme) {
     }
 
     QIcon ico;
-    for (int sz : {16, 24, 32, 48}) {
+    for (int sz : {16, 18, 20, 24, 32, 48}) {
         ico.addPixmap(pixmap(id, sz, 1.0, darkTheme), QIcon::Normal, QIcon::Off);
         ico.addPixmap(pixmap(id, sz, 2.0, darkTheme), QIcon::Normal, QIcon::Off);
     }

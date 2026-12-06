@@ -189,6 +189,12 @@ enum class CadIconId {
     AssyWorkPart,
     AssySubAssembly,
     AnalyzeSection,
+    // ---- V4.1 UX glyphs ----
+    UiHome, UiRotateCw, UiRotateCcw, UiEye, UiEyeOff, UiChevronLeft, UiChevronRight, UiChevronDown,
+    UiKeyboard, UiSearch, UiClose, UiMouseLeft, UiMouseMiddle, UiMouseRight,
+    UiStatusOk, UiStatusWarning, UiStatusError, UiStatusRollback, UiStatusSuppressed,
+    UiZoomIn, UiZoomOut, UiActualSize, UiFitSheet, UiOrthoLock, UiGridSnap,
+    UiDocPart, UiDocAssembly, UiDocDrawing, UiDatums, UiSketchCurves, UiInfo, UiStepDone,
 };
 
 // Pure HiDPI QPainterPath Vector Icon Renderer (razor-sharp at 100%, 150%, 200% DPR, zero external SVG runtime dep)
