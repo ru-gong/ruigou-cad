@@ -1,42 +1,65 @@
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
 
+#include <BOPAlgo_ArgumentAnalyzer.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgo_FaceRestrictor.hxx>
 #include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Section.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepExtrema_SupportType.hxx>
 #include <BRepGProp.hxx>
+#include <BRepGProp_Domain.hxx>
+#include <BRepGProp_Face.hxx>
+#include <BRepGProp_Sinert.hxx>
 #include <BRepLProp_CLProps.hxx>
 #include <BRepLProp_SLProps.hxx>
+#include <BRepLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <DESTEP_Parameters.hxx>
 #include <GProp_GProps.hxx>
 #include <GProp_PrincipalProps.hxx>
+#include <Geom2d_Curve.hxx>
+#include <GeomLib_IsPlanarSurface.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <IGESControl_Controller.hxx>
 #include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
 #include <Interface_Static.hxx>
+#include <NCollection_CellFilter.hxx>
+#include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_IndexedMap.hxx>
 #include <NCollection_Sequence.hxx>
+#include <Poly_Triangulation.hxx>
 #include <Precision.hxx>
 #include <Quantity_Color.hxx>
 #include <Quantity_ColorRGBA.hxx>
 #include <Quantity_TypeOfColor.hxx>
+#include <RWStl.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Controller.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_StepModelType.hxx>
 #include <STEPControl_Writer.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
 #include <ShapeAnalysis_Surface.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <Standard_Failure.hxx>
 #include <StlAPI_Writer.hxx>
 #include <TCollection_AsciiString.hxx>
@@ -56,7 +79,10 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Iterator.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
 #include <UnitsMethods_LengthUnit.hxx>
 #include <XCAFApp_Application.hxx>
 #include <XCAFDoc_ColorTool.hxx>
@@ -66,21 +92,29 @@
 #include <gp_Dir.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Mat.hxx>
+#include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace ugnx {
@@ -1247,6 +1281,507 @@ std::vector<CurvatureCombTooth> AnalysisOps::computeEdgeCurvatureComb(
     return teeth;
 }
 
+namespace {
+
+using DiagnosticShapeMap = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
+using EdgeFaceMap = NCollection_IndexedDataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>,
+                                             TopTools_ShapeMapHasher>;
+
+bool validSectionFrame(const CoordinateSystem& frame) {
+    constexpr double tol = 1e-9;
+    return std::isfinite(frame.origin.x) && std::isfinite(frame.origin.y) && std::isfinite(frame.origin.z) &&
+           std::abs(frame.xAxis.lengthSq() - 1.0) <= tol && std::abs(frame.yAxis.lengthSq() - 1.0) <= tol &&
+           std::abs(frame.zAxis.lengthSq() - 1.0) <= tol && std::abs(frame.xAxis.dot(frame.yAxis)) <= tol &&
+           (frame.xAxis.cross(frame.yAxis) - frame.zAxis).length() <= tol;
+}
+
+gp_Ax3 sectionAxes(const CoordinateSystem& frame) {
+    return gp_Ax3(gp_Pnt(frame.origin.x, frame.origin.y, frame.origin.z),
+                  gp_Dir(frame.zAxis.x, frame.zAxis.y, frame.zAxis.z),
+                  gp_Dir(frame.xAxis.x, frame.xAxis.y, frame.xAxis.z));
+}
+
+Result<TopoDS_Shape> slicePlanarFaces(const TopoDS_Shape& body, const gp_Pln& plane) {
+    using Slice = Result<TopoDS_Shape>;
+    const TopoDS_Face support = BRepBuilderAPI_MakeFace(plane).Face();
+    BRepAlgoAPI_Section cut(body, support, false);
+    cut.SetNonDestructive(true);
+    cut.ComputePCurveOn2(true);
+    cut.Approximation(true);
+    cut.Build();
+    if (!cut.IsDone() || cut.Shape().IsNull()) {
+        return Slice::failure(ErrorCode::InvalidOutput, "OCCT could not intersect the section plane");
+    }
+
+    occ::handle<NCollection_HSequence<TopoDS_Shape>> edges = new NCollection_HSequence<TopoDS_Shape>();
+    for (TopExp_Explorer it(cut.Shape(), TopAbs_EDGE); it.More(); it.Next()) {
+        if (!BRep_Tool::Degenerated(TopoDS::Edge(it.Current()))) edges->Append(it.Current());
+    }
+    if (edges->IsEmpty()) {
+        return Slice::failure(ErrorCode::InvalidOutput, "Section plane does not enclose any material");
+    }
+    const auto wires = ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, Precision::Confusion(), false);
+    BRepAlgo_FaceRestrictor regions;
+    regions.Init(support, true, true); // Classify nested wires into outside contours, holes and islands.
+    for (int i = 1; i <= wires->Length(); ++i) {
+        TopoDS_Wire wire = TopoDS::Wire(wires->Value(i));
+        if (!BRep_Tool::IsClosed(wire)) {
+            return Slice::failure(ErrorCode::InvalidOutput, "Section contains an open contour");
+        }
+        regions.Add(wire);
+    }
+    regions.Perform();
+    if (!regions.IsDone() || !regions.More()) {
+        return Slice::failure(ErrorCode::InvalidOutput, "Section contours could not be made into faces");
+    }
+    BRep_Builder builder;
+    TopoDS_Compound faces;
+    builder.MakeCompound(faces);
+    for (; regions.More(); regions.Next()) builder.Add(faces, regions.Current());
+    return Slice::success(faces);
+}
+
+struct PlanarMoments {
+    double area = 0.0;
+    Vec2 center;
+    double xx = 0.0, yy = 0.0, xy = 0.0;
+
+    // Combine centroidal moments without subtracting two large moments about the frame origin.
+    void add(const PlanarMoments& part) {
+        if (part.area <= 0.0) return;
+        const Vec2 offset = part.center - center;
+        const double fraction = part.area / (area + part.area);
+        const double transfer = area * fraction;
+        xx += part.xx + transfer * offset.y * offset.y;
+        yy += part.yy + transfer * offset.x * offset.x;
+        xy += part.xy + transfer * offset.x * offset.y;
+        center = center + offset * fraction;
+        area += part.area;
+    }
+};
+
+PlanarMoments triangleMoments(const Vec2& a, const Vec2& b, const Vec2& c) {
+    PlanarMoments triangle;
+    triangle.area = 0.5 * std::abs((b - a).cross(c - a));
+    triangle.center = a + ((b - a) + (c - a)) / 3.0;
+    // Exact central second moments from degree-two barycentric integration.
+    for (const Vec2& p : {a, b, c}) {
+        const Vec2 d = p - triangle.center;
+        triangle.xx += d.y * d.y;
+        triangle.yy += d.x * d.x;
+        triangle.xy += d.x * d.y;
+    }
+    const double weight = triangle.area / 12.0;
+    triangle.xx *= weight;
+    triangle.yy *= weight;
+    triangle.xy *= weight;
+    return triangle;
+}
+
+PlanarMoments sectionFaceMoments(const TopoDS_Face& localFace) {
+    TopLoc_Location location;
+    const auto mesh = BRep_Tool::Triangulation(localFace, location);
+    PlanarMoments moments;
+    if (!mesh.IsNull()) {
+        auto uvNode = [&](int index) {
+            const gp_Pnt point = mesh->Node(index).Transformed(location.Transformation());
+            return Vec2{point.X(), point.Y()};
+        };
+        for (int i = 1; i <= mesh->NbTriangles(); ++i) {
+            int a, b, c;
+            mesh->Triangle(i).Get(a, b, c);
+            moments.add(triangleMoments(uvNode(a), uvNode(b), uvNode(c)));
+        }
+    }
+
+    // Chords omit circular segments and can greatly bias a thin annulus. Integrate the
+    // original trimmed face adaptively for curved boundaries, in the same local axes.
+    for (TopExp_Explorer it(localFace, TopAbs_EDGE); it.More(); it.Next()) {
+        const TopoDS_Edge& edge = TopoDS::Edge(it.Current());
+        if (BRep_Tool::Degenerated(edge) || BRepAdaptor_Curve(edge).GetType() == GeomAbs_Line) continue;
+        BRepGProp_Face surface(localFace, true);
+        BRepGProp_Domain domain(localFace);
+        BRepGProp_Sinert props(surface, domain, gp_Pnt(moments.center.x, moments.center.y, 0.0), 1e-10);
+        if (!(props.GetEpsilon() < 1e-4)) return {};
+        const gp_Pnt center = props.CentreOfMass();
+        const gp_Mat inertia = props.MatrixOfInertia();
+        return {props.Mass(), {center.X(), center.Y()}, inertia.Value(1, 1),
+                inertia.Value(2, 2), -inertia.Value(1, 2)};
+    }
+    return moments;
+}
+
+} // namespace
+
+Result<SectionInertiaReport> AnalysisOps::computeSectionInertia(
+    const BrepBody& body, int planarFaceIndex, const std::optional<CoordinateSystem>& slicePlane) {
+    using Report = Result<SectionInertiaReport>;
+    if (body.isNull() || body.faceCount() == 0) {
+        return Report::failure(ErrorCode::InvalidInput, "Section analysis requires a body with faces");
+    }
+    try {
+        TopoDS_Shape sectionShape;
+        CoordinateSystem frame = CoordinateSystem::worldXY();
+        if (planarFaceIndex >= 1 && planarFaceIndex <= body.faceCount()) {
+            const FaceInspectionInfo info = body.inspectFace(planarFaceIndex);
+            if (info.kind == AnalyticSurfaceKind::Plane) {
+                sectionShape = body.faceAt(planarFaceIndex);
+                frame = info.localFrame;
+            }
+        }
+        if (sectionShape.IsNull()) {
+            if (slicePlane) {
+                frame = *slicePlane;
+            } else if (body.isSheetBody()) {
+                sectionShape = body.shape();
+                frame = body.inspectFace(1).localFrame;
+            } else {
+                const BoundingBox3D box = body.boundingBox();
+                if (!box.valid()) return Report::failure(ErrorCode::InvalidInput, "Empty body bounds");
+                frame.origin = box.center();
+            }
+        }
+        if (!validSectionFrame(frame)) {
+            return Report::failure(ErrorCode::InvalidInput, "Section frame must be finite, orthonormal and right-handed");
+        }
+        const gp_Pln plane(sectionAxes(frame));
+        if (sectionShape.IsNull()) {
+            auto slice = slicePlanarFaces(body.shape(), plane);
+            if (!slice.ok()) return Report::failure(slice.code, slice.message);
+            sectionShape = *slice.value;
+        }
+        for (TopExp_Explorer it(sectionShape, TopAbs_FACE); it.More(); it.Next()) {
+            const TopoDS_Face& face = TopoDS::Face(it.Current());
+            const double tol = std::max(Precision::Confusion(), BRep_Tool::Tolerance(face));
+            const auto geometry = BRep_Tool::Surface(face);
+            if (geometry.IsNull()) return Report::failure(ErrorCode::InvalidInput, "Section face has no surface geometry");
+            GeomLib_IsPlanarSurface surface(geometry, tol);
+            if (!surface.IsPlanar() ||
+                !surface.Plan().Axis().Direction().IsParallel(plane.Axis().Direction(), Precision::Angular()) ||
+                !plane.Contains(surface.Plan().Location(), tol)) {
+                return Report::failure(ErrorCode::InvalidInput, "Section profile faces must lie in one plane");
+            }
+        }
+
+        // Mesh an independent preview. Use a nearby origin for integration even when the
+        // caller's plane origin is far from the components of the section.
+        sectionShape = BRepBuilderAPI_Copy(sectionShape).Shape();
+        BRepMesh_IncrementalMesh mesher(sectionShape, 0.02, false, 0.02);
+        TopExp_Explorer firstVertex(sectionShape, TopAbs_VERTEX);
+        if (!mesher.IsDone() || !firstVertex.More()) {
+            return Report::failure(ErrorCode::InvalidOutput, "Section face meshing failed");
+        }
+        CoordinateSystem integrationFrame = frame;
+        const Vec3 anchor = fromGpPnt(BRep_Tool::Pnt(TopoDS::Vertex(firstVertex.Current())));
+        integrationFrame.origin = anchor - frame.zAxis * (anchor - frame.origin).dot(frame.zAxis);
+        gp_Trsf toLocal;
+        toLocal.SetTransformation(sectionAxes(integrationFrame));
+        const TopoDS_Shape local = sectionShape.Moved(TopLoc_Location(toLocal));
+
+        PlanarMoments total;
+        DiagnosticShapeMap faces;
+        TopExp::MapShapes(local, TopAbs_FACE, faces);
+        for (const TopoDS_Shape& face : faces) {
+            const PlanarMoments part = sectionFaceMoments(TopoDS::Face(face));
+            if (!(part.area > 0.0) || !std::isfinite(part.area)) {
+                return Report::failure(ErrorCode::InvalidOutput, "Section contains an unmeasurable face");
+            }
+            total.add(part);
+        }
+        if (!(total.area > 0.0 && total.xx > 0.0 && total.yy > 0.0) ||
+            !std::isfinite(total.area) || !std::isfinite(total.xx + total.yy) || !std::isfinite(total.xy)) {
+            return Report::failure(ErrorCode::InvalidOutput, "Section has no finite area or inertia");
+        }
+
+        // Only boundary edges contribute to perimeter. Shared edges inside a sheet do not.
+        EdgeFaceMap owners;
+        TopExp::MapShapesAndAncestors(local, TopAbs_EDGE, TopAbs_FACE, owners);
+        double perimeter = 0.0;
+        for (int i = 1; i <= owners.Extent(); ++i) {
+            if (owners(i).Extent() != 1) continue;
+            const TopoDS_Edge& edge = TopoDS::Edge(owners.FindKey(i));
+            if (BRep_Tool::Degenerated(edge) || BRep_Tool::IsClosed(edge, TopoDS::Face(owners(i).First()))) continue;
+            GProp_GProps length;
+            BRepGProp::LinearProperties(edge, length);
+            perimeter += length.Mass();
+        }
+        Bnd_Box bounds;
+        BRepBndLib::AddOptimal(local, bounds, false, false);
+        const double xMax = std::max(total.center.x - bounds.GetXMin(), bounds.GetXMax() - total.center.x);
+        const double yMax = std::max(total.center.y - bounds.GetYMin(), bounds.GetYMax() - total.center.y);
+        if (!(xMax > 0.0 && yMax > 0.0)) return Report::failure(ErrorCode::InvalidOutput, "Degenerate section bounds");
+
+        SectionInertiaReport report;
+        report.sectionFaceBody = BrepBody(sectionShape);
+        report.areaMm2 = total.area;
+        report.perimeterMm = perimeter;
+        report.centroidWorld = integrationFrame.toWorld(total.center);
+        report.centroidUV = frame.projectToUV(report.centroidWorld);
+        report.IxxMm4 = total.xx;
+        report.IyyMm4 = total.yy;
+        report.IxyMm4 = total.xy;
+        report.polarJzMm4 = total.xx + total.yy;
+        const double halfDifference = 0.5 * (total.xx - total.yy);
+        const double spread = std::hypot(halfDifference, total.xy);
+        report.ImaxPrincipalMm4 = 0.5 * report.polarJzMm4 + spread;
+        // det/Imax avoids cancellation for a long slender section.
+        report.IminPrincipalMm4 = std::max(0.0, std::fma(total.xx, total.yy, -total.xy * total.xy) /
+                                                   report.ImaxPrincipalMm4);
+        report.principalAngleDeg = spread > 1e-14 * report.polarJzMm4
+            ? 0.5 * std::atan2(-total.xy, halfDifference) * kRadToDeg : 0.0;
+        report.sectionModulusWxMm3 = total.xx / yMax;
+        report.sectionModulusWyMm3 = total.yy / xMax;
+        report.radiusOfGyrationRxMm = std::sqrt(total.xx / total.area);
+        report.radiusOfGyrationRyMm = std::sqrt(total.yy / total.area);
+        report.valid = true;
+        return Report::success(std::move(report));
+    } catch (const Standard_Failure& ex) {
+        return Report::failure(ErrorCode::InvalidOutput, ex.GetMessageString() ? ex.GetMessageString() : "OCCT section analysis failed");
+    }
+}
+
+ExamineGeometryReport AnalysisOps::examineGeometry(const BrepBody& body, double tinyEdgeThresholdMm,
+                                                   double tinyFaceAreaThresholdMm2) {
+    using Kind = GeometryDefectItem::DefectKind;
+    ExamineGeometryReport report;
+    int selfIntersectCount = 0;
+    auto invalid = [&](SubshapeKind kind, int index, const Vec3& point, const char* reason) {
+        report.defects.push_back({Kind::InvalidTopology, kind, index, point, 0.0, reason});
+        ++report.invalidShapeCount;
+    };
+    try {
+        if (body.isNull()) {
+            report.bRepCheckValid = false;
+            invalid(SubshapeKind::Solid, 0, {}, "输入模型为空，无法检查拓扑。");
+        } else {
+            const BRepCheck_Analyzer analyzer(body.shape(), false);
+            report.bRepCheckValid = analyzer.IsValid();
+
+            // Topological validity alone does not detect crossings between otherwise valid faces.
+            BOPAlgo_ArgumentAnalyzer intersections;
+            intersections.SetShape1(body.shape());
+            intersections.SelfInterMode() = true;
+            intersections.Perform();
+            DiagnosticShapeMap intersecting;
+            bool complete = !intersections.HasErrors();
+            for (const auto& fault : intersections.GetCheckResult()) {
+                if (fault.GetCheckStatus() == BOPAlgo_SelfIntersect) {
+                    for (const auto& shape : fault.GetFaultyShapes1()) intersecting.Add(shape);
+                } else {
+                    complete = false;
+                }
+            }
+            auto recordChecks = [&](const TopoDS_Shape& shape, SubshapeKind kind, int index, const Vec3& location) {
+                if (!report.bRepCheckValid && !analyzer.IsValid(shape)) {
+                    invalid(kind, index, location, "该子形状未通过 B-Rep 拓扑检查。");
+                }
+                if (intersecting.Contains(shape)) {
+                    report.defects.push_back({Kind::SelfIntersection, kind, index, location, 0.0,
+                                              "该子形状参与几何自相交。"});
+                    ++selfIntersectCount;
+                }
+            };
+
+            EdgeFaceMap owners;
+            TopExp::MapShapesAndAncestors(body.shape(), TopAbs_EDGE, TopAbs_FACE, owners);
+            for (int i = 1; i <= body.edgeCount(); ++i) {
+                const TopoDS_Edge& edge = body.edgeAt(i);
+                const EdgeInspectionInfo info = body.inspectEdge(i);
+                const bool degenerate = BRep_Tool::Degenerated(edge);
+                Vec3 point = info.midPt;
+                if (degenerate) {
+                    const TopoDS_Vertex pole = TopExp::FirstVertex(edge);
+                    if (!pole.IsNull()) point = fromGpPnt(BRep_Tool::Pnt(pole));
+                }
+                recordChecks(edge, SubshapeKind::Edge, i, point);
+                const auto& adjacent = owners.FindFromKey(edge);
+                if (!degenerate && adjacent.Extent() == 1 && !BRep_Tool::IsClosed(edge, TopoDS::Face(adjacent.First()))) {
+                    report.defects.push_back({Kind::OpenFreeEdge, SubshapeKind::Edge, i, point, info.lengthMm,
+                                              "自由边仅连接一个面，构成开放边界。"});
+                    ++report.openFreeEdgeCount;
+                }
+                if (info.lengthMm < tinyEdgeThresholdMm) {
+                    report.defects.push_back({Kind::TinySliverEdge, SubshapeKind::Edge, i, point, info.lengthMm,
+                                              degenerate ? "参数退化边，几何长度为零。" : "边长低于微小边阈值。"});
+                    ++report.tinyEdgeCount;
+                }
+            }
+            for (int i = 1; i <= body.faceCount(); ++i) {
+                const FaceInspectionInfo info = body.inspectFace(i);
+                recordChecks(body.faceAt(i), SubshapeKind::Face, i, info.centroid);
+                if (info.areaMm2 < tinyFaceAreaThresholdMm2) {
+                    report.defects.push_back({Kind::TinySliverFace, SubshapeKind::Face, i, info.centroid, info.areaMm2,
+                                              "面面积低于微小面阈值。"});
+                    ++report.tinyFaceCount;
+                }
+            }
+            if (!intersecting.IsEmpty() || !report.bRepCheckValid) {
+                for (int i = 1; i <= body.vertexCount(); ++i) {
+                    recordChecks(body.vertexAt(i), SubshapeKind::Vertex, i, body.vertexPoint(i));
+                }
+                DiagnosticShapeMap solids;
+                TopExp::MapShapes(body.shape(), TopAbs_SOLID, solids);
+                for (int i = 1; i <= solids.Extent(); ++i) {
+                    if (intersecting.Contains(solids(i))) {
+                        recordChecks(solids(i), SubshapeKind::Solid, i, BrepBody(solids(i)).boundingBox().center());
+                    }
+                }
+            }
+            if (!report.bRepCheckValid && report.invalidShapeCount == 0) {
+                invalid(SubshapeKind::Solid, 0, {}, "模型整体拓扑无效，请检查壳体闭合性与方向。");
+            }
+            if (!complete) invalid(SubshapeKind::Solid, 0, {}, "自相交检查未能完成，无法确认几何完整性。");
+            report.isClosedWatertightSolid = report.bRepCheckValid && report.openFreeEdgeCount == 0 && body.isValidSolid();
+        }
+    } catch (const Standard_Failure&) {
+        report.bRepCheckValid = false;
+        invalid(SubshapeKind::Solid, 0, {}, "几何内核无法完成模型检查。");
+    }
+    report.passedClean = report.defects.empty() && report.bRepCheckValid;
+    std::ostringstream summary;
+    summary << "几何检查" << (report.passedClean ? "通过" : "未通过")
+            << "。B-Rep 拓扑" << (report.bRepCheckValid ? "有效" : "无效")
+            << "，" << (report.isClosedWatertightSolid ? "为闭合水密实体" : "未确认为闭合水密实体")
+            << "。自由边 " << report.openFreeEdgeCount << " 条，微小边 " << report.tinyEdgeCount
+            << " 条（边长 < " << tinyEdgeThresholdMm << " mm），微小面 " << report.tinyFaceCount
+            << " 个（面积 < " << tinyFaceAreaThresholdMm2 << " mm²），拓扑异常 " << report.invalidShapeCount
+            << " 项，自相交涉及 " << selfIntersectCount << " 个子形状。";
+    report.summaryReportZh = summary.str();
+    return report;
+}
+
+namespace {
+
+bool sampleFaceRadii(const TopoDS_Face& face, const BRepAdaptor_Surface& surface, int faceIndex,
+                     MinimumRadiusReport& report) {
+    double uMin, uMax, vMin, vMax;
+    BRepTools::UVBounds(face, uMin, uMax, vMin, vMax);
+    if (!(uMin < uMax && vMin < vMax) || Precision::IsInfinite(uMin) || Precision::IsInfinite(uMax) ||
+        Precision::IsInfinite(vMin) || Precision::IsInfinite(vMax)) return false;
+
+    const double orientation = face.Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
+    bool evaluated = false;
+    bool hasConcaveDirection = false;
+    auto recordRadius = [&](double radius, bool concave, const gp_Pnt& point) {
+        if (report.minOverallFaceIndex == 0 || radius < report.minOverallRadiusMm) {
+            report.minOverallRadiusMm = radius;
+            report.minOverallFaceIndex = faceIndex;
+        }
+        if (concave && (!report.foundConcave || radius < report.minConcaveRadiusMm)) {
+            report.foundConcave = true;
+            report.minConcaveRadiusMm = radius;
+            report.minConcaveFaceIndex = faceIndex;
+            report.minConcavePointWorld = fromGpPnt(point);
+        }
+        hasConcaveDirection |= concave;
+    };
+    auto sample = [&](const gp_Pnt2d& uv) {
+        try {
+            BRepLProp_SLProps props(surface, uv.X(), uv.Y(), 2, 1e-6);
+            if (!props.IsNormalDefined() || !props.IsCurvatureDefined()) return;
+            const double kMin = props.MinCurvature(), kMax = props.MaxCurvature();
+            if (!std::isfinite(kMin) || !std::isfinite(kMax)) return;
+            evaluated = true;
+            const double flat = 64.0 * std::numeric_limits<double>::epsilon() *
+                                std::max(std::abs(kMin), std::abs(kMax));
+            for (double k : {kMin, kMax}) {
+                if (std::abs(k) <= flat) continue;
+                const double radius = 1.0 / std::abs(k);
+                if (!std::isfinite(radius)) continue;
+                // OCCT uses N dot D2. Positive oriented curvature bends toward the
+                // outward normal (toward the cutter), e.g. a reversed cylindrical bore.
+                recordRadius(radius, orientation * k > 0.0, props.Value());
+            }
+        } catch (const Standard_Failure&) {
+            // Derivatives can be singular at poles or knots. Continue on the same trimmed face.
+        }
+    };
+
+    // A UV bounding rectangle can contain holes or very little of a trimmed blend.
+    // Sample its actual trimming curves as well as classified points in its interior.
+    constexpr int intervals = 24;
+    const bool constant = surface.GetType() == GeomAbs_Cylinder || surface.GetType() == GeomAbs_Sphere;
+    BRepTopAdaptor_FClass2d classifier(TopoDS::Face(face.Oriented(TopAbs_FORWARD)), Precision::PConfusion());
+    for (int i = 0; i <= intervals; ++i) {
+        const double u = std::lerp(uMin, uMax, double(i) / intervals);
+        for (int j = 0; j <= intervals; ++j) {
+            const gp_Pnt2d uv(u, std::lerp(vMin, vMax, double(j) / intervals));
+            const TopAbs_State state = classifier.Perform(uv, false);
+            if (state == TopAbs_IN || state == TopAbs_ON) sample(uv);
+            if (constant && evaluated) return true;
+        }
+    }
+    for (TopExp_Explorer it(face, TopAbs_EDGE); it.More(); it.Next()) {
+        double first, last;
+        const auto trim = BRep_Tool::CurveOnSurface(TopoDS::Edge(it.Current()), face, first, last);
+        if (trim.IsNull() || Precision::IsInfinite(first) || Precision::IsInfinite(last)) continue;
+        for (int i = 0; i <= intervals; ++i) {
+            sample(trim->Value(std::lerp(first, last, double(i) / intervals)));
+            if (constant && evaluated) return true;
+        }
+    }
+    // Curvature is singular at a cone apex. A face trimmed all the way to that vertex
+    // has limiting radius zero, regardless of the spacing of the regular samples.
+    if (evaluated && surface.GetType() == GeomAbs_Cone) {
+        const gp_Pnt apex = surface.Cone().Apex();
+        for (TopExp_Explorer it(face, TopAbs_VERTEX); it.More(); it.Next()) {
+            if (BRep_Tool::Pnt(TopoDS::Vertex(it.Current())).Distance(apex) <= Precision::Confusion()) {
+                recordRadius(0.0, hasConcaveDirection, apex);
+                break;
+            }
+        }
+    }
+    return evaluated;
+}
+
+} // namespace
+
+MinimumRadiusReport AnalysisOps::computeMinimumRadiusCheck(const BrepBody& body) {
+    MinimumRadiusReport report;
+    if (body.isNull()) {
+        report.summaryZh = "输入模型为空，无法检查加工半径。";
+        return report;
+    }
+    int unavailable = 0;
+    for (int i = 1; i <= body.faceCount(); ++i) {
+        try {
+            const TopoDS_Face& face = body.faceAt(i);
+            const BRepAdaptor_Surface surface(face);
+            switch (surface.GetType()) {
+                case GeomAbs_Cylinder:
+                case GeomAbs_Torus:
+                case GeomAbs_Sphere:
+                case GeomAbs_Cone:
+                case GeomAbs_BSplineSurface:
+                case GeomAbs_BezierSurface:
+                    if (!sampleFaceRadii(face, surface, i, report)) ++unavailable;
+                    break;
+                default: break;
+            }
+        } catch (const Standard_Failure&) {
+            ++unavailable;
+        }
+    }
+    std::ostringstream summary;
+    if (report.foundConcave) {
+        report.maxRecommendedEndmillDiaMm = 2.0 * report.minConcaveRadiusMm;
+        summary << "采样最小凹半径为 " << report.minConcaveRadiusMm << " mm，位于面 " << report.minConcaveFaceIndex
+                << "。按该半径推荐的立铣刀直径上限为 " << report.maxRecommendedEndmillDiaMm << " mm。";
+    } else {
+        summary << "采样范围内未发现凹曲率。";
+    }
+    if (report.minOverallFaceIndex > 0) {
+        summary << "全部采样点的最小曲率半径为 " << report.minOverallRadiusMm << " mm，位于面 "
+                << report.minOverallFaceIndex << "。";
+    }
+    if (report.minOverallFaceIndex > 0 && report.minOverallRadiusMm == 0.0) {
+        summary << "圆锥尖点处按极限半径 0 mm 计。";
+    }
+    if (unavailable > 0) summary << "有 " << unavailable << " 个曲面未能完成曲率采样。";
+    report.summaryZh = summary.str();
+    return report;
+}
+
 // ============================================================================
 // CadExchange Helpers & Implementation
 // ============================================================================
@@ -1256,159 +1791,119 @@ namespace {
 std::string readLabelName(const TDF_Label& label) {
     occ::handle<TDataStd_Name> nameAttr;
     if (label.FindAttribute(TDataStd_Name::GetID(), nameAttr) && !nameAttr.IsNull()) {
-        const TCollection_AsciiString utf8(nameAttr->Get());
-        return std::string(utf8.ToCString());
+        const auto& name = nameAttr->Get();
+        std::string utf8(static_cast<std::size_t>(name.LengthOfCString()) + 1, '\0');
+        char* buffer = utf8.data();
+        utf8.resize(static_cast<std::size_t>(name.ToUTF8CString(buffer)));
+        return utf8;
     }
     return {};
 }
 
-bool readLabelColor(
-    const occ::handle<XCAFDoc_ColorTool>& colorTool,
-    const TDF_Label& label,
-    ColorRgba& colorOut) {
-    if (colorTool.IsNull() || label.IsNull()) {
-        return false;
-    }
+constexpr XCAFDoc_ColorType kStepColorTypes[] = {XCAFDoc_ColorSurf, XCAFDoc_ColorGen, XCAFDoc_ColorCurv};
 
-    Quantity_ColorRGBA qRgba;
-    for (XCAFDoc_ColorType cType : {XCAFDoc_ColorSurf, XCAFDoc_ColorGen, XCAFDoc_ColorCurv}) {
-        if (XCAFDoc_ColorTool::GetColor(label, cType, qRgba)) {
-            double r = 0.0, g = 0.0, b = 0.0;
-            qRgba.GetRGB().Values(r, g, b, Quantity_TOC_sRGB);
-            colorOut = ColorRgba{
-                static_cast<float>(r),
-                static_cast<float>(g),
-                static_cast<float>(b),
-                qRgba.Alpha(),
-            };
-            return true;
-        }
-    }
-
-    Quantity_Color qRgb;
-    for (XCAFDoc_ColorType cType : {XCAFDoc_ColorSurf, XCAFDoc_ColorGen, XCAFDoc_ColorCurv}) {
-        if (XCAFDoc_ColorTool::GetColor(label, cType, qRgb)) {
-            double r = 0.0, g = 0.0, b = 0.0;
-            qRgb.Values(r, g, b, Quantity_TOC_sRGB);
-            colorOut = ColorRgba{
-                static_cast<float>(r),
-                static_cast<float>(g),
-                static_cast<float>(b),
-                1.0f,
-            };
-            return true;
-        }
-    }
-
-    return false;
+ColorRgba fromXcafColor(const Quantity_ColorRGBA& color) {
+    double r, g, b;
+    color.GetRGB().Values(r, g, b, Quantity_TOC_sRGB);
+    return {static_cast<float>(r), static_cast<float>(g), static_cast<float>(b), color.Alpha()};
 }
 
-bool readShapeColor(
-    occ::handle<XCAFDoc_ColorTool>& colorTool,
-    const TopoDS_Shape& shape,
-    ColorRgba& colorOut) {
-    if (colorTool.IsNull() || shape.IsNull()) {
-        return false;
+template<class LabelOrShape>
+std::optional<ColorRgba> readXcafColor(const occ::handle<XCAFDoc_ColorTool>& tool, const LabelOrShape& target) {
+    Quantity_ColorRGBA color;
+    for (const auto type : kStepColorTypes) {
+        if (tool->GetColor(target, type, color)) return fromXcafColor(color);
     }
-
-    Quantity_Color qRgb;
-    for (XCAFDoc_ColorType cType : {XCAFDoc_ColorSurf, XCAFDoc_ColorGen, XCAFDoc_ColorCurv}) {
-        if (colorTool->GetColor(shape, cType, qRgb)) {
-            double r = 0.0, g = 0.0, b = 0.0;
-            qRgb.Values(r, g, b, Quantity_TOC_sRGB);
-            colorOut = ColorRgba{static_cast<float>(r), static_cast<float>(g), static_cast<float>(b), 1.0f};
-            return true;
-        }
-    }
-
-    // Fallback: inspect first face color if styled per-face
-    TopExp_Explorer expF(shape, TopAbs_FACE);
-    if (expF.More()) {
-        for (XCAFDoc_ColorType cType : {XCAFDoc_ColorSurf, XCAFDoc_ColorGen}) {
-            if (colorTool->GetColor(expF.Current(), cType, qRgb)) {
-                double r = 0.0, g = 0.0, b = 0.0;
-                qRgb.Values(r, g, b, Quantity_TOC_sRGB);
-                colorOut = ColorRgba{static_cast<float>(r), static_cast<float>(g), static_cast<float>(b), 1.0f};
-                return true;
-            }
-        }
-    }
-    return false;
+    return std::nullopt;
 }
 
-void collectXcafItemsRecursive(
-    const occ::handle<XCAFDoc_ShapeTool>& shapeTool,
-    occ::handle<XCAFDoc_ColorTool>& colorTool,
-    const TDF_Label& label,
-    const TopLoc_Location& parentLoc,
-    const std::string& inheritedName,
-    const ColorRgba& inheritedColor,
-    bool inheritedHasColor,
-    std::vector<ImportedStepItem>& outItems) {
-    std::string curName = readLabelName(label);
-    if (curName.empty() || curName.rfind("=>[", 0) == 0) {
-        curName = inheritedName;
+std::optional<ColorRgba> readSubshapeColor(const occ::handle<XCAFDoc_ShapeTool>& shapes,
+                                            const occ::handle<XCAFDoc_ColorTool>& colors,
+                                            const TDF_Label& prototype, const TopoDS_Shape& subshape) {
+    TDF_Label subLabel;
+    if (shapes->FindSubShape(prototype, subshape, subLabel)) {
+        if (auto color = readXcafColor(colors, subLabel)) return color;
     }
+    return readXcafColor(colors, subshape);
+}
 
-    ColorRgba curColor = inheritedColor;
-    bool curHasColor = inheritedHasColor;
-    ColorRgba localColor;
-    if (readLabelColor(colorTool, label, localColor)) {
-        curColor = localColor;
-        curHasColor = true;
-    }
-
-    if (XCAFDoc_ShapeTool::IsReference(label)) {
-        const TopLoc_Location worldLoc = parentLoc * XCAFDoc_ShapeTool::GetLocation(label);
-        TDF_Label refLabel;
-        if (XCAFDoc_ShapeTool::GetReferredShape(label, refLabel)) {
-            collectXcafItemsRecursive(
-                shapeTool, colorTool, refLabel, worldLoc, curName, curColor, curHasColor, outItems);
-            return;
+void collectStepBody(const occ::handle<XCAFDoc_ShapeTool>& shapes,
+                     const occ::handle<XCAFDoc_ColorTool>& colors, const TDF_Label& prototype,
+                     const TopoDS_Shape& shape, const TopLoc_Location& location, const std::string& name,
+                     std::optional<ColorRgba> color, const std::optional<ColorRgba>& inheritedColor,
+                     bool instanceOverride, std::vector<ImportedStepItem>& items) {
+    if (!color) color = readSubshapeColor(shapes, colors, prototype, shape);
+    if (!instanceOverride && (shape.ShapeType() == TopAbs_COMPOUND || shape.ShapeType() == TopAbs_COMPSOLID)) {
+        // A STEP product can contain independently styled bodies under one shape label.
+        const auto firstIndex = items.size();
+        for (TopoDS_Iterator child(shape); child.More(); child.Next()) {
+            collectStepBody(shapes, colors, prototype, child.Value(), location, name, {},
+                            color ? color : inheritedColor, false, items);
         }
-    }
-
-    if (XCAFDoc_ShapeTool::IsAssembly(label)) {
-        NCollection_Sequence<TDF_Label> comps;
-        if (XCAFDoc_ShapeTool::GetComponents(label, comps, false) && comps.Length() > 0) {
-            for (int i = 1; i <= comps.Length(); ++i) {
-                collectXcafItemsRecursive(
-                    shapeTool, colorTool, comps.Value(i), parentLoc, curName, curColor, curHasColor, outItems);
-            }
-            return;
-        }
-    }
-
-    TopoDS_Shape rawShape = XCAFDoc_ShapeTool::GetShape(label);
-    if (rawShape.IsNull()) {
+        if (items.size() == firstIndex) return;
+        const auto& first = items[firstIndex];
+        const bool uniform = std::all_of(items.begin() + firstIndex, items.end(), [&](const ImportedStepItem& item) {
+            return item.hasColor == first.hasColor && item.color.r == first.color.r &&
+                   item.color.g == first.color.g && item.color.b == first.color.b && item.color.a == first.color.a;
+        });
+        if (!uniform) return;
+        // Keep one product/body for a compound with uniform appearance.
+        items.resize(firstIndex + 1);
+        items.back().body = BrepBody(shape.Moved(location));
         return;
     }
-
-    if (!curHasColor) {
-        ColorRgba shColor;
-        if (readShapeColor(colorTool, rawShape, shColor)) {
-            curColor = shColor;
-            curHasColor = true;
+    if (!color) {
+        for (TopExp_Explorer face(shape, TopAbs_FACE); face.More() && !color; face.Next()) {
+            color = readSubshapeColor(shapes, colors, prototype, face.Current());
         }
     }
-
-    TopoDS_Shape locatedShape = rawShape;
-    if (!parentLoc.IsIdentity()) {
-        BRepBuilderAPI_Transform xform(rawShape, parentLoc.Transformation(), true);
-        if (xform.IsDone()) {
-            locatedShape = xform.Shape();
-        } else {
-            locatedShape = rawShape.Moved(parentLoc);
-        }
-    }
-
+    if (!color) color = inheritedColor;
     ImportedStepItem item;
-    item.name = curName.empty() ? ("Part_" + std::to_string(outItems.size() + 1)) : curName;
-    item.body = BrepBody(locatedShape);
-    item.color = curColor;
-    item.hasColor = curHasColor;
-    item.placement = RigidTransform::identity();
-    outItems.push_back(std::move(item));
+    item.name = name.empty() ? ("Part_" + std::to_string(items.size() + 1)) : name;
+    item.body = BrepBody(shape.Moved(location));
+    if (color) {
+        item.color = *color;
+        item.hasColor = true;
+    }
+    items.push_back(std::move(item));
+}
+
+void collectXcafItemsRecursive(const occ::handle<XCAFDoc_ShapeTool>& shapes,
+                               const occ::handle<XCAFDoc_ColorTool>& colors, const TDF_Label& label,
+                               const TopLoc_Location& parentLocation, const std::string& inheritedName,
+                               const std::optional<ColorRgba>& inheritedColor, std::vector<ImportedStepItem>& items) {
+    TDF_Label prototype = label;
+    TopLoc_Location location = parentLocation;
+    auto color = readXcafColor(colors, label);
+    bool instanceOverride = false;
+    std::string name = readLabelName(label);
+    if (XCAFDoc_ShapeTool::IsReference(label) && XCAFDoc_ShapeTool::GetReferredShape(label, prototype)) {
+        location = parentLocation * XCAFDoc_ShapeTool::GetLocation(label);
+        const TopoDS_Shape instance = XCAFDoc_ShapeTool::GetShape(label).Moved(parentLocation);
+        Quantity_ColorRGBA instanceColor;
+        for (const auto type : kStepColorTypes) {
+            if (colors->GetInstanceColor(instance, type, instanceColor)) {
+                color = fromXcafColor(instanceColor);
+                break;
+            }
+        }
+        instanceOverride = color.has_value();
+        if (!color) color = readXcafColor(colors, prototype);
+        if (name.empty() || name.starts_with("=>[")) name = readLabelName(prototype);
+    }
+    if (name.empty() || name.starts_with("=>[")) name = inheritedName;
+    NCollection_Sequence<TDF_Label> children;
+    if (XCAFDoc_ShapeTool::IsAssembly(prototype) && XCAFDoc_ShapeTool::GetComponents(prototype, children, false)
+        && !children.IsEmpty()) {
+        for (const auto& child : children) {
+            collectXcafItemsRecursive(shapes, colors, child, location, name, color ? color : inheritedColor, items);
+        }
+        return;
+    }
+    const TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(prototype);
+    if (!shape.IsNull()) {
+        collectStepBody(shapes, colors, prototype, shape, location, name, color, inheritedColor, instanceOverride, items);
+    }
 }
 
 std::string sanitizeObjToken(const std::string& raw, std::size_t fallbackIdx) {
@@ -1463,8 +1958,7 @@ Result<std::vector<ImportedStepItem>> CadExchange::importStep(const std::string&
                     freeLabels.Value(i),
                     TopLoc_Location(),
                     {},
-                    ColorRgba::fromRgb8(176, 186, 198),
-                    false,
+                    std::nullopt,
                     items);
             }
             if (!doc.IsNull()) {
@@ -1561,9 +2055,12 @@ ErrorCode CadExchange::exportStep(
         occ::handle<XCAFDoc_ShapeTool> shapeTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
         occ::handle<XCAFDoc_ColorTool> colorTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
 
+        NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> writtenShapes;
         for (std::size_t idx = 0; idx < placedBodies.size(); ++idx) {
             const ImportedStepItem& src = *placedBodies[idx].first;
-            const TopoDS_Shape& sh = placedBodies[idx].second.shape();
+            TopoDS_Shape sh = placedBodies[idx].second.shape();
+            if (writtenShapes.Contains(sh)) sh = BRepBuilderAPI_Copy(sh).Shape();
+            writtenShapes.Add(sh);
 
             const TDF_Label shapeLabel = shapeTool->AddShape(sh, false, false);
             const std::string partName = src.name.empty() ? ("Part_" + std::to_string(idx + 1)) : src.name;
@@ -1575,8 +2072,9 @@ ErrorCode CadExchange::exportStep(
                     std::clamp(static_cast<double>(src.color.g), 0.0, 1.0),
                     std::clamp(static_cast<double>(src.color.b), 0.0, 1.0),
                     Quantity_TOC_sRGB);
-                colorTool->SetColor(shapeLabel, qCol, XCAFDoc_ColorGen);
-                colorTool->SetColor(shapeLabel, qCol, XCAFDoc_ColorSurf);
+                const Quantity_ColorRGBA rgba(qCol, std::clamp(src.color.a, 0.0f, 1.0f));
+                colorTool->SetColor(shapeLabel, rgba, XCAFDoc_ColorGen);
+                colorTool->SetColor(shapeLabel, rgba, XCAFDoc_ColorSurf);
             }
         }
         shapeTool->UpdateAssemblies();
@@ -1599,6 +2097,12 @@ ErrorCode CadExchange::exportStep(
         }
         if (cafOk) {
             return ErrorCode::Ok;
+        }
+        if (std::any_of(placedBodies.begin(), placedBodies.end(), [](const auto& entry) {
+                return entry.first->hasColor;
+            })) {
+            if (errorOut) *errorOut = "XCAF could not write the colored STEP exchange";
+            return ErrorCode::IoError;
         }
 
         // 2. Fallback path: STEPControl_Writer
@@ -1766,6 +2270,504 @@ ErrorCode CadExchange::exportBrep(const std::string& filePath, const BrepBody& b
             *errorOut = std::string("OCCT BREP export exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "");
         }
         return ErrorCode::IoError;
+    }
+}
+
+namespace {
+constexpr double kMeshWeldTolerance = 1e-5;
+constexpr int kMaxPlanarMeshTriangles = 2500;
+using TriangleIndices = std::array<int, 3>;
+using MeshImportResult = Result<std::vector<ImportedStepItem>>;
+
+// A spatial index finds nearby points across cell boundaries. Distances and
+// stored coordinates stay in double precision even for translated OBJ parts.
+struct MeshNodeInspector {
+    using Target = int;
+    using Point = gp_XYZ;
+    static constexpr int Dimension = 3;
+    static double Coord(int axis, const Point& point) { return point.Coord(axis + 1); }
+
+    std::vector<gp_Pnt> nodes;
+    gp_Pnt query;
+    int match = 0;
+    NCollection_CellFilter_Action Inspect(int index) {
+        if (query.SquareDistance(nodes[index - 1]) <= kMeshWeldTolerance * kMeshWeldTolerance) match = index;
+        return CellFilter_Keep;
+    }
+};
+
+occ::handle<Poly_Triangulation> weldMesh(const std::vector<gp_Pnt>& vertices,
+                                        const std::vector<TriangleIndices>& triangles) {
+    double maxCoord = 1.0;
+    for (const auto& triangle : triangles) {
+        for (const int index : triangle) {
+            const auto& p = vertices[index];
+            if (!std::isfinite(p.X()) || !std::isfinite(p.Y()) || !std::isfinite(p.Z())) {
+                throw std::runtime_error("Non-finite mesh vertex");
+            }
+            maxCoord = std::max({maxCoord, std::abs(p.X()), std::abs(p.Y()), std::abs(p.Z())});
+        }
+    }
+    // OCCT cell indices are signed ints. Keep the full search box in range.
+    const double cellSize = std::max(2 * kMeshWeldTolerance, maxCoord / (std::numeric_limits<int>::max() / 2));
+    NCollection_CellFilter<MeshNodeInspector> cells(cellSize);
+    MeshNodeInspector inspector;
+    std::unordered_map<int, int> localIndices;
+    const gp_XYZ margin(kMeshWeldTolerance, kMeshWeldTolerance, kMeshWeldTolerance);
+    auto nodeIndex = [&](int source) {
+        auto [it, inserted] = localIndices.try_emplace(source, 0);
+        if (!inserted) return it->second;
+        const auto& p = vertices[source];
+        inspector.query = p;
+        inspector.match = 0;
+        cells.Inspect(p.XYZ() - margin, p.XYZ() + margin, inspector);
+        if (!inspector.match) {
+            inspector.nodes.push_back(p);
+            inspector.match = static_cast<int>(inspector.nodes.size());
+            cells.Add(inspector.match, p.XYZ());
+        }
+        return it->second = inspector.match;
+    };
+
+    std::vector<Poly_Triangle> facets;
+    facets.reserve(triangles.size());
+    for (const auto& t : triangles) {
+        const int a = nodeIndex(t[0]), b = nodeIndex(t[1]), c = nodeIndex(t[2]);
+        if (a == b || b == c || c == a) continue;
+        const auto ab = inspector.nodes[b - 1].XYZ() - inspector.nodes[a - 1].XYZ();
+        const auto ac = inspector.nodes[c - 1].XYZ() - inspector.nodes[a - 1].XYZ();
+        if (ab.Crossed(ac).SquareModulus() > 0.0) facets.emplace_back(a, b, c);
+    }
+    if (facets.empty()) throw std::runtime_error("Mesh contains no non-degenerate triangles");
+    if (facets.size() != triangles.size()) {
+        // Nodes belonging only to discarded facets must not enlarge the bounds.
+        std::vector<int> remap(inspector.nodes.size(), 0);
+        std::vector<gp_Pnt> used;
+        for (auto& facet : facets) {
+            for (int corner = 1; corner <= 3; ++corner) {
+                const int source = facet.Value(corner) - 1;
+                auto& target = remap[source];
+                if (!target) {
+                    used.push_back(inspector.nodes[source]);
+                    target = static_cast<int>(used.size());
+                }
+                facet.Set(corner, target);
+            }
+        }
+        inspector.nodes = std::move(used);
+    }
+    occ::handle<Poly_Triangulation> mesh = new Poly_Triangulation(
+        static_cast<int>(inspector.nodes.size()), static_cast<int>(facets.size()), false);
+    for (int i = 1; i <= mesh->NbNodes(); ++i) mesh->SetNode(i, inspector.nodes[i - 1]);
+    for (int i = 1; i <= mesh->NbTriangles(); ++i) mesh->SetTriangle(i, facets[i - 1]);
+    mesh->UpdateCachedMinMax();
+    return mesh;
+}
+
+TopoDS_Shape promoteClosedShells(const TopoDS_Shape& shape) {
+    if (shape.ShapeType() == TopAbs_SHELL && BRep_Tool::IsClosed(shape)) {
+        TopoDS_Solid solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shape)).Solid();
+        if (BRepLib::OrientClosedSolid(solid)) return solid;
+    }
+    if (shape.ShapeType() == TopAbs_COMPOUND) {
+        BRep_Builder builder;
+        TopoDS_Compound result;
+        builder.MakeCompound(result);
+        for (TopoDS_Iterator child(shape); child.More(); child.Next()) {
+            builder.Add(result, promoteClosedShells(child.Value()));
+        }
+        return result;
+    }
+    return shape;
+}
+
+TopoDS_Shape sewMeshFaces(const Poly_Triangulation& mesh) {
+    BRepBuilderAPI_Sewing sewing(kMeshWeldTolerance);
+    for (int i = 1; i <= mesh.NbTriangles(); ++i) {
+        int a, b, c;
+        mesh.Triangle(i).Get(a, b, c);
+        BRepBuilderAPI_MakePolygon wire(mesh.Node(a), mesh.Node(b), mesh.Node(c), true);
+        if (!wire.IsDone()) return {};
+        BRepBuilderAPI_MakeFace face(wire.Wire(), true);
+        if (!face.IsDone()) return {};
+        sewing.Add(face.Face());
+    }
+    sewing.Perform();
+    TopoDS_Shape sewn = sewing.SewedShape();
+    if (sewn.IsNull() || sewing.NbDeletedFaces() != 0) return {};
+    try {
+        ShapeUpgrade_UnifySameDomain unify(sewn, true, true, false);
+        unify.SetLinearTolerance(kMeshWeldTolerance);
+        unify.Build();
+        if (!unify.Shape().IsNull()) sewn = unify.Shape();
+    } catch (const Standard_Failure&) {
+        // The sewn triangles still provide usable faces and closed shells.
+    }
+    return promoteClosedShells(sewn);
+}
+
+BrepBody meshBody(const std::vector<gp_Pnt>& vertices, const std::vector<TriangleIndices>& triangles) {
+    auto mesh = weldMesh(vertices, triangles);
+    if (mesh->NbTriangles() <= kMaxPlanarMeshTriangles) {
+        try {
+            const auto sewn = sewMeshFaces(*mesh);
+            if (!sewn.IsNull()) return BrepBody(sewn);
+        } catch (const Standard_Failure&) {
+            // Preserve the input mesh when it cannot be represented by sewn faces.
+        }
+    }
+    TopoDS_Face face;
+    BRep_Builder().MakeFace(face, mesh);
+    return BrepBody(face);
+}
+
+std::string trimText(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+template<class Number>
+Number parseNumber(std::string_view text) {
+    if (text.starts_with('+')) text.remove_prefix(1);
+    Number value{};
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || !std::isfinite(value)) {
+        throw std::runtime_error("Invalid number: " + std::string(text));
+    }
+    return value;
+}
+
+std::string pathStem(const std::filesystem::path& path) {
+    const auto bytes = path.stem().u8string();
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::string restOfLine(std::istream& input) {
+    std::string text;
+    std::getline(input, text);
+    return trimText(text);
+}
+
+void cleanObjLine(std::string& line) {
+    if (line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+    const auto pos = line.find('#');
+    if (pos != std::string::npos) line.resize(pos);
+}
+
+void readMaterials(const std::filesystem::path& path, std::map<std::string, ColorRgba>& materials) {
+    std::ifstream in(path);
+    std::string line, current;
+    while (std::getline(in, line)) {
+        cleanObjLine(line);
+        std::istringstream fields(line);
+        fields.imbue(std::locale::classic());
+        std::string key;
+        fields >> key;
+        if (key == "newmtl") current = restOfLine(fields);
+        else if (key == "Kd" && !current.empty()) {
+            float r, g, b;
+            if (fields >> r >> g >> b) materials[current] = ColorRgba(r, g, b);
+        }
+    }
+}
+
+int objVertexIndex(const std::string& token, std::size_t count) {
+    const auto index = parseNumber<int>(std::string_view(token).substr(0, token.find('/')));
+    const auto resolved = index < 0 ? static_cast<std::int64_t>(count) + index : std::int64_t(index) - 1;
+    if (resolved < 0 || resolved >= static_cast<std::int64_t>(count)) {
+        throw std::runtime_error("OBJ face references an unavailable vertex: " + token);
+    }
+    return static_cast<int>(resolved);
+}
+} // namespace
+
+MeshImportResult CadExchange::importStl(const std::string& filePath) {
+    try {
+        const auto path = toFsPath(filePath);
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return MeshImportResult::failure(ErrorCode::IoError, "Cannot open STL: " + filePath);
+        const auto mesh = RWStl::ReadStream(input);
+        if (mesh.IsNull() || !mesh->HasGeometry()) {
+            return MeshImportResult::failure(ErrorCode::InvalidInput, "STL contains no triangles");
+        }
+        std::vector<gp_Pnt> vertices;
+        vertices.reserve(mesh->NbNodes());
+        for (int i = 1; i <= mesh->NbNodes(); ++i) vertices.push_back(mesh->Node(i));
+        std::vector<TriangleIndices> triangles;
+        triangles.reserve(mesh->NbTriangles());
+        for (int i = 1; i <= mesh->NbTriangles(); ++i) {
+            int a, b, c;
+            mesh->Triangle(i).Get(a, b, c);
+            triangles.push_back({a - 1, b - 1, c - 1});
+        }
+        std::vector<ImportedStepItem> items;
+        items.push_back({pathStem(path), meshBody(vertices, triangles)});
+        return MeshImportResult::success(std::move(items));
+    } catch (const std::exception& ex) {
+        return MeshImportResult::failure(ErrorCode::InvalidInput, ex.what());
+    }
+}
+
+MeshImportResult CadExchange::importObj(const std::string& filePath) {
+    try {
+        const auto path = toFsPath(filePath);
+        std::ifstream input(path);
+        if (!input) return MeshImportResult::failure(ErrorCode::IoError, "Cannot open OBJ: " + filePath);
+        using GroupKey = std::array<std::string, 3>; // object, group, material
+        struct Group { GroupKey key; std::vector<TriangleIndices> triangles; };
+        GroupKey key{pathStem(path), {}, {}};
+        std::map<GroupKey, std::size_t> groupIndices;
+        std::vector<Group> groups;
+        std::vector<gp_Pnt> vertices;
+        std::map<std::string, ColorRgba> materials;
+        std::string line;
+        while (std::getline(input, line)) {
+            cleanObjLine(line);
+            line = trimText(line);
+            while (line.ends_with('\\')) {
+                std::string next;
+                if (!std::getline(input, next)) throw std::runtime_error("Incomplete OBJ continuation");
+                cleanObjLine(next);
+                line.back() = ' ';
+                line += trimText(next);
+            }
+            std::istringstream fields(line);
+            fields.imbue(std::locale::classic());
+            std::string command;
+            fields >> command;
+            if (command == "v") {
+                double x, y, z;
+                if (!(fields >> x >> y >> z)) throw std::runtime_error("Malformed OBJ vertex");
+                vertices.emplace_back(x, y, z);
+            } else if (command == "o") {
+                key[0] = restOfLine(fields);
+                key[1].clear();
+            } else if (command == "g") {
+                key[1] = restOfLine(fields);
+            } else if (command == "usemtl") {
+                key[2] = restOfLine(fields);
+            } else if (command == "mtllib") {
+                const auto names = restOfLine(fields);
+                const auto library = path.parent_path() / toFsPath(names);
+                if (std::filesystem::is_regular_file(library)) {
+                    readMaterials(library, materials); // also handles a single filename with spaces
+                } else {
+                    std::istringstream list(names);
+                    std::string name;
+                    while (list >> name) readMaterials(path.parent_path() / toFsPath(name), materials);
+                }
+            } else if (command == "f") {
+                std::string token;
+                std::vector<int> face;
+                while (fields >> token) face.push_back(objVertexIndex(token, vertices.size()));
+                if (face.size() < 3) throw std::runtime_error("OBJ face has fewer than three vertices");
+                auto [it, inserted] = groupIndices.try_emplace(key, groups.size());
+                if (inserted) groups.push_back({key, {}});
+                auto& triangles = groups[it->second].triangles;
+                for (std::size_t i = 2; i < face.size(); ++i) {
+                    triangles.push_back({face[0], face[i - 1], face[i]});
+                }
+            }
+        }
+        if (input.bad()) return MeshImportResult::failure(ErrorCode::IoError, "Error reading OBJ");
+        if (groups.empty()) return MeshImportResult::failure(ErrorCode::InvalidInput, "OBJ contains no faces");
+        std::vector<ImportedStepItem> items;
+        for (const auto& group : groups) {
+            auto& item = items.emplace_back();
+            item.name = group.key[1].empty() ? group.key[0] : group.key[1];
+            item.body = meshBody(vertices, group.triangles);
+            auto material = materials.find(group.key[2]);
+            if (material != materials.end()) {
+                item.hasColor = true;
+                item.color = material->second;
+            }
+        }
+        return MeshImportResult::success(std::move(items));
+    } catch (const std::exception& ex) {
+        return MeshImportResult::failure(ErrorCode::InvalidInput, ex.what());
+    }
+}
+
+namespace {
+struct DxfField {
+    int code;
+    std::string value;
+};
+
+struct DxfRecord {
+    std::string type;
+    std::vector<DxfField> fields;
+
+    std::string text(int code, const std::string& fallback) const {
+        const auto it = std::find_if(fields.begin(), fields.end(),
+            [code](const DxfField& f) { return f.code == code; });
+        return it == fields.end() ? fallback : it->value;
+    }
+    double number(int code) const {
+        return parseNumber<double>(text(code, ""));
+    }
+    Vec2 point(int xCode) const {
+        return {number(xCode), number(xCode + 10)};
+    }
+};
+
+struct DxfVertex {
+    Vec2 point;
+    double bulge = 0.0; // Signed tan(sweep / 4) for the segment starting here.
+};
+
+struct DxfPolyline {
+    std::string layer;
+    bool closed = false;
+    std::vector<DxfVertex> vertices;
+};
+
+void appendPolyline(const DxfPolyline& poly, std::vector<ImportedCurve2D>& curves) {
+    if (poly.vertices.size() < 2) throw std::runtime_error("DXF polyline has fewer than two vertices");
+    const std::size_t segmentCount = poly.closed ? poly.vertices.size() : poly.vertices.size() - 1;
+    if (std::none_of(poly.vertices.begin(), poly.vertices.begin() + segmentCount,
+                     [](const DxfVertex& v) { return v.bulge != 0.0; })) {
+        auto& curve = curves.emplace_back();
+        curve.kind = ImportedCurve2D::Kind::Polyline;
+        curve.layerName = poly.layer;
+        curve.closed = poly.closed;
+        for (const auto& vertex : poly.vertices) curve.points.push_back(vertex.point);
+        curve.p1 = curve.points.front();
+        curve.p2 = poly.closed ? curve.p1 : curve.points.back();
+        return;
+    }
+    for (std::size_t i = 0; i < segmentCount; ++i) {
+        const auto& vertex = poly.vertices[i];
+        ImportedCurve2D curve;
+        curve.layerName = poly.layer;
+        curve.p1 = vertex.point;
+        curve.p2 = poly.vertices[(i + 1) % poly.vertices.size()].point;
+        const Vec2 chord = curve.p2 - curve.p1;
+        const double length = std::hypot(chord.x, chord.y);
+        if (length == 0.0) continue;
+        if (const double b = vertex.bulge; b != 0.0) {
+            curve.kind = ImportedCurve2D::Kind::Arc;
+            const Vec2 leftNormal{-chord.y / length, chord.x / length};
+            const double quarterChord = 0.25 * length;
+            curve.center = curve.p1 + chord * 0.5 + leftNormal * (quarterChord / b - quarterChord * b);
+            curve.radius = quarterChord / std::abs(b) + quarterChord * std::abs(b);
+            // The sketch interface describes arcs counterclockwise. A negative
+            // bulge follows the same locus from the opposite endpoint.
+            if (b < 0) std::swap(curve.p1, curve.p2);
+            curve.startAngleRad = std::atan2(curve.p1.y - curve.center.y, curve.p1.x - curve.center.x);
+            curve.endAngleRad = curve.startAngleRad + 4.0 * std::atan(std::abs(b));
+        }
+        curves.push_back(std::move(curve));
+    }
+}
+
+DxfPolyline readLightweightPolyline(const DxfRecord& record) {
+    DxfPolyline poly{record.text(8, "0"), (parseNumber<int>(record.text(70, "0")) & 1) != 0};
+    bool needsY = false;
+    for (const auto& field : record.fields) {
+        if (field.code == 10) {
+            if (needsY) throw std::runtime_error("Incomplete DXF polyline vertex");
+            poly.vertices.push_back({{parseNumber<double>(field.value), 0.0}});
+            needsY = true;
+        } else if (field.code == 20 || field.code == 42) {
+            if (poly.vertices.empty()) throw std::runtime_error("Missing DXF polyline vertex");
+            const auto value = parseNumber<double>(field.value);
+            if (field.code == 20) {
+                poly.vertices.back().point.y = value;
+                needsY = false;
+            } else {
+                poly.vertices.back().bulge = value;
+            }
+        }
+    }
+    if (needsY) throw std::runtime_error("Incomplete DXF polyline vertex");
+    return poly;
+}
+
+void appendDxfEntity(const DxfRecord& record, std::optional<DxfPolyline>& legacy,
+                     std::vector<ImportedCurve2D>& curves) {
+    if (record.type == "POLYLINE") {
+        const int flags = parseNumber<int>(record.text(70, "0"));
+        if (!(flags & (16 | 64))) legacy = DxfPolyline{record.text(8, "0"), (flags & 1) != 0};
+    } else if (record.type == "VERTEX" && legacy) {
+        legacy->vertices.push_back({record.point(10), parseNumber<double>(record.text(42, "0"))});
+    } else if (record.type == "SEQEND" && legacy) {
+        appendPolyline(*legacy, curves);
+        legacy.reset();
+    } else if (record.type == "LWPOLYLINE") {
+        appendPolyline(readLightweightPolyline(record), curves);
+    } else if (record.type == "LINE") {
+        auto& curve = curves.emplace_back();
+        curve.kind = ImportedCurve2D::Kind::Line;
+        curve.layerName = record.text(8, "0");
+        curve.p1 = record.point(10);
+        curve.p2 = record.point(11);
+    } else if (record.type == "ARC" || record.type == "CIRCLE") {
+        auto& curve = curves.emplace_back();
+        curve.layerName = record.text(8, "0");
+        curve.center = record.point(10);
+        curve.radius = record.number(40);
+        if (curve.radius <= 0.0) throw std::runtime_error("DXF radius must be positive");
+        if (record.type == "ARC") {
+            curve.kind = ImportedCurve2D::Kind::Arc;
+            curve.startAngleRad = record.number(50) * (kPi / 180.0);
+            curve.endAngleRad = record.number(51) * (kPi / 180.0);
+            if (curve.endAngleRad < curve.startAngleRad) curve.endAngleRad += 2.0 * kPi;
+        } else {
+            curve.kind = ImportedCurve2D::Kind::Circle;
+            curve.closed = true;
+            curve.endAngleRad = 2.0 * kPi;
+        }
+        auto pointAt = [&](double angle) {
+            return curve.center + Vec2{std::cos(angle), std::sin(angle)} * curve.radius;
+        };
+        curve.p1 = pointAt(curve.startAngleRad);
+        curve.p2 = curve.closed ? curve.p1 : pointAt(curve.endAngleRad);
+    }
+}
+} // namespace
+
+Result<std::vector<ImportedCurve2D>> CadExchange::importDxfCurves2D(const std::string& filePath) {
+    using ImportResult = Result<std::vector<ImportedCurve2D>>;
+    try {
+        std::ifstream in(toFsPath(filePath));
+        if (!in) return ImportResult::failure(ErrorCode::IoError, "Cannot open DXF: " + filePath);
+        DxfRecord record;
+        bool inEntities = false;
+        std::optional<DxfPolyline> legacy;
+        std::vector<ImportedCurve2D> curves;
+        auto finishRecord = [&] {
+            if (record.type == "SECTION") inEntities = record.text(2, "") == "ENTITIES";
+            else if (record.type == "ENDSEC") {
+                if (legacy) throw std::runtime_error("Missing DXF SEQEND");
+                inEntities = false;
+            } else if (inEntities) appendDxfEntity(record, legacy, curves);
+        };
+        std::string codeLine, valueLine;
+        bool first = true;
+        while (std::getline(in, codeLine)) {
+            if (first && codeLine.starts_with("\xEF\xBB\xBF")) codeLine.erase(0, 3);
+            first = false;
+            codeLine = trimText(codeLine);
+            if (codeLine.empty()) continue;
+            const int code = parseNumber<int>(codeLine);
+            if (!std::getline(in, valueLine)) throw std::runtime_error("Incomplete DXF group code pair");
+            if (code == 0) {
+                finishRecord();
+                record.type = trimText(valueLine);
+                record.fields.clear();
+            } else if (inEntities || (record.type == "SECTION" && code == 2)) {
+                record.fields.push_back({code, trimText(valueLine)});
+            }
+        }
+        if (in.bad()) return ImportResult::failure(ErrorCode::IoError, "Error reading DXF");
+        finishRecord();
+        if (legacy) throw std::runtime_error("Missing DXF SEQEND");
+        if (curves.empty()) return ImportResult::failure(ErrorCode::InvalidOutput, "DXF contains no supported curves");
+        return ImportResult::success(std::move(curves));
+    } catch (const std::exception& ex) {
+        return ImportResult::failure(ErrorCode::InvalidInput, ex.what());
     }
 }
 

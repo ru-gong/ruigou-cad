@@ -75,6 +75,7 @@
 #include <array>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 #include <queue>
 #include <sstream>
 #include <unordered_map>
@@ -170,6 +171,39 @@ int countUniqueAncestors(const TopoDS_Shape& subshape, const ShapeAncestorsMap& 
     return static_cast<int>(unique.size());
 }
 
+bool edgeTangentAtVertex(const TopoDS_Edge& e, const gp_Pnt& vPt, bool outgoing, Vec3& outDir) {
+    if (BRep_Tool::Degenerated(e)) {
+        return false;
+    }
+    BRepAdaptor_Curve c(e);
+    const double u0 = c.FirstParameter();
+    const double u1 = c.LastParameter();
+    const double d0 = c.Value(u0).SquareDistance(vPt);
+    const double d1 = c.Value(u1).SquareDistance(vPt);
+    const bool atStart = (d0 <= d1);
+    const double uEval = atStart ? u0 : u1;
+
+    gp_Pnt p;
+    gp_Vec deriv;
+    c.D1(uEval, p, deriv);
+    if (deriv.SquareMagnitude() < 1e-18) {
+        return false;
+    }
+    Vec3 dir = toVec3(deriv).normalized();
+    // deriv points from u0 -> u1 (into edge at u0, out of edge at u1)
+    if (outgoing) {
+        if (atStart) {
+            dir = -dir;
+        }
+    } else {
+        if (!atStart) {
+            dir = -dir;
+        }
+    }
+    outDir = dir;
+    return true;
+}
+
 bool evaluateFaceNormalAtEdgeMid(const TopoDS_Edge& edge, const TopoDS_Face& face, Vec3& outNormal) {
     try {
         double cFirst = 0.0;
@@ -193,6 +227,13 @@ bool evaluateFaceNormalAtEdgeMid(const TopoDS_Edge& edge, const TopoDS_Face& fac
     } catch (const Standard_Failure&) {
         return false;
     }
+}
+
+bool smoothAcross(const TopoDS_Edge& edge, const TopoDS_Face& a, const TopoDS_Face& b, double cosTol) {
+    if (BRep_Tool::HasContinuity(edge, a, b) && BRep_Tool::Continuity(edge, a, b) >= GeomAbs_G1) return true;
+    Vec3 na, nb;
+    return evaluateFaceNormalAtEdgeMid(edge, a, na) && evaluateFaceNormalAtEdgeMid(edge, b, nb) &&
+           na.dot(nb) >= cosTol;
 }
 
 bool rayBoxIntersect(const Vec3& rayOrigin, const Vec3& rayDir, const BoundingBox3D& box, double pad, double& tMinOut) {
@@ -797,38 +838,7 @@ std::vector<int> BrepBody::tangentEdgeChain(int seedEdgeIndex, double angleTolDe
         visited[seedEdgeIndex] = true;
         bfs.push(seedEdgeIndex);
 
-        auto edgeTangentAtVertex = [](const TopoDS_Edge& e, const gp_Pnt& vPt, bool outgoing, Vec3& outDir) -> bool {
-            if (BRep_Tool::Degenerated(e)) {
-                return false;
-            }
-            BRepAdaptor_Curve c(e);
-            const double u0 = c.FirstParameter();
-            const double u1 = c.LastParameter();
-            const double d0 = c.Value(u0).SquareDistance(vPt);
-            const double d1 = c.Value(u1).SquareDistance(vPt);
-            const bool atStart = (d0 <= d1);
-            const double uEval = atStart ? u0 : u1;
 
-            gp_Pnt p;
-            gp_Vec deriv;
-            c.D1(uEval, p, deriv);
-            if (deriv.SquareMagnitude() < 1e-18) {
-                return false;
-            }
-            Vec3 dir = toVec3(deriv).normalized();
-            // deriv points from u0 -> u1 (into edge at u0, out of edge at u1)
-            if (outgoing) {
-                if (atStart) {
-                    dir = -dir;
-                }
-            } else {
-                if (!atStart) {
-                    dir = -dir;
-                }
-            }
-            outDir = dir;
-            return true;
-        };
 
         while (!bfs.empty()) {
             const int curIdx = bfs.front();
@@ -933,21 +943,7 @@ std::vector<int> BrepBody::tangentFaceChain(int seedFaceIndex, double angleTolDe
                         continue;
                     }
 
-                    bool isTangent = false;
-                    if (BRep_Tool::HasContinuity(sharedEdge, curFace, candFace) &&
-                        BRep_Tool::Continuity(sharedEdge, curFace, candFace) >= GeomAbs_G1) {
-                        isTangent = true;
-                    } else {
-                        Vec3 n1{}, n2{};
-                        if (evaluateFaceNormalAtEdgeMid(sharedEdge, curFace, n1) &&
-                            evaluateFaceNormalAtEdgeMid(sharedEdge, candFace, n2)) {
-                            if (n1.dot(n2) >= cosTol) {
-                                isTangent = true;
-                            }
-                        }
-                    }
-
-                    if (isTangent) {
+                    if (smoothAcross(sharedEdge, curFace, candFace, cosTol)) {
                         visited[candIdx] = true;
                         bfs.push(candIdx);
                     }
@@ -958,6 +954,132 @@ std::vector<int> BrepBody::tangentFaceChain(int seedFaceIndex, double angleTolDe
     }
 
     return chain;
+}
+
+std::vector<int> BrepBody::connectedEdgeChain(int seed, bool stopAtIntersection, double maxCornerDeg) const {
+    const int count = edgeCount();
+    if (seed < 1 || seed > count || BRep_Tool::Degenerated(edgeAt(seed))) return {};
+    ShapeAncestorsMap atVertex, onEdge;
+    TopExp::MapShapesAndAncestors(shape(), TopAbs_VERTEX, TopAbs_EDGE, atVertex);
+    TopExp::MapShapesAndAncestors(shape(), TopAbs_EDGE, TopAbs_FACE, onEdge);
+    const double cosTol = std::cos(std::clamp(maxCornerDeg, 0.0, 180.0) * kPi / 180.0);
+    std::vector<bool> seam(count + 1), visited(count + 1);
+    for (int i = 1; i <= count; ++i) {
+        const auto& edge = edgeAt(i);
+        if (!stopAtIntersection || !onEdge.Contains(edge)) continue;
+        for (ShapeList::Iterator it(onEdge.FindFromKey(edge)); it.More(); it.Next()) {
+            if (BRep_Tool::IsClosed(edge, TopoDS::Face(it.Value()))) {
+                seam[i] = true;
+                break;
+            }
+        }
+    }
+    std::vector<int> chain{seed};
+    visited[seed] = true;
+    for (std::size_t head = 0; head < chain.size(); ++head) {
+        const auto& current = edgeAt(chain[head]);
+        for (TopExp_Explorer v(current, TopAbs_VERTEX); v.More(); v.Next()) {
+            const auto& vertex = TopoDS::Vertex(v.Current());
+            std::vector<int> incident;
+            for (ShapeList::Iterator it(atVertex.FindFromKey(vertex)); it.More(); it.Next()) {
+                const int idx = impl_->edges.FindIndex(it.Value());
+                if (idx > 0 && !BRep_Tool::Degenerated(edgeAt(idx)) &&
+                    std::find(incident.begin(), incident.end(), idx) == incident.end())
+                    incident.push_back(idx);
+            }
+            if (stopAtIntersection &&
+                std::count_if(incident.begin(), incident.end(), [&](int idx) { return !seam[idx]; }) >= 3) continue;
+            for (int idx : incident) {
+                if (visited[idx]) continue;
+                if (maxCornerDeg < 180.0) {
+                    const gp_Pnt p = BRep_Tool::Pnt(vertex);
+                    Vec3 incoming, outgoing;
+                    if (!edgeTangentAtVertex(current, p, true, incoming) ||
+                        !edgeTangentAtVertex(edgeAt(idx), p, false, outgoing) ||
+                        incoming.dot(outgoing) + 1e-12 < cosTol) continue;
+                }
+                visited[idx] = true;
+                chain.push_back(idx);
+            }
+        }
+    }
+    return chain;
+}
+
+std::vector<int> BrepBody::selectFacesByRule(FaceSelectionRule rule, int seed, double angleTolDeg) const {
+    const int count = faceCount();
+    if (rule == FaceSelectionRule::AllBodyFaces) {
+        std::vector<int> all(count);
+        std::iota(all.begin(), all.end(), 1);
+        return all;
+    }
+    if (seed < 1 || seed > count) return {};
+    if (rule == FaceSelectionRule::SingleFace) return {seed};
+    if (rule == FaceSelectionRule::TangentFaces) return tangentFaceChain(seed, angleTolDeg);
+
+    ShapeAncestorsMap neighbors;
+    TopExp::MapShapesAndAncestors(shape(), TopAbs_EDGE, TopAbs_FACE, neighbors);
+    const bool pocket = rule == FaceSelectionRule::BossPocketFaces;
+    const bool blend = rule == FaceSelectionRule::FilletBlendFaces;
+    std::vector<FaceInspectionInfo> info(count + 1);
+    double totalArea = 0.0;
+    if (pocket || blend) {
+        for (int i = 1; i <= count; ++i) {
+            info[i] = inspectFace(i);
+            totalArea += info[i].areaMm2;
+        }
+    }
+    const auto bounds = boundingBox();
+    const double radiusLimit = bounds.diagonal() * 0.5;
+    const double cosTol = std::cos(std::clamp(angleTolDeg, 0.0, 2.0) * kPi / 180.0);
+    const auto outerWall = [&](const FaceInspectionInfo& face) {
+        if (face.areaMm2 > 0.22 * totalArea) return true;
+        // Axis-aligned exterior stock walls can be small on long, narrow parts.
+        const auto& p = face.centroid;
+        const auto& n = face.outwardNormal;
+        const double tol = std::max(1e-5, bounds.diagonal() * 1e-6);
+        auto onLimit = [tol](double normal, double coord, double lo, double hi) {
+            return std::abs(normal) > 0.999999 && std::min(std::abs(coord-lo), std::abs(coord-hi)) < tol;
+        };
+        return onLimit(n.x, p.x, bounds.minPt.x, bounds.maxPt.x) ||
+               onLimit(n.y, p.y, bounds.minPt.y, bounds.maxPt.y) ||
+               onLimit(n.z, p.z, bounds.minPt.z, bounds.maxPt.z);
+    };
+    std::vector<int> region{seed};
+    std::vector<bool> visited(count + 1);
+    visited[seed] = true;
+    for (std::size_t head = 0; head < region.size(); ++head) {
+        const auto& current = faceAt(region[head]);
+        for (TopExp_Explorer e(current, TopAbs_EDGE); e.More(); e.Next()) {
+            const auto& edge = TopoDS::Edge(e.Current());
+            if (BRep_Tool::Degenerated(edge) || !neighbors.Contains(edge)) continue;
+            for (ShapeList::Iterator it(neighbors.FindFromKey(edge)); it.More(); it.Next()) {
+                const int idx = impl_->faces.FindIndex(it.Value());
+                if (idx < 1 || visited[idx]) continue;
+                const auto& f = info[idx];
+                if (blend) {
+                    const bool round = f.kind == AnalyticSurfaceKind::Cylinder || f.kind == AnalyticSurfaceKind::Torus ||
+                                       f.kind == AnalyticSurfaceKind::Sphere || f.kind == AnalyticSurfaceKind::Cone;
+                    if (!(round && f.radius <= radiusLimit) && !smoothAcross(edge, current, faceAt(idx), cosTol)) continue;
+                } else if (pocket && count > 2) {
+                    if (region.size() >= static_cast<std::size_t>(count - 1)) return region;
+                    if (f.kind == AnalyticSurfaceKind::Plane && !smoothAcross(edge, current, faceAt(idx), cosTol)) {
+                        if (outerWall(f)) continue;
+                        // A sharp inner-wire rim separates the feature from its support face.
+                        const auto outer = BRepTools::OuterWire(faceAt(idx));
+                        bool onOuter = false;
+                        for (TopExp_Explorer rim(outer, TopAbs_EDGE); rim.More(); rim.Next())
+                            if (rim.Current().IsSame(edge)) { onOuter = true; break; }
+                        if (!onOuter) continue;
+                    }
+                }
+                visited[idx] = true;
+                region.push_back(idx);
+            }
+        }
+        if (rule == FaceSelectionRule::AdjacentFaces) break;
+    }
+    return region;
 }
 
 TopoRef BrepBody::makeFaceRef(int oneBasedFaceIndex, SafeTag ownerFeature) const {

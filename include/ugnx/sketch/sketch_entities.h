@@ -132,6 +132,10 @@ public:
 
     // Compound CAD Sketch Macros (auto-generating H/V/Tangent/Equal/Parallel constraints!)
     std::vector<int> addRectangle2Point(const Vec2& cornerA, const Vec2& cornerB, bool addAutoConstraints = true);
+    std::vector<int> addRotatedRectangle3Point(const Vec2& cornerA, const Vec2& cornerB, const Vec2& heightPoint, bool addAutoConstraints = true);
+    int addCircle3Tangent(int curveIdA, int curveIdB, int curveIdC, const Vec2& hintCenterUV, bool construction = false);
+    bool setCurveConstruction(int curveId, bool isConstruction);
+    bool toggleCurveConstruction(int curveId);
     std::vector<int> addCenterRectangle(const Vec2& center, double width, double height, bool addAutoConstraints = true);
     std::vector<int> addObroundSlot(const Vec2& centerA, const Vec2& centerB, double diameterMm);
     std::vector<int> addRegularPolygon(const Vec2& center, int sides, double circumRadiusMm, double startAngleRad = 0.0);
@@ -163,6 +167,7 @@ public:
     void clear();
 
 private:
+    int allocateEntityId();
     SketchPlaneAttachment attachment_;
     int nextId_ = 1;
     std::vector<SketchPointEntity> points_;

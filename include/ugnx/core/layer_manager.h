@@ -29,6 +29,7 @@ struct ObjectDisplayProps {
     int translucencyPercent = 0; // 0 = opaque, 100 = fully transparent
     int lineWidth = 1;           // 1 = thin, 2 = normal, 3 = thick
     bool hidden = false;         // Ctrl+B explicit hide state
+    std::map<int, ColorRgba> faceColors; // 1-based B-Rep face index
 };
 
 // Mirrors NX 256-Layer & Show/Hide (Ctrl+L / Ctrl+W / Ctrl+B / Ctrl+Shift+B / Ctrl+J)
@@ -64,6 +65,10 @@ public:
     void setObjectProps(SafeTag tag, const ObjectDisplayProps& props);
     [[nodiscard]] ObjectDisplayProps objectProps(SafeTag tag) const;
     void removeObject(SafeTag tag);
+    void setFaceColor(SafeTag bodyOrOwnerTag, int oneBasedFaceIndex, const ColorRgba& color);
+    void clearFaceColors(SafeTag bodyOrOwnerTag);
+    [[nodiscard]] std::string serializeToJsonString() const;
+    bool deserializeFromJsonString(const std::string& jsonText);
 
     // NX Show/Hide operations
     void hideObjects(const std::vector<SafeTag>& tags);

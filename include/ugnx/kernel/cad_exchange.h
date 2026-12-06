@@ -15,6 +15,25 @@ struct ImportedStepItem {
     RigidTransform placement = RigidTransform::identity();
 };
 
+struct ImportedCurve2D {
+    enum class Kind {
+        Line,
+        Arc,
+        Circle,
+        Polyline,
+    };
+    Kind kind = Kind::Line;
+    Vec2 p1{0.0, 0.0};
+    Vec2 p2{0.0, 0.0};
+    Vec2 center{0.0, 0.0};
+    double radius = 0.0;
+    double startAngleRad = 0.0;
+    double endAngleRad = 0.0;
+    bool closed = false;
+    std::vector<Vec2> points;
+    std::string layerName;
+};
+
 enum class StepSchemaVersion {
     AP203,
     AP214,
@@ -41,6 +60,10 @@ public:
     // Native OCCT .brep import & export
     static Result<BrepBody> importBrep(const std::string& filePath);
     static ErrorCode exportBrep(const std::string& filePath, const BrepBody& body, std::string* errorOut = nullptr);
+
+    static Result<std::vector<ImportedStepItem>> importStl(const std::string& filePath);
+    static Result<std::vector<ImportedStepItem>> importObj(const std::string& filePath);
+    static Result<std::vector<ImportedCurve2D>> importDxfCurves2D(const std::string& filePath);
 
     // STL & Wavefront OBJ mesh export for 3D printing / visualization
     static ErrorCode exportStl(

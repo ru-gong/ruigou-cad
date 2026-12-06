@@ -24,6 +24,15 @@ enum class DraftingInteractiveMode {
     AddBalloon,
     AddSymmetryCenterline,
     AddBoltCircleCenterline,
+    PlaceHalfSectionView,
+    PlaceBreakOutSectionView,
+    PlaceBrokenView,
+    AddAngularDimension,
+    AddChamferDimension,
+    AddOrdinateDimension,
+    AddHoleThreadCallout,
+    AddDatumTriangle,
+    AddWeldSymbol,
 };
 
 // Dedicated Interactive 2D Paper-Space Engineering Drawing Workbench Canvas
@@ -42,6 +51,8 @@ public:
     void setPendingBaseOrientation(StandardViewOrientation orient, double scale = 1.0);
 
     void zoomToFitSheet();
+    void openTitleBlockEditorDialog();
+    bool deleteSelectedAnnotationOrView();
     void renderSheetToPainter(QPainter& painter, const QRectF& targetPaperRectPx, bool forExport = false) const;
 
 signals:
@@ -54,12 +65,17 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
 
 private:
     Vec2 widgetToPaperMm(const QPointF& widgetPt) const;
     QPointF paperMmToWidget(const Vec2& paperMm) const;
     int hitTestView(const Vec2& paperMm) const;
+    void selectAt(Vec2 paperMm);
+    bool editSelectedAnnotation();
+    bool showSelectionMenu(Vec2 paperMm, const QPoint& screenPoint);
+    ErrorCode projectView(DraftingView& view, const DraftingView* parent = nullptr);
 
     struct SnapLineHit {
         SafeTag viewId = kNullTag;
@@ -68,6 +84,9 @@ private:
         bool isArcOrCircle = false;
         Vec2 centerSheetMm;
         double trueModelLengthOrDia = 0.0;
+        bool straightEdge = false;
+        Vec2 pickedSheetMm;
+        std::optional<std::pair<Vec2, Vec2>> fullEdgeSheetMm;
     };
     std::optional<SnapLineHit> snapViewGeometry(const Vec2& paperMm, double snapTolPaperMm = 4.0) const;
 
@@ -86,6 +105,12 @@ private:
     QPoint lastMousePos_;
     bool panningPaper_ = false;
     int draggingViewIndex_ = -1;
+    int selectedDimensionIndex_ = -1;
+    int selectedSymbolIndex_ = -1;
+    int selectedViewIndex_ = -1;
+    bool draggingDim_ = false;
+    bool draggingSym_ = false;
+    std::optional<Vec2> ordinateOriginSheetMm_;
     Vec2 dragViewOffsetMm_{0.0, 0.0};
     Vec2 currentCursorPaperMm_{150.0, 140.0};
     std::optional<SnapLineHit> hoverGeometry_;

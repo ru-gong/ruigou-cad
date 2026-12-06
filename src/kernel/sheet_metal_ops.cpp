@@ -2,17 +2,26 @@
 #include "ugnx/kernel/modeling_ops.h"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <Bnd_Box.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_GTransform.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepLib.hxx>
+#include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Tool.hxx>
@@ -24,7 +33,12 @@
 #include <Geom_Plane.hxx>
 #include <Geom_Surface.hxx>
 #include <Geom_TrimmedCurve.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <GeomConvert.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <Geom2d_BSplineCurve.hxx>
 #include <NCollection_IndexedMap.hxx>
+#include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
@@ -49,8 +63,10 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <limits>
 #include <numbers>
 #include <sstream>
+#include <stdexcept>
 
 namespace ugnx {
 
@@ -144,10 +160,6 @@ struct ResolvedFlangeEdge {
     Vec2 p1;
     Vec2 edgeDir;    // Unit vector p0 -> p1
     Vec2 outwardDir; // Unit vector in UV pointing away from base tab
-    double fullEdgeLen = 0.0;
-    double uStart = 0.0;
-    double uEnd = 0.0;
-    double flangeWidth = 0.0;
 };
 
 bool resolveFlangeEdgeUV(
@@ -204,23 +216,28 @@ bool resolveFlangeEdgeUV(
     Vec2 dir = (b - a) / len;
     Vec2 outN{dir.y, -dir.x};
     const Vec2 mid = (a + b) * 0.5;
-    if ((mid - tabCenter).dot(outN) < 0.0) {
+    bool reverse = (mid - tabCenter).dot(outN) < 0.0;
+    // A concave perimeter can have its centroid on the exterior side of
+    // a reentrant edge. Use the actual polygon winding at a boundary hinge.
+    for (size_t i = 0; i < ccwTab.size(); ++i) {
+        const Vec2 side = ccwTab[(i + 1) % ccwTab.size()] - ccwTab[i];
+        const double u = (mid - ccwTab[i]).dot(side) / side.lengthSq();
+        if (u >= 0 && u <= 1 && (mid - ccwTab[i] - side*u).length() < 1e-4 &&
+            std::abs(side.normalized().dot(dir)) > 0.99999) {
+            reverse = side.dot(dir) < 0;
+            break;
+        }
+    }
+    if (reverse) {
         std::swap(a, b);
         dir = -dir;
         outN = -outN;
     }
 
-    const double ratio = std::clamp(flange.widthRatio, 0.05, 1.0);
-    const double w = len * ratio;
-
     out.p0 = a;
     out.p1 = b;
     out.edgeDir = dir;
     out.outwardDir = outN;
-    out.fullEdgeLen = len;
-    out.flangeWidth = w;
-    out.uStart = 0.5 * (len - w);
-    out.uEnd = 0.5 * (len + w);
     return true;
 }
 
@@ -230,7 +247,7 @@ void computeFlangeSetbackAndLeg(
     double T,
     double& outSTan1,
     double& outStraightLeg) {
-    const double alpha = std::clamp(std::abs(flange.bendAngleDeg) * kPi / 180.0, 1e-3, 0.98 * kPi);
+    const double alpha = std::min(std::abs(flange.bendAngleDeg) * kPi / 180.0, 0.98 * kPi);
     const double halfTan = std::tan(0.5 * alpha);
 
     switch (flange.inset) {
@@ -451,6 +468,669 @@ std::vector<Vec2> discretizeWireToUV(const TopoDS_Wire& wire, const CoordinateSy
     return pts;
 }
 
+
+// Material geometry is measured at the mid-thickness surface. Only development
+// uses the neutral radius, so a replayed straight bend consumes exactly its BA.
+constexpr double geomTol = 1e-6;
+
+Vec3 planeVector(const CoordinateSystem& cs, Vec2 v) {
+    return cs.xAxis * v.x + cs.yAxis * v.y;
+}
+
+template<class BooleanOp>
+TopoDS_Shape combine(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    ShapeList arguments, tools;
+    arguments.Append(a);
+    tools.Append(b);
+    BooleanOp op;
+    op.SetArguments(arguments);
+    op.SetTools(tools);
+    op.SetNonDestructive(true);
+    op.SetFuzzyValue(geomTol);
+    op.Build();
+    if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull())
+        throw std::runtime_error("Sheet-metal Boolean operation failed");
+    return op.Shape();
+}
+
+TopoDS_Face sectionAt(Vec3 a, Vec3 b, Vec3 normal, double thickness) {
+    const Vec3 h = normal * (0.5 * thickness);
+    BRepBuilderAPI_MakePolygon polygon;
+    for (Vec3 p : {a - h, b - h, b + h, a + h}) polygon.Add(toGpPnt(p));
+    polygon.Close();
+    return BRepBuilderAPI_MakeFace(polygon.Wire()).Face();
+}
+
+TopoDS_Shape placed(const TopoDS_Shape& shape, const RigidTransform& xf) {
+    gp_Trsf t;
+    const auto& r = xf.rot;
+    t.SetValues(r[0], r[1], r[2], xf.trans.x, r[3], r[4], r[5], xf.trans.y,
+                r[6], r[7], r[8], xf.trans.z);
+    return BRepBuilderAPI_Transform(shape, t, false).Shape();
+}
+
+struct SketchFold {
+    Vec2 line, along, across;
+    double setback, allowance, angle;
+    std::vector<std::pair<Vec2, Vec2>> spans;
+    RigidTransform support, move;
+    Vec2 flatShift;
+    bool folded;
+
+    double distance(Vec2 p) const { return (p - line).dot(across); }
+};
+
+// Intersections are paired by the even/odd rule, including separate chords of
+// concave tabs. Half-open edge intervals count a shared vertex exactly once.
+std::vector<std::pair<Vec2, Vec2>> lineSpans(const std::vector<Vec2>& tab, Vec2 origin, Vec2 along) {
+    std::vector<double> hits;
+    for (size_t i = 0; i < tab.size(); ++i) {
+        Vec2 a = tab[i] - origin, b = tab[(i + 1) % tab.size()] - origin;
+        const double da = along.cross(a), db = along.cross(b);
+        if ((da > 0) != (db > 0))
+            hits.push_back((a + (b - a) * (da / (da - db))).dot(along));
+    }
+    std::sort(hits.begin(), hits.end());
+    std::vector<std::pair<Vec2, Vec2>> spans;
+    for (size_t i = 1; i < hits.size(); i += 2)
+        if (hits[i] - hits[i-1] > geomTol)
+            spans.emplace_back(origin + along * hits[i-1], origin + along * hits[i]);
+    return spans;
+}
+
+std::vector<std::pair<Vec2,Vec2>> materialSpans(const SheetMetalPartModel& m,
+        const std::vector<Vec2>& tab, Vec2 origin, Vec2 along) {
+    auto spans = lineSpans(tab,origin,along);
+    for (const auto& hole : m.cutouts) {
+        if (hole.diameterOrWidthMm <= 1e-4) continue;
+        double first, last;
+        const double halfWidth = hole.diameterOrWidthMm/2;
+        if (hole.circular) {
+            Vec2 center = hole.centerUV-origin;
+            double perpendicular = along.cross(center);
+            if (std::abs(perpendicular) >= halfWidth) continue;
+            double halfChord = std::sqrt(halfWidth*halfWidth-perpendicular*perpendicular);
+            first = center.dot(along)-halfChord;
+            last = center.dot(along)+halfChord;
+        } else {
+            const double halfHeight = std::max(1e-3,hole.heightMm)/2;
+            const auto c = hole.centerUV;
+            auto chord = lineSpans({c+Vec2{-halfWidth,-halfHeight},c+Vec2{halfWidth,-halfHeight},
+                                    c+Vec2{halfWidth,halfHeight},c+Vec2{-halfWidth,halfHeight}},origin,along);
+            if (chord.empty()) continue;
+            first = (chord.front().first-origin).dot(along);
+            last = (chord.front().second-origin).dot(along);
+        }
+        std::vector<std::pair<Vec2,Vec2>> remaining;
+        for (const auto& [a,b] : spans) {
+            double low = (a-origin).dot(along), high = (b-origin).dot(along);
+            if (low < std::min(first,high)-geomTol)
+                remaining.emplace_back(a,origin+along*std::min(first,high));
+            if (std::max(last,low) < high-geomTol)
+                remaining.emplace_back(origin+along*std::max(last,low),b);
+        }
+        spans = std::move(remaining);
+    }
+    return spans;
+}
+
+struct Placement {
+    RigidTransform world;
+    Vec2 flatShift;
+};
+
+Placement placementAt(const std::vector<SketchFold>& folds, Vec2 p, size_t first = 0) {
+    Placement pose;
+    for (size_t i = first; i < folds.size(); ++i) {
+        const auto& fold = folds[i];
+        if (fold.distance(p) > fold.setback - geomTol) {
+            pose.world = fold.move.compose(pose.world);
+            pose.flatShift = pose.flatShift + fold.flatShift;
+        }
+    }
+    return pose;
+}
+
+enum BendKind { MainBend, JogIn, JogOut, HemBend, SketchBend };
+struct Operation {
+    int owner;
+    BendKind kind;
+    BendSequenceStep step;
+};
+
+struct BendPlan {
+    std::vector<Operation> operations;
+    std::vector<std::array<int, 4>> flangeSteps;
+    std::vector<int> sketchSteps;
+    std::vector<SketchFold> sketches;
+};
+
+double jogAngle(const FlangeSpec& f, double midRadius) {
+    // Very shallow steps use two tangent arcs without a negative web length.
+    const double a = std::acos(std::clamp(1.0 - std::abs(f.jogOffsetMm) / (2 * midRadius), -1.0, 1.0));
+    return std::copysign(std::min(kPi / 4, a) * 180.0 / kPi, f.jogOffsetMm);
+}
+
+BendPlan planBends(const SheetMetalPartModel& m, const std::vector<Vec2>& tab) {
+    const double t = m.prefs.thicknessMm, r = std::max(0.1, m.prefs.innerBendRadiusMm);
+    const double k = std::clamp(m.prefs.neutralKFactor, 0.0, 1.0);
+    if (!(t > 1e-4) || !std::isfinite(t) || !std::isfinite(m.prefs.neutralKFactor) ||
+        !std::isfinite(m.prefs.innerBendRadiusMm) || tab.size() < 3)
+        throw std::invalid_argument("Invalid bend preferences or base tab");
+    BendPlan plan;
+    plan.flangeSteps.resize(m.flanges.size());
+    plan.sketchSteps.resize(m.sketchedBends.size());
+    std::vector<int> depth(m.flanges.size(), 1);
+    auto add = [&](int i, BendKind kind, std::string id, int generation, double angle, double radius) {
+        BendSequenceStep s;
+        s.bendId = std::move(id);
+        s.generationDepth = generation;
+        s.bendAngleDeg = angle;
+        s.innerRadiusMm = radius;
+        s.kFactor = k;
+        s.bendAllowanceMm = SheetMetalOps::computeBendAllowance(angle, radius, t, k);
+        s.bendDeductionMm = SheetMetalOps::computeBendDeduction(angle, radius, t, k);
+        s.directionLabel = angle > 0 ? "UP (上折)" : "DOWN (下折)";
+        plan.operations.push_back({i, kind, std::move(s)});
+    };
+    for (int i = 0; i < static_cast<int>(m.flanges.size()); ++i) {
+        const auto& f = m.flanges[i];
+        if (f.parentFlangeIndex < -1 || f.parentFlangeIndex >= i ||
+            (f.parentFlangeIndex >= 0 && (f.parentEdgeSlot < 0 || f.parentEdgeSlot > 2)))
+            throw std::invalid_argument("A child flange requires a tip or side edge on an earlier flange");
+        if (!std::isfinite(f.bendAngleDeg) || std::abs(f.bendAngleDeg) > 180 ||
+            !std::isfinite(f.lengthMm) || !std::isfinite(f.widthRatio) ||
+            !std::isfinite(f.jogOffsetMm) || !std::isfinite(f.hemLengthMm))
+            throw std::invalid_argument("Invalid flange dimensions");
+        if (f.parentFlangeIndex >= 0) depth[i] = depth[f.parentFlangeIndex] + 1;
+        std::string id = f.id.empty() ? "flange_" + std::to_string(i+1) : f.id;
+        if (f.hasHem && f.hemLengthMm > geomTol)
+            add(i, HemBend, id + ".hem", depth[i], std::copysign(180., f.bendAngleDeg), std::max(0.3, 0.35*t));
+        if (f.hasJog && std::abs(f.jogOffsetMm) > geomTol) {
+            const double angle = jogAngle(f, r + t/2);
+            add(i, JogOut, id + ".jog2", depth[i], -angle, r);
+            add(i, JogIn, id + ".jog1", depth[i], angle, r);
+        }
+        if (std::abs(f.bendAngleDeg) > geomTol) add(i, MainBend, id, depth[i], f.bendAngleDeg, r);
+    }
+    for (int i = 0; i < static_cast<int>(m.sketchedBends.size()); ++i) {
+        double angle = m.sketchedBends[i].bendAngleDeg;
+        if (!std::isfinite(angle) || std::abs(angle) <= geomTol || std::abs(angle) >= 180)
+            throw std::invalid_argument("Sketched bend angle must be between zero and 180 degrees in magnitude");
+        add(i, SketchBend, "sketch_" + std::to_string(i+1), 1, angle, r);
+    }
+    std::stable_sort(plan.operations.begin(), plan.operations.end(), [](const Operation& a, const Operation& b) {
+        return a.step.generationDepth > b.step.generationDepth;
+    });
+    int number = 0;
+    for (auto& op : plan.operations) {
+        op.step.stepNumber = ++number;
+        if (op.kind == SketchBend) plan.sketchSteps[op.owner] = number;
+        else plan.flangeSteps[op.owner][op.kind] = number;
+    }
+    for (int i = 0; i < static_cast<int>(m.sketchedBends.size()); ++i) {
+        const auto& s = m.sketchedBends[i];
+        if (!((s.lineEndUV - s.lineStartUV).length() > geomTol))
+            throw std::invalid_argument("Sketched bend needs two distinct points");
+        SketchFold fold{};
+        fold.line = s.lineStartUV;
+        fold.along = (s.lineEndUV - fold.line).normalized();
+        fold.across = Vec2{-fold.along.y, fold.along.x} * (s.bendPositiveSide ? 1. : -1.);
+        fold.spans = materialSpans(m, tab, fold.line, fold.along);
+        fold.angle = s.bendAngleDeg * kPi / 180;
+        const double midR = r + t/2;
+        fold.setback = midR * std::tan(std::abs(fold.angle)/2);
+        if (fold.spans.empty() || lineSpans(tab, fold.line + fold.across*fold.setback, fold.along).empty() ||
+            lineSpans(tab, fold.line - fold.across*fold.setback, fold.along).empty())
+            throw std::invalid_argument("Sketched bend must cross material on both sides of its tangent zone");
+        double length = 0;
+        for (const auto& [a,b] : fold.spans) {
+            length += (b-a).length();
+            for (const auto& prior : plan.sketches) {
+                double da = prior.distance(a), db = prior.distance(b);
+                const double clearance = prior.setback + fold.setback * std::abs(fold.across.dot(prior.across));
+                if (std::min(da,db) < clearance && std::max(da,db) > -clearance)
+                    throw std::invalid_argument("Sketched bend zones intersect on the base tab");
+            }
+        }
+        auto& step = plan.operations[plan.sketchSteps[i]-1].step;
+        step.bendLengthMm = length;
+        fold.allowance = step.bendAllowanceMm;
+        fold.flatShift = fold.across * (fold.allowance - 2*fold.setback);
+        fold.folded = !m.currentlyUnbent && (m.activeBendReplayStep < 0 || step.stepNumber <= m.activeBendReplayStep);
+        fold.support = placementAt(plan.sketches, fold.spans.front().first).world;
+        const Vec3 out = planeVector(m.basePlane, fold.across), n = m.basePlane.zAxis;
+        RigidTransform local = RigidTransform::translation(planeVector(m.basePlane, fold.flatShift));
+        if (fold.folded) {
+            const Vec3 axis = out.cross(n);
+            const Vec3 start = m.basePlane.toWorld(fold.line-fold.across*fold.setback,t/2);
+            const Vec3 center = start + n * std::copysign(midR, fold.angle);
+            local = RigidTransform::axisAngle(center,axis,fold.angle)
+                .compose(RigidTransform::translation(out * (-2*fold.setback)));
+        }
+        fold.move = fold.support.compose(local).compose(fold.support.inverse());
+        plan.sketches.push_back(std::move(fold));
+    }
+    return plan;
+}
+
+struct Attachment {
+    Vec3 a, b, outward, normal;
+    Vec2 flatA, flatB, flatOut;
+};
+
+struct BuiltFlangePose {
+    Attachment tip;
+    Vec3 legStart;
+    Vec2 flatLegStart;
+
+    Attachment edge(int slot) const {
+        if (slot == 0) return tip;
+        Vec3 width = tip.b-tip.a;
+        Vec2 flatWidth = tip.flatB-tip.flatA;
+        if (slot == 1)
+            return {legStart, tip.a, -width.normalized(), tip.normal,
+                    flatLegStart, tip.flatA, -flatWidth.normalized()};
+        return {tip.b, legStart+width, width.normalized(), tip.normal,
+                tip.flatB, flatLegStart+flatWidth, flatWidth.normalized()};
+    }
+};
+
+Attachment attachment(const SheetMetalPartModel& m, const std::vector<Vec2>& tab, const BendPlan& plan,
+                      const std::vector<BuiltFlangePose>& poses, const FlangeSpec& f) {
+    if (f.parentFlangeIndex >= 0) return poses.at(f.parentFlangeIndex).edge(f.parentEdgeSlot);
+    ResolvedFlangeEdge e;
+    if (!resolveFlangeEdgeUV(tab, f, e)) throw std::invalid_argument("Degenerate flange hinge");
+    const Vec2 mid = (e.p0 + e.p1) / 2;
+    const Vec2 halfWidth = (e.p1 - e.p0) * (0.5 * std::clamp(f.widthRatio, 0.05, 1.0));
+    for (const auto& fold : plan.sketches) {
+        double a = fold.distance(mid-halfWidth), b = fold.distance(mid+halfWidth);
+        if (std::min(a,b) < fold.setback-geomTol && std::max(a,b) > -fold.setback+geomTol)
+            throw std::invalid_argument("Flange hinge crosses a sketched bend zone");
+    }
+    auto p = placementAt(plan.sketches, mid);
+    const double halfT = m.prefs.thicknessMm/2;
+    return {p.world.applyPoint(m.basePlane.toWorld(e.p0,halfT)), p.world.applyPoint(m.basePlane.toWorld(e.p1,halfT)),
+            p.world.applyVector(planeVector(m.basePlane,e.outwardDir)), p.world.applyVector(m.basePlane.zAxis),
+            e.p0+p.flatShift, e.p1+p.flatShift, e.outwardDir};
+}
+
+FlatPatternBendLine bendLine(Vec2 a, Vec2 b, Vec2 offset, const BendSequenceStep& step) {
+    FlatPatternBendLine line;
+    line.tan1StartMm = a;
+    line.tan1EndMm = b;
+    line.startMm = a + offset/2;
+    line.endMm = b + offset/2;
+    line.tan2StartMm = a + offset;
+    line.tan2EndMm = b + offset;
+    line.bendAngleDeg = step.bendAngleDeg;
+    line.innerRadiusMm = step.innerRadiusMm;
+    std::ostringstream label;
+    label << (step.bendAngleDeg > 0 ? "UP " : "DOWN ") << std::fixed << std::setprecision(1)
+          << std::abs(step.bendAngleDeg) << "° R" << step.innerRadiusMm;
+    line.callout = label.str();
+    return line;
+}
+
+
+struct WidthInterval { double first, last; };
+
+WidthInterval flangeWidth(const SheetMetalPartModel& m, const std::vector<Vec2>& tab, const BendPlan& plan,
+                          const std::vector<BuiltFlangePose>& poses, int i, const Attachment& edge) {
+    const auto& f = m.flanges[i];
+    const double t = m.prefs.thicknessMm, r = std::max(0.1, m.prefs.innerBendRadiusMm);
+    double length = (edge.b-edge.a).length();
+    double margin = length * (1 - std::clamp(f.widthRatio, 0.05, 1.0))/2;
+    WidthInterval width{margin, length-margin};
+    for (const auto& c : m.closedCorners) {
+        if (c.flangeIndexA != i && c.flangeIndexB != i) continue;
+        const int j = c.flangeIndexA == i ? c.flangeIndexB : c.flangeIndexA;
+        const auto& other = m.flanges.at(j);
+        if (i == j || f.parentFlangeIndex != other.parentFlangeIndex || !(c.gapMm >= 0) ||
+            std::abs(std::abs(f.bendAngleDeg)-90) > 1e-4 || std::abs(f.bendAngleDeg-other.bendAngleDeg) > 1e-4)
+            throw std::invalid_argument("Closed corners require adjacent right-angle flanges on the same panel");
+        Attachment adjacent = attachment(m,tab,plan,poses,other);
+        if (std::abs(edge.outward.dot(adjacent.outward)) > 1e-4)
+            throw std::invalid_argument("Closed corner flanges must meet at right angles");
+        const bool atStart = std::min((edge.a-adjacent.a).length(), (edge.a-adjacent.b).length()) < 1e-4;
+        const bool atEnd = std::min((edge.b-adjacent.a).length(), (edge.b-adjacent.b).length()) < 1e-4;
+        if (atStart == atEnd) throw std::invalid_argument("Closed corner hinges must share a vertex");
+        double tangent, leg;
+        computeFlangeSetbackAndLeg(other,r,t,tangent,leg);
+        const double inner = tangent + r;
+        // Butt ends clear the inner corner equally. In a lap seam A reaches
+        // B's outer skin and B stops one requested gap from A's inner skin.
+        double extension = inner - c.gapMm/std::sqrt(2.);
+        if (c.overlapType) extension = (i == c.flangeIndexA) ? inner+t : inner-c.gapMm;
+        if (atStart) width.first = -extension;
+        else width.last = length+extension;
+    }
+    if (!(width.last-width.first > geomTol)) throw std::invalid_argument("Corner gap consumes the flange width");
+    return width;
+}
+
+struct FlangeLayout {
+    std::vector<BuiltFlangePose> poses;
+    std::vector<FlatPatternBendLine> lines;
+    std::vector<TopoDS_Shape> solids;
+    std::vector<std::vector<TopoDS_Shape>> trims; // base at 0, flange i at i+1
+};
+
+FlangeLayout layoutFlanges(const SheetMetalPartModel& m, const std::vector<Vec2>& tab,
+                           BendPlan& plan, bool makeSolids) {
+    const double t = m.prefs.thicknessMm, r = std::max(0.1, m.prefs.innerBendRadiusMm);
+    FlangeLayout layout;
+    layout.trims.resize(m.flanges.size()+1);
+    for (int i = 0; i < static_cast<int>(m.flanges.size()); ++i) {
+        const auto& f = m.flanges[i];
+        Attachment e = attachment(m,tab,plan,layout.poses,f);
+        WidthInterval w = flangeWidth(m,tab,plan,layout.poses,i,e);
+        Vec3 along = (e.b-e.a).normalized();
+        Vec2 flatAlong = (e.flatB-e.flatA).normalized();
+        double tangent, leg;
+        computeFlangeSetbackAndLeg(f,r,t,tangent,leg);
+        const double width = w.last-w.first;
+        if (makeSolids) {
+            CoordinateSystem plane{e.a-e.normal*(t/2),along,e.outward,e.normal};
+            // The contour loop is built in a right-handed plane.
+            plane.yAxis = e.normal.cross(along);
+            const Vec2 across{0, plane.yAxis.dot(e.outward)};
+            auto trim = [&](double a, double b, double depth) {
+                if (b-a <= geomTol || depth <= geomTol) return;
+                auto box = makeBoxFromUVRect(plane,{}, {1,0},across,a,b,-depth,0.001,-0.001,t+0.001);
+                if (box.IsNull()) throw std::runtime_error("Failed to build flange trim");
+                layout.trims[f.parentFlangeIndex+1].push_back(box);
+            };
+            trim(w.first,w.last,-tangent);
+            for (const auto& corner : m.closedCorners) {
+                if (corner.flangeIndexA != i || tangent >= -geomTol) continue;
+                const auto& other = m.flanges.at(corner.flangeIndexB);
+                const auto adjacent = attachment(m,tab,plan,layout.poses,other);
+                double otherTangent, otherLeg;
+                computeFlangeSetbackAndLeg(other,r,t,otherTangent,otherLeg);
+                if (otherTangent >= -geomTol) continue;
+                // Both bend strips displace the original corner stock. Remove
+                // the shared setback rectangle, including any island left by
+                // the shortened flange ends or their asymmetric lap clearance.
+                const bool atStart = std::min((e.a-adjacent.a).length(),(e.a-adjacent.b).length()) < 1e-4;
+                const double edgeLength = (e.b-e.a).length();
+                trim(atStart ? 0 : edgeLength+otherTangent,atStart ? -otherTangent : edgeLength,-tangent);
+            }
+            if (f.widthRatio < 0.999 && m.prefs.reliefWidthMm > geomTol) {
+                const double depth = std::max(m.prefs.reliefDepthMm,-tangent+r+t/2);
+                trim(std::max(0.,w.first-m.prefs.reliefWidthMm),w.first,depth);
+                trim(w.last,std::min((e.b-e.a).length(),w.last+m.prefs.reliefWidthMm),depth);
+            }
+        }
+        Vec3 point = e.a + along*w.first + e.outward*tangent;
+        Vec2 flat = e.flatA + flatAlong*w.first + e.flatOut*tangent;
+        Vec3 out = e.outward, normal = e.normal;
+        BuiltFlangePose pose;
+        TopoDS_Shape wall;
+        auto append = [&](const TopoDS_Shape& piece) {
+            wall = wall.IsNull() ? piece : combine<BRepAlgoAPI_Fuse>(wall,piece);
+        };
+        auto straight = [&](double distance) {
+            if (distance <= geomTol) return;
+            pose.legStart = point;
+            pose.flatLegStart = flat;
+            if (makeSolids) append(BRepPrimAPI_MakePrism(sectionAt(point,point+along*width,normal,t),
+                                                        toGpVec(out*distance)).Shape());
+            point = point + out*distance;
+            flat = flat + e.flatOut*distance;
+        };
+        auto bend = [&](BendKind kind) {
+            int index = plan.flangeSteps[i][kind];
+            if (!index) return;
+            auto& step = plan.operations[index-1].step;
+            step.bendLengthMm = width;
+            const Vec2 advance = e.flatOut * step.bendAllowanceMm;
+            layout.lines.push_back(bendLine(flat,flat+flatAlong*width,advance,step));
+            if (m.currentlyUnbent || (m.activeBendReplayStep >= 0 && index > m.activeBendReplayStep)) {
+                straight(step.bendAllowanceMm);
+                return;
+            }
+            const double angle = step.bendAngleDeg*kPi/180;
+            const Vec3 axis = out.cross(normal);
+            const Vec3 center = point + normal * std::copysign(step.innerRadiusMm+t/2, angle);
+            const auto rotate = RigidTransform::axisAngle(center,axis,angle);
+            if (makeSolids) {
+                gp_Ax1 revolAxis(toGpPnt(center),toGpDir(angle > 0 ? axis : -axis));
+                append(BRepPrimAPI_MakeRevol(sectionAt(point,point+along*width,normal,t),
+                                             revolAxis,std::abs(angle)).Shape());
+            }
+            point = rotate.applyPoint(point);
+            out = rotate.applyVector(out);
+            normal = rotate.applyVector(normal);
+            flat = flat + advance;
+        };
+        bend(MainBend);
+        if (plan.flangeSteps[i][JogIn]) {
+            const double a = std::abs(jogAngle(f,r+t/2))*kPi/180;
+            const double web = (std::abs(f.jogOffsetMm)-2*(r+t/2)*(1-std::cos(a))) / std::sin(a);
+            const double lead = plan.flangeSteps[i][MainBend] ? 0.4*leg : 0.0;
+            if (!plan.flangeSteps[i][MainBend]) leg = f.lengthMm;
+            straight(lead);
+            bend(JogIn);
+            straight(web);
+            bend(JogOut);
+            straight(leg-lead);
+        } else straight(leg);
+        if (plan.flangeSteps[i][HemBend]) {
+            bend(HemBend);
+            straight(f.hemLengthMm);
+        }
+        pose.tip = {point,point+along*width,out,normal,flat,flat+flatAlong*width,e.flatOut};
+        layout.poses.push_back(pose);
+        if (makeSolids) layout.solids.push_back(wall);
+    }
+    for (size_t i = 0; i < plan.sketches.size(); ++i) {
+        const auto& fold = plan.sketches[i];
+        const Vec2 tan1 = fold.line - fold.across*fold.setback;
+        const Vec2 tan2 = fold.line + fold.across*fold.setback;
+        const auto first = materialSpans(m,tab,tan1,fold.along);
+        const auto second = materialSpans(m,tab,tan2,fold.along);
+        for (size_t chord = 0; chord < fold.spans.size(); ++chord) {
+            const auto& [a,b] = fold.spans[chord];
+            const Vec2 shift = placementAt(plan.sketches,(a+b)/2).flatShift - fold.across*fold.setback;
+            auto line = bendLine(a+shift,b+shift,fold.across*fold.allowance,plan.operations[plan.sketchSteps[i]-1].step);
+            if (first.size() == fold.spans.size()) {
+                line.tan1StartMm = first[chord].first + shift + fold.across*fold.setback;
+                line.tan1EndMm = first[chord].second + shift + fold.across*fold.setback;
+            }
+            if (second.size() == fold.spans.size()) {
+                line.tan2StartMm = second[chord].first + shift + fold.across*(fold.allowance-fold.setback);
+                line.tan2EndMm = second[chord].second + shift + fold.across*(fold.allowance-fold.setback);
+            }
+            layout.lines.push_back(std::move(line));
+        }
+    }
+    return layout;
+}
+
+// Wrap the trimmed base footprint in the tangent strip onto a cylinder. The
+// affine map of each source curve to cylinder (angle, axial distance) preserves
+// rational weights, including oblique boundaries and holes crossing the bend.
+TopoDS_Shape wrapSketchZone(const TopoDS_Shape& strip, const CoordinateSystem& plane,
+                            const SketchFold& fold, double t, double r) {
+    const double sense = std::copysign(1.,fold.angle);
+    const Vec3 normal = plane.zAxis, across = planeVector(plane,fold.across);
+    const Vec3 axis = across.cross(normal)*sense;
+    const Vec3 start = plane.toWorld(fold.line-fold.across*fold.setback,t/2);
+    const Vec3 center = start + normal*(sense*(r+t/2));
+    occ::handle<Geom_CylindricalSurface> cylinder = new Geom_CylindricalSurface(
+        gp_Ax3(toGpPnt(center),toGpDir(axis),toGpDir(normal*(-sense))),r);
+    auto cylinderUV = [&](Vec3 p) -> gp_Pnt2d {
+        return {std::abs(fold.angle)*(p-start).dot(across)/(2*fold.setback),(p-start).dot(axis)};
+    };
+    auto wrapWire = [&](const TopoDS_Wire& source, bool outer) {
+        BRepBuilderAPI_MakeWire wire;
+        for (BRepTools_WireExplorer it(source); it.More(); it.Next()) {
+            const TopoDS_Edge& e = it.Current();
+            double first, last;
+            auto curve = BRep_Tool::Curve(e,first,last);
+            auto bs = GeomConvert::CurveToBSplineCurve(new Geom_TrimmedCurve(curve,first,last));
+            NCollection_Array1<gp_Pnt2d> poles(1,bs->NbPoles());
+            NCollection_Array1<double> weights(1,bs->NbPoles());
+            for (int j = 1; j <= bs->NbPoles(); ++j) {
+                poles(j) = cylinderUV(toVec3(bs->Pole(j)));
+                weights(j) = bs->Weight(j);
+            }
+            occ::handle<Geom2d_BSplineCurve> pc = new Geom2d_BSplineCurve(
+                poles,weights,bs->Knots(),bs->Multiplicities(),bs->Degree(),bs->IsPeriodic());
+            auto mapped = BRepBuilderAPI_MakeEdge(pc,cylinder).Edge();
+            BRepLib::BuildCurve3d(mapped);
+            if (it.Orientation() == TopAbs_REVERSED) mapped.Reverse();
+            wire.Add(mapped);
+        }
+        auto result = wire.Wire();
+        auto polygon = discretizeWireToUV(source,plane);
+        for (auto& uv : polygon) {
+            const auto p = cylinderUV(plane.toWorld(uv));
+            uv = {p.X(),p.Y()};
+        }
+        if ((signedArea2D(polygon) > 0) != outer) result.Reverse();
+        return result;
+    };
+    TopoDS_Shape patch;
+    BrepBody region(strip);
+    for (int i = 1; i <= region.faceCount(); ++i) {
+        const auto info = region.inspectFace(i);
+        if (info.kind != AnalyticSurfaceKind::Plane || info.outwardNormal.dot(normal) > -0.99999 ||
+            std::abs((info.centroid-plane.origin).dot(normal)) > geomTol) continue;
+        const auto& face = region.faceAt(i);
+        const auto outer = BRepTools::OuterWire(face);
+        // Straight transverse ends give an exact annular sector. Use a
+        // trimmed cylindrical surface for oblique ends and interrupted cuts.
+        auto loop = ensureCCWPolygon(discretizeWireToUV(outer,plane));
+        int wireCount = 0;
+        for (TopExp_Explorer it(face,TopAbs_WIRE); it.More(); it.Next()) ++wireCount;
+        if (wireCount == 1 && loop.size() == 4) {
+            double minU = std::numeric_limits<double>::infinity(), maxU = -minU;
+            for (Vec2 p : loop) {
+                const double u = (p-fold.line).dot(fold.along);
+                minU = std::min(minU,u);
+                maxU = std::max(maxU,u);
+            }
+            if (std::abs(signedArea2D(loop)-(maxU-minU)*2*fold.setback) < geomTol) {
+                Vec3 along = planeVector(plane,fold.along);
+                auto section = sectionAt(start+along*minU,start+along*maxU,normal,t);
+                auto sector = BRepPrimAPI_MakeRevol(section,gp_Ax1(toGpPnt(center),toGpDir(axis)),
+                                                    std::abs(fold.angle)).Shape();
+                patch = patch.IsNull() ? sector : combine<BRepAlgoAPI_Fuse>(patch,sector);
+                continue;
+            }
+        }
+        BRepBuilderAPI_MakeFace builder(cylinder,wrapWire(outer,true),true);
+        for (TopExp_Explorer it(face,TopAbs_WIRE); it.More(); it.Next())
+            if (!outer.IsSame(it.Current())) builder.Add(wrapWire(TopoDS::Wire(it.Current()),false));
+        BRepOffsetAPI_MakeThickSolid wall;
+        wall.MakeThickSolidBySimple(builder.Face(),t);
+        if (!wall.IsDone()) throw std::runtime_error("Failed to thicken sketched bend cylinder");
+        patch = patch.IsNull() ? wall.Shape() : combine<BRepAlgoAPI_Fuse>(patch,wall.Shape());
+    }
+    if (patch.IsNull()) throw std::invalid_argument("No sheet material at sketched bend");
+    return patch;
+}
+
+TopoDS_Shape developSketchZone(const TopoDS_Shape& strip, const CoordinateSystem& cs, const SketchFold& fold) {
+    const Vec3 d = planeVector(cs,fold.across);
+    const double scale = fold.allowance/(2*fold.setback)-1;
+    const Vec3 start = cs.toWorld(fold.line-fold.across*fold.setback);
+    gp_GTrsf transform;
+    const double v[] = {d.x,d.y,d.z};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) transform.SetValue(i+1,j+1,(i == j ? 1.:0.)+scale*v[i]*v[j]);
+        transform.SetValue(i+1,4,-scale*v[i]*d.dot(start));
+    }
+    return BRepBuilderAPI_GTransform(strip,transform,true).Shape();
+}
+
+TopoDS_Shape foldBase(const SheetMetalPartModel& m, const std::vector<SketchFold>& folds, TopoDS_Shape stock) {
+    if (folds.empty()) return stock;
+    struct Piece { TopoDS_Shape stock; int zone; };
+    std::vector<Piece> pieces{{stock,-1}};
+    const auto box = BrepBody(stock).boundingBox();
+    const double pad = box.diagonal()+m.prefs.thicknessMm+1;
+    for (int i = 0; i < static_cast<int>(folds.size()); ++i) {
+        const auto& fold = folds[i];
+        const Vec2 center = (fold.spans.front().first+fold.spans.front().second)/2;
+        std::vector<Piece> next;
+        const double bounds[] = {-pad,-fold.setback,fold.setback,pad};
+        for (int j = 0; j < 3; ++j) {
+            auto cutter = makeBoxFromUVRect(m.basePlane,center,fold.along,fold.across,-pad,pad,
+                                            bounds[j],bounds[j+1],-pad,pad);
+            for (const auto& piece : pieces) {
+                auto intersection = combine<BRepAlgoAPI_Common>(piece.stock,cutter);
+                for (TopExp_Explorer it(intersection,TopAbs_SOLID); it.More(); it.Next()) {
+                    if (j == 1 && piece.zone >= 0) throw std::invalid_argument("Overlapping sketched bends");
+                    next.push_back({it.Current(),j == 1 ? i : piece.zone});
+                }
+            }
+        }
+        pieces = std::move(next);
+    }
+    TopoDS_Shape result;
+    for (const auto& piece : pieces) {
+        GProp_GProps props;
+        BRepGProp::VolumeProperties(piece.stock,props);
+        Vec2 sample = m.basePlane.projectToUV(toVec3(props.CentreOfMass()));
+        auto patch = piece.stock;
+        RigidTransform xf;
+        if (piece.zone >= 0) {
+            const auto& fold = folds[piece.zone];
+            patch = fold.folded ? wrapSketchZone(patch,m.basePlane,fold,m.prefs.thicknessMm,
+                                                 std::max(0.1,m.prefs.innerBendRadiusMm))
+                                : developSketchZone(patch,m.basePlane,fold);
+            xf = placementAt(folds,sample,piece.zone+1).world.compose(fold.support);
+        } else xf = placementAt(folds,sample).world;
+        patch = placed(patch,xf);
+        result = result.IsNull() ? patch : combine<BRepAlgoAPI_Fuse>(result,patch);
+    }
+    return result;
+}
+
+TopoDS_Shape breakCorners(const TopoDS_Shape& stock, double radius, double thickness,
+                          const std::vector<Vec3>& normals) {
+    BrepBody body(stock);
+    BRepFilletAPI_MakeFillet fillet(stock);
+    using AdjacentFaces = NCollection_IndexedDataMap<TopoDS_Shape, ShapeList, TopTools_ShapeMapHasher>;
+    AdjacentFaces adjacency;
+    TopExp::MapShapesAndAncestors(stock, TopAbs_EDGE, TopAbs_FACE, adjacency);
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faceMap;
+    TopExp::MapShapes(stock, TopAbs_FACE, faceMap);
+    int count = 0;
+    for (int e = 1; e <= body.edgeCount(); ++e) {
+        const auto info = body.inspectEdge(e);
+        if (info.kind != AnalyticCurveKind::Line || std::abs(info.lengthMm-thickness) > 1e-4) continue;
+        if (std::none_of(normals.begin(),normals.end(),[&](Vec3 n) {
+                return std::abs(n.dot(info.midTangent)) > 0.99999;
+            })) continue;
+        const auto& edge = body.edgeAt(e);
+        const auto& faces = adjacency.FindFromKey(edge);
+        if (faces.Size() != 2 || faces.First().IsSame(faces.Last())) continue;
+        const auto first = body.inspectFace(faceMap.FindIndex(faces.First()));
+        const auto second = body.inspectFace(faceMap.FindIndex(faces.Last()));
+        if (first.kind != AnalyticSurfaceKind::Plane || second.kind != AnalyticSurfaceKind::Plane) continue;
+        // For an oriented boundary the interior of the first face is to its
+        // left. At a convex edge that vector points into the second half-space.
+        bool convex = false;
+        for (TopExp_Explorer it(faces.First(),TopAbs_EDGE); it.More(); it.Next()) {
+            if (!edge.IsSame(it.Current())) continue;
+            const Vec3 tangent = it.Current().Orientation() == edge.Orientation() ? info.midTangent : -info.midTangent;
+            convex = first.outwardNormal.cross(tangent).dot(second.outwardNormal) < -geomTol;
+            break;
+        }
+        if (!convex) continue;
+        fillet.Add(radius,body.edgeAt(e));
+        ++count;
+    }
+    if (!count) return stock;
+    fillet.Build();
+    if (!fillet.IsDone()) throw std::runtime_error("Break corner radius does not fit the sheet edges");
+    return fillet.Shape();
+}
+
 } // namespace
 
 // ============================================================================
@@ -472,15 +1152,15 @@ double SheetMetalOps::computeBendDeduction(
     double thicknessMm,
     double kFactor) {
     const double angleRad = (std::abs(bendAngleDeg) * kPi) / 180.0;
-    const double ossb = (std::max(0.0, innerRadiusMm) + std::max(0.0, thicknessMm)) * std::tan(0.5 * angleRad);
+    // Parallel hem legs are dimensioned to the outer crown of the return.
+    const double outerRadius = std::max(0.0, innerRadiusMm) + std::max(0.0, thicknessMm);
+    const double ossb = std::abs(bendAngleDeg) == 180.0 ? outerRadius : outerRadius * std::tan(0.5 * angleRad);
     const double ba = computeBendAllowance(bendAngleDeg, innerRadiusMm, thicknessMm, kFactor);
     return 2.0 * ossb - ba;
 }
 
 Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& model) {
     const double T = model.prefs.thicknessMm;
-    const double R = std::max(0.1, model.prefs.innerBendRadiusMm);
-    const double K = std::clamp(model.prefs.neutralKFactor, 0.0, 1.0);
 
     if (T <= 1e-4) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sheet thickness must be positive");
@@ -505,200 +1185,19 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
         }
         TopoDS_Shape currentSolid = tabPrism.Shape();
 
-        // 2. Break vertical sharp corners of Base Tab if requested
-        if (model.breakCornerRadiusMm > 1e-4) {
-            BrepBody tempTab(currentSolid);
-            std::vector<EdgeBlendItem> cornerBlends;
-            for (int e = 1; e <= tempTab.edgeCount(); ++e) {
-                const EdgeInspectionInfo einfo = tempTab.inspectEdge(e);
-                if (einfo.kind == AnalyticCurveKind::Line &&
-                    std::abs(std::abs(einfo.midTangent.dot(zNormal)) - 1.0) < 1e-3) {
-                    cornerBlends.push_back({e, model.breakCornerRadiusMm, model.breakCornerRadiusMm});
-                }
-            }
-            if (!cornerBlends.empty()) {
-                auto blendRes = ModelingOps::edgeBlend(tempTab, cornerBlends);
-                if (blendRes.ok()) {
-                    currentSolid = blendRes.value->shape();
-                }
-            }
-        }
-
-        // 3. Process Flanges (Setbacks + Relief Cuts + Either 3D Formed Bends or Unfolded Flat Extensions)
-        for (const FlangeSpec& flange : model.flanges) {
-            ResolvedFlangeEdge edgeInfo;
-            if (!resolveFlangeEdgeUV(ccwTab, flange, edgeInfo)) {
-                continue;
-            }
-
-            double sTan1 = 0.0;
-            double straightLeg = flange.lengthMm;
-            computeFlangeSetbackAndLeg(flange, R, T, sTan1, straightLeg);
-
-            // Cut setback zone over [uStart, uEnd] where sTan1 < 0
-            if (sTan1 < -1e-5) {
-                const TopoDS_Shape setbackCutBox = makeBoxFromUVRect(
-                    model.basePlane,
-                    edgeInfo.p0,
-                    edgeInfo.edgeDir,
-                    edgeInfo.outwardDir,
-                    edgeInfo.uStart - 1e-4,
-                    edgeInfo.uEnd + 1e-4,
-                    sTan1,
-                    0.5,
-                    -0.5 * T,
-                    1.5 * T);
-                if (!setbackCutBox.IsNull()) {
-                    BRepAlgoAPI_Cut cutSetback(currentSolid, setbackCutBox);
-                    if (cutSetback.IsDone()) {
-                        currentSolid = cutSetback.Shape();
-                    }
-                }
-            }
-
-            // Cut automatic tear-relief slots on both sides of partial-width tab flanges
-            if (flange.widthRatio < 0.999 && model.prefs.reliefWidthMm > 1e-4) {
-                const double relW = model.prefs.reliefWidthMm;
-                const double relDepth = std::max(model.prefs.reliefDepthMm, std::abs(sTan1) + R + 0.5 * T);
-
-                for (const bool leftSide : {true, false}) {
-                    const double u0 = leftSide ? (edgeInfo.uStart - relW) : edgeInfo.uEnd;
-                    const double u1 = leftSide ? edgeInfo.uStart : (edgeInfo.uEnd + relW);
-                    if (u1 <= 0.0 || u0 >= edgeInfo.fullEdgeLen) {
-                        continue;
-                    }
-                    const TopoDS_Shape reliefSlot = makeBoxFromUVRect(
-                        model.basePlane,
-                        edgeInfo.p0,
-                        edgeInfo.edgeDir,
-                        edgeInfo.outwardDir,
-                        std::max(-0.1, u0),
-                        std::min(edgeInfo.fullEdgeLen + 0.1, u1),
-                        -relDepth,
-                        0.5,
-                        -0.5 * T,
-                        1.5 * T);
-                    if (!reliefSlot.IsNull()) {
-                        BRepAlgoAPI_Cut cutRel(currentSolid, reliefSlot);
-                        if (cutRel.IsDone()) {
-                            currentSolid = cutRel.Shape();
-                        }
-                    }
-                }
-            }
-
-            const double overlapTail = std::min(1.0, 0.5 * T);
-
-            if (model.currentlyUnbent || std::abs(flange.bendAngleDeg) <= 1e-3) {
-                // Unbent state: flat extension of exact Bend Allowance + unfolded leg + jog + hem!
-                const double ba = computeBendAllowance(flange.bendAngleDeg, R, T, K);
-                double flatExtension = ba + straightLeg;
-
-                if (flange.hasJog && std::abs(flange.jogOffsetMm) > 1e-4) {
-                    constexpr double kJogDeg = 45.0;
-                    const double jogRad = kJogDeg * kPi / 180.0;
-                    const double jogDiag = std::max(0.2, std::abs(flange.jogOffsetMm) / std::sin(jogRad));
-                    flatExtension += 2.0 * computeBendAllowance(kJogDeg, R, T, K) + jogDiag;
-                }
-                if (flange.hasHem && flange.hemLengthMm > 1e-4) {
-                    const double rHem = std::max(0.3, 0.35 * T);
-                    flatExtension += computeBendAllowance(180.0, rHem, T, K) + flange.hemLengthMm;
-                }
-
-                const TopoDS_Shape flatFlangePlate = makeBoxFromUVRect(
-                    model.basePlane,
-                    edgeInfo.p0,
-                    edgeInfo.edgeDir,
-                    edgeInfo.outwardDir,
-                    edgeInfo.uStart,
-                    edgeInfo.uEnd,
-                    sTan1 - overlapTail,
-                    sTan1 + flatExtension,
-                    0.0,
-                    T);
-                if (!flatFlangePlate.IsNull()) {
-                    BRepAlgoAPI_Fuse fuseFlat(currentSolid, flatFlangePlate);
-                    if (fuseFlat.IsDone()) {
-                        currentSolid = fuseFlat.Shape();
-                    }
-                }
-            } else {
-                // Formed 3D state: build exact constant-thickness cross-section in meridian plane (s, z)
-                // Section CSYS:
-                //   origin = world point at (p0 + edgeDir * uStart) on basePlane (Z = 0)
-                //   xAxis  = world outward horizontal direction (s)
-                //   yAxis  = basePlane.zAxis (+z)
-                //   zAxis  = xAxis x yAxis (extrusion axis along flange edge!)
-                const Vec3 worldX = (model.basePlane.xAxis * edgeInfo.outwardDir.x +
-                                     model.basePlane.yAxis * edgeInfo.outwardDir.y)
-                                        .normalized();
-                const Vec3 worldY = zNormal;
-                const Vec3 worldZ = worldX.cross(worldY).normalized(); //Note: points along -edgeDir or +edgeDir
-                const Vec3 worldEdgeDir = (model.basePlane.xAxis * edgeInfo.edgeDir.x +
-                                           model.basePlane.yAxis * edgeInfo.edgeDir.y)
-                                              .normalized();
-
-                CoordinateSystem secCsys;
-                secCsys.origin = model.basePlane.toWorld(edgeInfo.p0 + edgeInfo.edgeDir * edgeInfo.uStart, 0.0);
-                secCsys.xAxis = worldX;
-                secCsys.yAxis = worldY;
-                secCsys.zAxis = worldZ;
-
-                SheetRibbonBuilder2D ribbon(secCsys, T, Vec2{sTan1 - overlapTail, 0.5 * T}, Vec2{1.0, 0.0});
-                ribbon.addStraight(overlapTail);
-
-                const double bendRad = flange.bendAngleDeg * kPi / 180.0;
-                ribbon.addArc(bendRad, R);
-
-                if (flange.hasJog && std::abs(flange.jogOffsetMm) > 1e-4) {
-                    const double leg1 = std::max(0.5, straightLeg * 0.4);
-                    const double leg2 = std::max(0.5, straightLeg * 0.6);
-                    constexpr double kJogAngleRad = 45.0 * kPi / 180.0;
-                    const double signJog = (flange.jogOffsetMm >= 0.0) ? 1.0 : -1.0;
-                    const double rMid = R + 0.5 * T;
-                    const double arcDeltaNormal = 2.0 * rMid * (1.0 - std::cos(kJogAngleRad));
-                    const double remOffset = std::max(0.1, std::abs(flange.jogOffsetMm) - arcDeltaNormal);
-                    const double jogWeb = remOffset / std::sin(kJogAngleRad);
-
-                    ribbon.addStraight(leg1);
-                    ribbon.addArc(-signJog * kJogAngleRad, R);
-                    ribbon.addStraight(jogWeb);
-                    ribbon.addArc(signJog * kJogAngleRad, R);
-                    ribbon.addStraight(leg2);
-                } else {
-                    ribbon.addStraight(straightLeg);
-                }
-
-                if (flange.hasHem && flange.hemLengthMm > 1e-4) {
-                    const double rHem = std::max(0.3, 0.35 * T);
-                    const double hemCurlSign = (flange.bendAngleDeg >= 0.0) ? 1.0 : -1.0;
-                    ribbon.addArc(hemCurlSign * kPi, rHem);
-                    ribbon.addStraight(flange.hemLengthMm);
-                }
-
-                const TopoDS_Face crossSecFace = ribbon.buildClosedFace();
-                if (!crossSecFace.IsNull()) {
-                    BRepPrimAPI_MakePrism flangePrism(
-                        crossSecFace,
-                        toGpVec(worldEdgeDir * edgeInfo.flangeWidth),
-                        true);
-                    if (flangePrism.IsDone()) {
-                        ShapeList args, tools;
-                        args.Append(currentSolid);
-                        tools.Append(flangePrism.Shape());
-                        BRepAlgoAPI_Fuse fuseFlange;
-                        fuseFlange.SetArguments(args);
-                        fuseFlange.SetTools(tools);
-                        fuseFlange.SetRunParallel(true);
-                        fuseFlange.SetFuzzyValue(1e-5);
-                        fuseFlange.Build();
-                        if (fuseFlange.IsDone()) {
-                            currentSolid = fuseFlange.Shape();
-                        }
-                    }
-                }
-            }
-        }
+        auto plan = planBends(model,ccwTab);
+        auto layout = layoutFlanges(model,ccwTab,plan,true);
+        auto attachFlanges = [&](TopoDS_Shape base) {
+            auto trimPanel = [&](TopoDS_Shape panel, size_t index) {
+                for (const auto& trim : layout.trims[index]) panel = combine<BRepAlgoAPI_Cut>(panel,trim);
+                return panel;
+            };
+            base = trimPanel(base,0);
+            for (size_t i = 0; i < layout.solids.size(); ++i)
+                base = combine<BRepAlgoAPI_Fuse>(base,trimPanel(layout.solids[i],i+1));
+            return base;
+        };
+        if (plan.sketches.empty()) currentSolid = attachFlanges(currentSolid);
 
         // 4. Cutouts (Circular & Rectangular laser/punch cutouts on Base Tab)
         if (!model.cutouts.empty()) {
@@ -827,12 +1326,26 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
             }
         }
 
+        if (!plan.sketches.empty()) currentSolid = attachFlanges(foldBase(model,plan.sketches,currentSolid));
         currentSolid = unifySheetMetal(currentSolid);
-        return Result<BrepBody>::success(BrepBody(currentSolid));
+        if (model.breakCornerRadiusMm > 1e-3) {
+            std::vector<Vec3> normals{zNormal};
+            for (const auto& pose : layout.poses) normals.push_back(pose.tip.normal);
+            for (const auto& p : ccwTab) normals.push_back(placementAt(plan.sketches,p).world.applyVector(zNormal));
+            currentSolid = breakCorners(currentSolid,model.breakCornerRadiusMm,T,normals);
+        }
+        BrepBody sheet(currentSolid);
+        if (sheet.solidCount() != 1 || !sheet.isValidSolid())
+            return Result<BrepBody>::failure(ErrorCode::BooleanFailed,"Bend geometry did not form a valid connected sheet");
+        return Result<BrepBody>::success(std::move(sheet));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::BooleanFailed,
             e.GetMessageString() ? e.GetMessageString() : "OCCT buildSheetMetalBody failure");
+    } catch (const std::invalid_argument& e) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, e.what());
+    } catch (const std::out_of_range& e) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, e.what());
     } catch (const std::exception& e) {
         return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
     }
@@ -933,131 +1446,43 @@ Result<FlatPatternResult> SheetMetalOps::generateFlatPattern(const SheetMetalPar
         FlatPatternResult result;
         result.unfoldedSolid3D = std::move(*unfoldedRes.value);
 
-        const double T = model.prefs.thicknessMm;
-        const double R = std::max(0.1, model.prefs.innerBendRadiusMm);
-        const double K = std::clamp(model.prefs.neutralKFactor, 0.0, 1.0);
-        const std::vector<Vec2> ccwTab = ensureCCWPolygon(model.baseTabPolygonUV);
-
-        // 1. Extract exact 2D Outer Contour + Cutout Polylines & Total Laser-Cut Perimeter from bottom Z=0 face
-        const Vec3 bottomNormal = -model.basePlane.zAxis.normalized();
-        int bottomFaceIdx = 0;
-        double bestArea = -1.0;
-
-        for (int f = 1; f <= result.unfoldedSolid3D.faceCount(); ++f) {
-            const FaceInspectionInfo finfo = result.unfoldedSolid3D.inspectFace(f);
-            if (finfo.kind == AnalyticSurfaceKind::Plane &&
-                finfo.outwardNormal.dot(bottomNormal) > 0.99 &&
-                finfo.areaMm2 > bestArea) {
-                bestArea = finfo.areaMm2;
-                bottomFaceIdx = f;
+        const auto ccwTab = ensureCCWPolygon(model.baseTabPolygonUV);
+        // Intersect in the middle of the sheet. This also removes coplanar
+        // construction seams between developed panels with different supports.
+        const auto& plane = model.basePlane;
+        const auto blankBox = result.unfoldedSolid3D.boundingBox();
+        const Vec2 center = plane.projectToUV(blankBox.center());
+        const double extent = blankBox.diagonal()+1;
+        gp_Pln cuttingPlane(toGpPnt(plane.toWorld(center,model.prefs.thicknessMm/2)),toGpDir(plane.zAxis));
+        const auto section = unifySheetMetal(combine<BRepAlgoAPI_Common>(
+            result.unfoldedSolid3D.shape(),BRepBuilderAPI_MakeFace(cuttingPlane,-extent,extent,-extent,extent).Face()));
+        for (TopExp_Explorer it(section,TopAbs_FACE); it.More(); it.Next()) {
+            const auto face = TopoDS::Face(it.Current());
+            const auto outer = BRepTools::OuterWire(face);
+            if (outer.IsNull()) continue;
+            result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(outer,plane));
+            for (TopExp_Explorer wire(face,TopAbs_WIRE); wire.More(); wire.Next()) {
+                if (!wire.Current().IsSame(outer))
+                    result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(TopoDS::Wire(wire.Current()),plane));
             }
+            GProp_GProps perimeter;
+            BRepGProp::LinearProperties(face,perimeter,true,false);
+            result.totalCutPerimeterMm += perimeter.Mass();
         }
-
-        double minU = 1e30, maxU = -1e30;
-        double minV = 1e30, maxV = -1e30;
-
-        if (bottomFaceIdx >= 1) {
-            const TopoDS_Face& botFace = result.unfoldedSolid3D.faceAt(bottomFaceIdx);
-            GProp_GProps lprops;
-            BRepGProp::LinearProperties(botFace, lprops, true, false);
-            result.totalCutPerimeterMm = std::max(0.0, lprops.Mass());
-
-            const TopoDS_Wire outerW = BRepTools::OuterWire(botFace);
-            if (!outerW.IsNull()) {
-                result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(outerW, model.basePlane));
-            }
-            for (TopExp_Explorer wExp(botFace, TopAbs_WIRE); wExp.More(); wExp.Next()) {
-                const TopoDS_Wire& w = TopoDS::Wire(wExp.Current());
-                if (!outerW.IsNull() && w.IsSame(outerW)) {
-                    continue;
-                }
-                result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(w, model.basePlane));
-            }
-
-            for (const auto& loop : result.outerAndCutoutPolylinesMm) {
-                for (const Vec2& uv : loop) {
-                    minU = std::min(minU, uv.x);
-                    maxU = std::max(maxU, uv.x);
-                    minV = std::min(minV, uv.y);
-                    maxV = std::max(maxV, uv.y);
-                }
-            }
-        }
-
-        if (minU <= maxU && minV <= maxV) {
-            result.blankWidthMm = maxU - minU;
-            result.blankHeightMm = maxV - minV;
-        }
-
-        // 2. Populate exact Bend Centerlines, Tangent Lines & Manufacturing Callouts
-        auto formatOneDecimal = [](double val) -> std::string {
-            std::ostringstream oss;
-            oss << std::fixed << std::setprecision(1) << val;
-            return oss.str();
-        };
-
-        for (const FlangeSpec& flange : model.flanges) {
-            if (std::abs(flange.bendAngleDeg) <= 1e-3) {
-                continue;
-            }
-            ResolvedFlangeEdge edgeInfo;
-            if (!resolveFlangeEdgeUV(ccwTab, flange, edgeInfo)) {
-                continue;
-            }
-
-            double sTan1 = 0.0;
-            double straightLeg = flange.lengthMm;
-            computeFlangeSetbackAndLeg(flange, R, T, sTan1, straightLeg);
-
-            const double ba = computeBendAllowance(flange.bendAngleDeg, R, T, K);
-            const double sCenter = sTan1 + 0.5 * ba;
-            const double sTan2 = sTan1 + ba;
-
-            const Vec2 baseA = edgeInfo.p0 + edgeInfo.edgeDir * edgeInfo.uStart;
-            const Vec2 baseB = edgeInfo.p0 + edgeInfo.edgeDir * edgeInfo.uEnd;
-
-            FlatPatternBendLine bl;
-            bl.tan1StartMm = baseA + edgeInfo.outwardDir * sTan1;
-            bl.tan1EndMm = baseB + edgeInfo.outwardDir * sTan1;
-            bl.startMm = baseA + edgeInfo.outwardDir * sCenter;
-            bl.endMm = baseB + edgeInfo.outwardDir * sCenter;
-            bl.tan2StartMm = baseA + edgeInfo.outwardDir * sTan2;
-            bl.tan2EndMm = baseB + edgeInfo.outwardDir * sTan2;
-            bl.bendAngleDeg = flange.bendAngleDeg;
-            bl.innerRadiusMm = R;
-            bl.callout = std::string(flange.bendAngleDeg >= 0.0 ? "UP " : "DOWN ") +
-                         formatOneDecimal(std::abs(flange.bendAngleDeg)) + "° R" +
-                         formatOneDecimal(R);
-            result.bendLines.push_back(std::move(bl));
-
-            if (flange.hasHem && flange.hemLengthMm > 1e-4) {
-                const double rHem = std::max(0.3, 0.35 * T);
-                const double baHem = computeBendAllowance(180.0, rHem, T, K);
-                double legSpan = straightLeg;
-                if (flange.hasJog && std::abs(flange.jogOffsetMm) > 1e-4) {
-                    constexpr double kJogDeg = 45.0;
-                    const double jogDiag =
-                        std::max(0.2, std::abs(flange.jogOffsetMm) / std::sin(kJogDeg * kPi / 180.0));
-                    legSpan += 2.0 * computeBendAllowance(kJogDeg, R, T, K) + jogDiag;
-                }
-                const double sHemTan1 = sTan2 + legSpan;
-                const double sHemCenter = sHemTan1 + 0.5 * baHem;
-                const double sHemTan2 = sHemTan1 + baHem;
-
-                FlatPatternBendLine hemLine;
-                hemLine.tan1StartMm = baseA + edgeInfo.outwardDir * sHemTan1;
-                hemLine.tan1EndMm = baseB + edgeInfo.outwardDir * sHemTan1;
-                hemLine.startMm = baseA + edgeInfo.outwardDir * sHemCenter;
-                hemLine.endMm = baseB + edgeInfo.outwardDir * sHemCenter;
-                hemLine.tan2StartMm = baseA + edgeInfo.outwardDir * sHemTan2;
-                hemLine.tan2EndMm = baseB + edgeInfo.outwardDir * sHemTan2;
-                hemLine.bendAngleDeg = (flange.bendAngleDeg >= 0.0) ? 180.0 : -180.0;
-                hemLine.innerRadiusMm = rHem;
-                hemLine.callout = std::string(flange.bendAngleDeg >= 0.0 ? "UP " : "DOWN ") +
-                                  "180.0° R" + formatOneDecimal(rHem);
-                result.bendLines.push_back(std::move(hemLine));
-            }
-        }
+        if (result.outerAndCutoutPolylinesMm.empty())
+            return Result<FlatPatternResult>::failure(ErrorCode::DegenerateGeometry,"Flat blank has no cut contour");
+        RigidTransform toLocal;
+        const auto x = plane.xAxis, y = plane.yAxis, z = plane.zAxis;
+        toLocal.rot = {x.x,x.y,x.z,y.x,y.y,y.z,z.x,z.y,z.z};
+        toLocal.trans = -toLocal.applyVector(plane.origin);
+        Bnd_Box bounds;
+        BRepBndLib::AddOptimal(placed(section,toLocal),bounds,false,false);
+        double xMin,yMin,zMin,xMax,yMax,zMax;
+        bounds.Get(xMin,yMin,zMin,xMax,yMax,zMax);
+        result.blankWidthMm = xMax-xMin;
+        result.blankHeightMm = yMax-yMin;
+        auto plan = planBends(unbentModel,ccwTab);
+        result.bendLines = layoutFlanges(unbentModel,ccwTab,plan,false).lines;
 
         return Result<FlatPatternResult>::success(std::move(result));
     } catch (const Standard_Failure& e) {
@@ -1097,12 +1522,88 @@ Result<int> SheetMetalOps::addFlangeOnPickedEdge(
     }
 
     const EdgeInspectionInfo ei = currentBody.inspectEdge(pickedEdgeIndex);
-    if (ei.closed || (ei.kind != AnalyticCurveKind::Line && (ei.endPt - ei.startPt).length() < 1e-3)) {
+    if (ei.closed || ei.kind != AnalyticCurveKind::Line || (ei.endPt - ei.startPt).length() < 1e-4) {
         return Result<int>::failure(
             ErrorCode::InvalidInput,
             "Sheet metal flange requires a straight linear 3D edge");
     }
 
+    if (!std::isfinite(bendAngleDeg) || std::abs(bendAngleDeg) > 180 || !std::isfinite(lengthMm) ||
+        !std::isfinite(widthRatio) || !std::isfinite(hemLengthMm))
+        return Result<int>::failure(ErrorCode::InvalidInput,"Invalid flange dimensions");
+    FlangeSpec spec;
+    spec.id = "flange_" + std::to_string(model.flanges.size() + 1);
+    spec.lengthMm = std::max(0.5, lengthMm);
+    spec.bendAngleDeg = bendAngleDeg;
+    spec.widthRatio = std::clamp(widthRatio, 0.05, 1.0);
+    spec.inset = inset;
+    spec.hasHem = addHem;
+    spec.hemLengthMm = std::max(0.5, hemLengthMm);
+
+    const double thickness = model.prefs.thicknessMm;
+    if (std::abs(model.basePlane.toLocal3(ei.midPt).z) > 1.5*thickness || !model.sketchedBends.empty()) {
+        try {
+            auto plan = planBends(model,ccwTab);
+            auto layout = layoutFlanges(model,ccwTab,plan,false);
+            double best = thickness/2 + 1e-4;
+            auto match = [&](Vec3 a, Vec3 b) {
+                const Vec3 chord = b-a;
+                if (std::abs(chord.normalized().dot(ei.midTangent)) < 0.9999) return false;
+                auto distance = [&](Vec3 pt) {
+                    double u = std::clamp((pt-a).dot(chord)/chord.lengthSq(),0.,1.);
+                    return (pt-a-chord*u).length();
+                };
+                double d = std::max({distance(ei.startPt),distance(ei.midPt),distance(ei.endPt)});
+                if (d > best) return false;
+                best = d;
+                return true;
+            };
+            for (int i = 0; i < static_cast<int>(layout.poses.size()); ++i) {
+                for (int slot = 0; slot < 3; ++slot) {
+                    auto edge = layout.poses[i].edge(slot);
+                    if (match(edge.a,edge.b)) {
+                        spec.parentFlangeIndex = i;
+                        spec.parentEdgeSlot = slot;
+                    }
+                }
+            }
+            // A sketch can lift a base edge above the base-plane pick threshold.
+            for (size_t i = 0; !plan.sketches.empty() && i < ccwTab.size(); ++i) {
+                const Vec2 a = ccwTab[i], b = ccwTab[(i+1)%ccwTab.size()];
+                std::vector<double> splits{0,1};
+                for (const auto& fold : plan.sketches) {
+                    const double da = fold.distance(a), db = fold.distance(b);
+                    if (std::abs(db-da) < geomTol) continue;
+                    for (double d : {-fold.setback,fold.setback}) {
+                        double u = (d-da)/(db-da);
+                        if (u > 0 && u < 1) splits.push_back(u);
+                    }
+                }
+                std::sort(splits.begin(),splits.end());
+                for (size_t j = 1; j < splits.size(); ++j) {
+                    Vec2 p = a+(b-a)*splits[j-1], q = a+(b-a)*splits[j], mid = (p+q)/2;
+                    if ((q-p).length() < geomTol || std::any_of(plan.sketches.begin(),plan.sketches.end(),
+                        [&](const SketchFold& fold){ return std::abs(fold.distance(mid)) < fold.setback; })) continue;
+                    auto xf = placementAt(plan.sketches,mid).world;
+                    if (match(xf.applyPoint(model.basePlane.toWorld(p,thickness/2)),
+                              xf.applyPoint(model.basePlane.toWorld(q,thickness/2)))) {
+                        spec.parentFlangeIndex = -1;
+                        spec.edgeSideIndex = static_cast<int>(i);
+                        spec.edgeStartUV = p;
+                        spec.edgeEndUV = q;
+                    }
+                }
+            }
+            if (spec.parentFlangeIndex >= 0 || (spec.edgeEndUV-spec.edgeStartUV).length() > geomTol) {
+                model.flanges.push_back(std::move(spec));
+                return Result<int>::success(static_cast<int>(model.flanges.size()-1));
+            }
+            if (std::abs(model.basePlane.toLocal3(ei.midPt).z) > 1.5*thickness)
+                return Result<int>::failure(ErrorCode::InvalidInput,"Picked edge is outside the flange tip and side edges");
+        } catch (const std::exception& ex) {
+            return Result<int>::failure(ErrorCode::InvalidInput,ex.what());
+        }
+    }
     const Vec2 uvStart = projectWorldPickToSheetUV(model, ei.startPt);
     const Vec2 uvEnd = projectWorldPickToSheetUV(model, ei.endPt);
     const Vec2 uvMid = projectWorldPickToSheetUV(model, ei.midPt);
@@ -1124,7 +1625,10 @@ Result<int> SheetMetalOps::addFlangeOnPickedEdge(
     auto segAlreadyHasFlange = [&](const Vec2& segA, const Vec2& segB) noexcept -> bool {
         const Vec2 segMid = (segA + segB) * 0.5;
         for (const auto& existing : model.flanges) {
-            const Vec2 exMid = (existing.edgeStartUV + existing.edgeEndUV) * 0.5;
+            if (existing.parentFlangeIndex >= 0) continue;
+            ResolvedFlangeEdge edge;
+            if (!resolveFlangeEdgeUV(ccwTab, existing, edge)) continue;
+            const Vec2 exMid = (edge.p0 + edge.p1) * 0.5;
             if ((exMid - segMid).length() < std::max(1.0, T)) {
                 return true;
             }
@@ -1202,20 +1706,360 @@ Result<int> SheetMetalOps::addFlangeOnPickedEdge(
         std::swap(chosenA, chosenB);
     }
 
-    FlangeSpec spec;
-    spec.id = "flange_" + std::to_string(model.flanges.size() + 1);
     spec.edgeSideIndex = (matchedSegIndex >= 0) ? matchedSegIndex : static_cast<int>(model.flanges.size());
     spec.edgeStartUV = chosenA;
     spec.edgeEndUV = chosenB;
-    spec.lengthMm = std::max(0.5, lengthMm);
-    spec.bendAngleDeg = bendAngleDeg;
-    spec.widthRatio = std::clamp(widthRatio, 0.05, 1.0);
-    spec.inset = inset;
-    spec.hasHem = addHem;
-    spec.hemLengthMm = std::max(0.5, hemLengthMm);
 
     model.flanges.push_back(std::move(spec));
     return Result<int>::success(static_cast<int>(model.flanges.size() - 1));
 }
 
+
+Result<int> SheetMetalOps::addJogOnPickedEdge(
+    SheetMetalPartModel& model, const BrepBody& body, int edgeIndex, double offset, double runout) {
+    if (!std::isfinite(offset) || std::abs(offset) <= geomTol || !(runout > 0) || !std::isfinite(runout))
+        return Result<int>::failure(ErrorCode::InvalidInput,"Jog requires a nonzero offset and positive runout");
+    auto added = addFlangeOnPickedEdge(model,body,edgeIndex,runout,0.0);
+    if (added.ok()) {
+        auto& f = model.flanges[*added.value];
+        f.hasJog = true;
+        f.lengthMm = runout;
+        f.jogOffsetMm = offset;
+    }
+    return added;
+}
+
+Result<int> SheetMetalOps::addSketchedBend(
+    SheetMetalPartModel& model, const Vec2& start, const Vec2& end, double angle, bool positiveSide) {
+    SheetMetalPartModel candidate = model;
+    candidate.sketchedBends.push_back({start,end,angle,positiveSide});
+    try {
+        const auto tab = ensureCCWPolygon(model.baseTabPolygonUV);
+        auto plan = planBends(candidate,tab);
+        layoutFlanges(candidate,tab,plan,false);
+    } catch (const std::exception& ex) {
+        return Result<int>::failure(ErrorCode::InvalidInput,ex.what());
+    }
+    model.sketchedBends.swap(candidate.sketchedBends);
+    return Result<int>::success(static_cast<int>(model.sketchedBends.size()-1));
+}
+
+Result<int> SheetMetalOps::applyClosedCorner(
+    SheetMetalPartModel& model, int a, int b, double gap, bool overlap) {
+    const int n = static_cast<int>(model.flanges.size());
+    if (a < 0 || a >= n || b < 0 || b >= n || a == b || !std::isfinite(gap) || gap < 0)
+        return Result<int>::failure(ErrorCode::InvalidInput,"Invalid closed corner indices or gap");
+    SheetMetalPartModel candidate = model;
+    candidate.closedCorners.push_back({a,b,gap,overlap});
+    try {
+        const auto tab = ensureCCWPolygon(model.baseTabPolygonUV);
+        auto plan = planBends(candidate,tab);
+        layoutFlanges(candidate,tab,plan,false);
+    } catch (const std::exception& ex) {
+        return Result<int>::failure(ErrorCode::InvalidInput,ex.what());
+    }
+    model.closedCorners.swap(candidate.closedCorners);
+    return Result<int>::success(static_cast<int>(model.closedCorners.size()-1));
+}
+
+std::vector<BendSequenceStep> SheetMetalOps::computeBendSequenceTable(const SheetMetalPartModel& model) {
+    try {
+        auto tab = ensureCCWPolygon(model.baseTabPolygonUV);
+        auto plan = planBends(model,tab);
+        layoutFlanges(model,tab,plan,false);
+        std::vector<BendSequenceStep> steps;
+        steps.reserve(plan.operations.size());
+        for (auto& op : plan.operations) steps.push_back(std::move(op.step));
+        return steps;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+namespace {
+
+struct ImportFace {
+    FaceInspectionInfo info;
+    std::vector<int> outerEdges;
+};
+
+struct ImportTopology {
+    std::vector<ImportFace> faces;
+    std::vector<EdgeInspectionInfo> edges;
+    std::vector<std::vector<int>> neighbors;
+    std::vector<bool> ripped;
+
+    ImportTopology(const BrepBody& body, const std::vector<int>& rips)
+        : faces(body.faceCount()+1), edges(body.edgeCount()+1),
+          neighbors(edges.size()), ripped(edges.size()) {
+        NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edgeMap;
+        TopExp::MapShapes(body.shape(),TopAbs_EDGE,edgeMap);
+        for (int e = 1; e <= body.edgeCount(); ++e) edges[e] = body.inspectEdge(e);
+        for (int e : rips) {
+            if (e < 1 || e >= static_cast<int>(edges.size())) throw std::invalid_argument("Rip edge index out of range");
+            ripped[e] = true;
+        }
+        for (int f = 1; f <= body.faceCount(); ++f) {
+            faces[f].info = body.inspectFace(f);
+            const auto outer = BRepTools::OuterWire(body.faceAt(f));
+            for (BRepTools_WireExplorer it(outer); it.More(); it.Next()) {
+                const int e = edgeMap.FindIndex(it.Current());
+                faces[f].outerEdges.push_back(e);
+                neighbors[e].push_back(f);
+            }
+        }
+    }
+
+    // For a planar skin use the nearest facing parallel plane whose projected
+    // footprint contains a sample from this face. Rim faces have no such mate.
+    double skinDistance(const BrepBody& body, int index) const {
+        const auto& face = faces[index];
+        const auto normal = face.info.outwardNormal;
+        double nearest = std::numeric_limits<double>::infinity();
+        for (size_t j = 1; j < faces.size(); ++j) {
+            const auto& other = faces[j].info;
+            if (other.kind != AnalyticSurfaceKind::Plane || normal.dot(other.outwardNormal) > -0.99999) continue;
+            const double d = (face.info.centroid-other.centroid).dot(normal);
+            if (d <= geomTol || d >= nearest) continue;
+            auto overlaps = [&](Vec3 sample) {
+                BRepClass_FaceClassifier test(body.faceAt(static_cast<int>(j)),toGpPnt(sample-normal*d),1e-5);
+                return test.State() == TopAbs_IN || test.State() == TopAbs_ON;
+            };
+            if (overlaps(face.info.centroid) || std::any_of(face.outerEdges.begin(),face.outerEdges.end(),
+                [&](int e){return overlaps((edges[e].midPt+face.info.centroid)/2);})) nearest = d;
+        }
+        return nearest;
+    }
+
+    void ripOppositeSkin(const std::vector<int>& rips, double gauge) {
+        auto paired = [&](int a, int b) {
+            const auto& first = faces[a].info;
+            const auto& second = faces[b].info;
+            return first.kind == AnalyticSurfaceKind::Plane && second.kind == AnalyticSurfaceKind::Plane &&
+                first.outwardNormal.dot(second.outwardNormal) < -0.99999 &&
+                std::abs((first.centroid-second.centroid).dot(first.outwardNormal)-gauge) < 1e-4;
+        };
+        for (int rip : rips) {
+            const auto& a = neighbors[rip];
+            if (a.size() != 2 || edges[rip].kind != AnalyticCurveKind::Line) continue;
+            for (size_t e = 1; e < edges.size(); ++e) {
+                const auto& b = neighbors[e];
+                if (b.size() != 2 || edges[e].kind != AnalyticCurveKind::Line ||
+                    std::abs(edges[e].midTangent.dot(edges[rip].midTangent)) < 0.99999) continue;
+                double offset = std::abs((edges[e].midPt-edges[rip].midPt).dot(edges[rip].midTangent));
+                if (offset >= (edges[e].lengthMm+edges[rip].lengthMm)/2) continue;
+                if ((paired(a[0],b[0]) && paired(a[1],b[1])) || (paired(a[0],b[1]) && paired(a[1],b[0])))
+                    ripped[e] = true;
+            }
+        }
+    }
+};
+
+struct ImportedPanel {
+    int face, flange;
+    Vec3 hingeA, hingeB, wallDir;
+    double leg;
+};
+
+struct WallLink {
+    int face, hinge, tangent, cylinder;
+};
+
+std::vector<WallLink> wallLinks(const ImportTopology& mesh, int parent) {
+    std::vector<WallLink> links;
+    for (int e : mesh.faces[parent].outerEdges) {
+        if (mesh.ripped[e] || mesh.edges[e].kind != AnalyticCurveKind::Line) continue;
+        for (int face : mesh.neighbors[e]) {
+            if (face == parent) continue;
+            const auto& adjacent = mesh.faces[face];
+            if (adjacent.info.kind == AnalyticSurfaceKind::Plane) links.push_back({face,e,e,0});
+            if (adjacent.info.kind != AnalyticSurfaceKind::Cylinder) continue;
+            // A rounded bend joins its skins along the cylinder generators.
+            for (int far : adjacent.outerEdges) {
+                if (far == e || mesh.ripped[far] || mesh.edges[far].kind != AnalyticCurveKind::Line ||
+                    std::abs(mesh.edges[e].midTangent.dot(mesh.edges[far].midTangent)) < 0.99999) continue;
+                for (int next : mesh.neighbors[far])
+                    if (next != parent && mesh.faces[next].info.kind == AnalyticSurfaceKind::Plane)
+                        links.push_back({next,e,far,face});
+            }
+        }
+    }
+    return links;
+}
+
+int importedEdgeSlot(const ImportedPanel& p, const EdgeInspectionInfo& hinge) {
+    const Vec3 tipA = p.hingeA+p.wallDir*p.leg, tipB = p.hingeB+p.wallDir*p.leg;
+    const std::pair<Vec3,Vec3> slots[] = {{tipA,tipB},{p.hingeA,tipA},{tipB,p.hingeB}};
+    for (int slot = 0; slot < 3; ++slot) {
+        auto [a,b] = slots[slot];
+        const Vec3 chord = b-a;
+        if (std::abs(chord.normalized().dot(hinge.midTangent)) < 0.9999) continue;
+        if ((hinge.midPt-a-chord*std::clamp((hinge.midPt-a).dot(chord)/chord.lengthSq(),0.,1.)).length() < 1e-4)
+            return slot;
+    }
+    return -1;
+}
+
+} // namespace
+
+Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
+    const BrepBody& body, int baseIndex, const std::vector<int>& rips, double overrideT, double kFactor) {
+    if (body.isNull() || body.solidCount() != 1 || baseIndex < 1 || baseIndex > body.faceCount() ||
+        !std::isfinite(overrideT) || !std::isfinite(kFactor) || kFactor < 0 || kFactor > 1)
+        return Result<SheetMetalPartModel>::failure(ErrorCode::InvalidInput,"Invalid sheet conversion input");
+    try {
+        ImportTopology mesh(body,rips);
+        const auto& base = mesh.faces[baseIndex].info;
+        if (base.kind != AnalyticSurfaceKind::Plane) throw std::invalid_argument("Select a planar base face");
+        SheetMetalPartModel m;
+        m.basePlane = base.localFrame;
+        m.basePlane.zAxis = -base.outwardNormal;
+        m.basePlane.yAxis = m.basePlane.zAxis.cross(m.basePlane.xAxis);
+        const auto outer = BRepTools::OuterWire(body.faceAt(baseIndex));
+        m.baseTabPolygonUV = ensureCCWPolygon(discretizeWireToUV(outer,m.basePlane));
+        if (m.baseTabPolygonUV.size() < 3) throw std::invalid_argument("Base face has no usable outer profile");
+
+        double detected = mesh.skinDistance(body,baseIndex);
+        // A closed six-face block has no wall gauge. Distinguish a thin plate
+        // from a box by its selected face dimensions. Box stock uses the
+        // requested gauge, or the model preference when no gauge was supplied.
+        bool block = mesh.faces.size() == 7 && std::all_of(mesh.faces.begin()+1,mesh.faces.end(),
+            [](const ImportFace& face){return face.info.kind == AnalyticSurfaceKind::Plane && face.outerEdges.size()==4;});
+        if (block) {
+            double span = std::numeric_limits<double>::infinity();
+            for (int e : mesh.faces[baseIndex].outerEdges) span = std::min(span,mesh.edges[e].lengthMm);
+            bool cornerRip = std::any_of(rips.begin(),rips.end(),[&](int e) {
+                return std::abs(mesh.edges[e].midTangent.dot(base.outwardNormal)) > 0.99999;
+            });
+            block = cornerRip || detected > 0.25*span || (overrideT > 0 && overrideT < detected-1e-4);
+        }
+        if (overrideT > 0) m.prefs.thicknessMm = overrideT;
+        else if (!block && std::isfinite(detected)) m.prefs.thicknessMm = detected;
+        else if (!block) throw std::invalid_argument("Could not measure sheet thickness. Supply a wall gauge");
+        const double t = m.prefs.thicknessMm;
+        if (!(t > 1e-4)) throw std::invalid_argument("Sheet thickness is too small");
+        if (!block && std::isfinite(detected)) mesh.ripOppositeSkin(rips,detected);
+        m.prefs.neutralKFactor = kFactor;
+        m.prefs.innerBendRadiusMm = t;
+
+        // Reconstruct supported through-holes of the selected skin.
+        for (TopExp_Explorer it(body.faceAt(baseIndex),TopAbs_WIRE); it.More(); it.Next()) {
+            if (outer.IsSame(it.Current())) continue;
+            auto wire = TopoDS::Wire(it.Current());
+            BRepTools_WireExplorer edges(wire);
+            if (!edges.More()) continue;
+            BRepAdaptor_Curve curve(edges.Current());
+            edges.Next();
+            if (curve.GetType()==GeomAbs_Circle && !edges.More()) {
+                const auto circle = curve.Circle();
+                m.cutouts.push_back({m.basePlane.projectToUV(toVec3(circle.Location())),true,2*circle.Radius(),0});
+                continue;
+            }
+            const auto loop = ensureCCWPolygon(discretizeWireToUV(wire,m.basePlane));
+            if (loop.size() != 4) throw std::invalid_argument("Base cutout cannot be represented by a sheet cutout");
+            double x0=loop[0].x, x1=x0, y0=loop[0].y, y1=y0;
+            for (size_t j=0;j<4;++j) {
+                Vec2 edge = loop[(j+1)%4]-loop[j];
+                if (std::min(std::abs(edge.x),std::abs(edge.y)) > 1e-4)
+                    throw std::invalid_argument("Rectangular base cutout is rotated relative to the base frame");
+                x0=std::min(x0,loop[j].x); x1=std::max(x1,loop[j].x);
+                y0=std::min(y0,loop[j].y); y1=std::max(y1,loop[j].y);
+            }
+            m.cutouts.push_back({{(x0+x1)/2,(y0+y1)/2},false,x1-x0,y1-y0});
+        }
+
+        std::vector<bool> visited(mesh.faces.size());
+        visited[baseIndex] = true;
+        std::vector<int> flangeOfFace(mesh.faces.size(),-1);
+        std::vector<ImportedPanel> queue{{baseIndex,-1,{},{},{},0}};
+        bool importedRadius = false;
+        for (size_t k=0; k<queue.size(); ++k) {
+            const auto p = queue[k]; // Enqueuing children may reallocate the vector
+            const auto& parent = mesh.faces[p.face].info;
+            Vec3 parentN = -parent.outwardNormal;
+            for (const auto& link : wallLinks(mesh,p.face)) {
+                if (visited[link.face]) continue;
+                const auto& wall = mesh.faces[link.face];
+                if (block && std::abs(wall.info.outwardNormal.dot(base.outwardNormal)) > 0.99999) continue;
+                if (!block && std::isfinite(detected) &&
+                    std::abs(mesh.skinDistance(body,link.face)-detected) > std::max(1e-4,detected*0.02)) continue;
+                const auto& hinge = mesh.edges[link.hinge];
+                const auto& far = mesh.edges[link.tangent];
+                Vec3 along = hinge.midTangent, out;
+                FlangeSpec f;
+                if (p.flange < 0) {
+                    f.edgeStartUV = m.basePlane.projectToUV(hinge.startPt);
+                    f.edgeEndUV = m.basePlane.projectToUV(hinge.endPt);
+                    ResolvedFlangeEdge e;
+                    if (!resolveFlangeEdgeUV(m.baseTabPolygonUV,f,e)) continue;
+                    out = planeVector(m.basePlane,e.outwardDir);
+                    along = planeVector(m.basePlane,e.edgeDir);
+                } else {
+                    f.parentFlangeIndex = p.flange;
+                    f.parentEdgeSlot = importedEdgeSlot(p,hinge);
+                    if (f.parentEdgeSlot < 0) continue;
+                    const Vec3 width = (p.hingeB-p.hingeA).normalized();
+                    out = f.parentEdgeSlot == 0 ? p.wallDir : f.parentEdgeSlot == 1 ? -width : width;
+                    along = parentN.cross(out);
+                    const double full = f.parentEdgeSlot == 0 ? (p.hingeB-p.hingeA).length() : p.leg;
+                    f.widthRatio = std::min(1.,hinge.lengthMm/full);
+                }
+                Vec3 wallDir = wall.info.outwardNormal.cross(along).normalized();
+                if ((wall.info.centroid-far.midPt).dot(wallDir) < 0) wallDir = -wallDir;
+                f.bendAngleDeg = std::atan2(wallDir.dot(parentN),wallDir.dot(out))*180/kPi;
+                if (std::abs(f.bendAngleDeg) < 1e-4 || std::abs(f.bendAngleDeg) >= 179.999) continue;
+                double leg = 0;
+                for (int edge : wall.outerEdges) {
+                    const auto& ei = mesh.edges[edge];
+                    leg = std::max({leg,(ei.startPt-far.midPt).dot(wallDir),(ei.endPt-far.midPt).dot(wallDir)});
+                }
+                if (leg <= geomTol || (!link.cylinder && leg <= t+1e-4 && !block)) continue;
+                f.lengthMm = leg;
+                f.inset = f.bendAngleDeg > 0 ? FlangeInsetMode::MaterialInside : FlangeInsetMode::MaterialOutside;
+                if (link.cylinder) {
+                    const auto& cyl = mesh.faces[link.cylinder].info;
+                    const double inner = cyl.radius-(f.bendAngleDeg > 0 ? t : 0.0);
+                    if (inner <= geomTol) throw std::invalid_argument("Cylinder radius is smaller than the sheet gauge");
+                    if (importedRadius && std::abs(inner-m.prefs.innerBendRadiusMm)>1e-4)
+                        throw std::invalid_argument("Imported bends have different inner radii");
+                    m.prefs.innerBendRadiusMm = inner;
+                    importedRadius = true;
+                    f.inset = FlangeInsetMode::BendOutside;
+                } else if (f.bendAngleDeg < 0) {
+                    f.lengthMm += t*std::tan(std::abs(f.bendAngleDeg)*kPi/360);
+                }
+                Vec3 a = far.startPt, b = far.endPt;
+                if ((b-a).dot(along) < 0) std::swap(a,b);
+                int index = static_cast<int>(m.flanges.size());
+                f.id = "flange_" + std::to_string(index+1);
+                m.flanges.push_back(std::move(f));
+                visited[link.face] = true;
+                flangeOfFace[link.face] = index;
+                queue.push_back({link.face,index,a,b,wallDir,leg});
+            }
+        }
+        // A ripped side edge between two independently unfolded walls also
+        // needs a physical slit in the formed part. Trim their meeting ends
+        // using the standard closed-corner seam clearance.
+        for (size_t e = 1; e < mesh.ripped.size(); ++e) {
+            if (!mesh.ripped[e] || mesh.neighbors[e].size() != 2) continue;
+            int a = flangeOfFace[mesh.neighbors[e][0]], b = flangeOfFace[mesh.neighbors[e][1]];
+            if (a < 0 || b < 0 || a == b) continue;
+            const auto& first = m.flanges[a];
+            const auto& second = m.flanges[b];
+            if (first.parentFlangeIndex == second.parentFlangeIndex &&
+                std::abs(std::abs(first.bendAngleDeg)-90) < 1e-4 &&
+                std::abs(first.bendAngleDeg-second.bendAngleDeg) < 1e-4) {
+                auto seam = applyClosedCorner(m,a,b);
+                if (!seam.ok()) return Result<SheetMetalPartModel>::failure(seam.code,seam.message);
+            }
+        }
+        return Result<SheetMetalPartModel>::success(std::move(m));
+    } catch (const Standard_Failure& ex) {
+        return Result<SheetMetalPartModel>::failure(ErrorCode::DegenerateGeometry,
+            ex.GetMessageString() ? ex.GetMessageString() : "OCCT sheet conversion failed");
+    } catch (const std::exception& ex) {
+        return Result<SheetMetalPartModel>::failure(ErrorCode::InvalidInput,ex.what());
+    }
+}
 } // namespace ugnx

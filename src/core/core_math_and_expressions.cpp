@@ -636,6 +636,76 @@ void LayerManager::removeObject(SafeTag tag) {
     objectProps_.erase(tag);
 }
 
+void LayerManager::setFaceColor(SafeTag tag, int index, const ColorRgba& color) {
+    if (tag == kNullTag || index < 1) return;
+    auto [it, inserted] = objectProps_.try_emplace(tag);
+    if (inserted) it->second.layer = workLayer_;
+    it->second.faceColors[index] = color;
+}
+
+void LayerManager::clearFaceColors(SafeTag tag) {
+    auto it = objectProps_.find(tag);
+    if (it != objectProps_.end()) it->second.faceColors.clear();
+}
+
+std::string LayerManager::serializeToJsonString() const {
+    using nlohmann::json;
+    auto rgba = [](const ColorRgba& c) { return json::array({c.r, c.g, c.b, c.a}); };
+    json statuses = json::array(), objects = json::array();
+    for (int i = kMinLayer; i <= kMaxLayer; ++i) {
+        if (i != workLayer_ && statuses_[i] != LayerStatus::Selectable)
+            statuses.push_back({i, static_cast<int>(statuses_[i])});
+    }
+    for (const auto& [tag, p] : objectProps_) {
+        json faces = json::array();
+        for (const auto& [index, c] : p.faceColors) faces.push_back({index, rgba(c)});
+        objects.push_back({{"tag", tag}, {"layer", p.layer}, {"color", rgba(p.color)},
+                           {"hasCustomColor", p.hasCustomColor}, {"translucencyPercent", p.translucencyPercent},
+                           {"lineWidth", p.lineWidth}, {"hidden", p.hidden}, {"faceColors", std::move(faces)}});
+    }
+    return json{{"workLayer", workLayer_}, {"statuses", std::move(statuses)},
+                {"objectProps", std::move(objects)}}.dump();
+}
+
+bool LayerManager::deserializeFromJsonString(const std::string& jsonText) {
+    using nlohmann::json;
+    auto rgba = [](const json& j) -> ColorRgba {
+        const auto c = j.get<std::array<float, 4>>();
+        return {c[0], c[1], c[2], c[3]};
+    };
+    try {
+        const auto root = json::parse(jsonText);
+        LayerManager next;
+        if (!root.at("statuses").is_array() || !root.at("objectProps").is_array()) return false;
+        if (!next.setWorkLayer(root.at("workLayer").get<int>())) return false;
+        for (const auto& pair : root.at("statuses")) {
+            const int status = pair.at(1).get<int>();
+            if (status < static_cast<int>(LayerStatus::Selectable) || status > static_cast<int>(LayerStatus::Invisible) ||
+                !next.setLayerStatus(pair.at(0).get<int>(), static_cast<LayerStatus>(status))) return false;
+        }
+        for (const auto& obj : root.at("objectProps")) {
+            ObjectDisplayProps p;
+            p.layer = obj.at("layer").get<int>();
+            p.color = rgba(obj.at("color"));
+            p.hasCustomColor = obj.at("hasCustomColor").get<bool>();
+            p.translucencyPercent = obj.at("translucencyPercent").get<int>();
+            p.lineWidth = obj.at("lineWidth").get<int>();
+            p.hidden = obj.at("hidden").get<bool>();
+            if (!obj.at("faceColors").is_array()) return false;
+            for (const auto& pair : obj.at("faceColors")) {
+                const int index = pair.at(0).get<int>();
+                if (index < 1) return false;
+                p.faceColors.emplace(index, rgba(pair.at(1)));
+            }
+            next.objectProps_.emplace(obj.at("tag").get<SafeTag>(), std::move(p));
+        }
+        *this = std::move(next);
+        return true;
+    } catch (const json::exception&) {
+        return false;
+    }
+}
+
 void LayerManager::hideObjects(const std::vector<SafeTag>& tags) {
     for (SafeTag t : tags) {
         objectProps_[t].hidden = true;

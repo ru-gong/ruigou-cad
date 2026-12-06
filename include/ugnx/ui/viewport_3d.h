@@ -4,6 +4,7 @@
 #include "ugnx/core/types.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/analysis_ops.h"
+#include "ugnx/kernel/curve_surface_ops.h"
 #include "ugnx/sketch/sketch_solver.h"
 #include "ugnx/ui/horizon_theme.h"
 #include <QLineEdit>
@@ -11,7 +12,10 @@
 #include <QOpenGLShaderProgram>
 #include <QOpenGLWidget>
 #include <QPoint>
+#include <QTimer>
+#include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace ugnx::ui {
@@ -20,7 +24,8 @@ enum class RenderStyleMode {
     ShadedWithEdges, // 带边着色 (NX Default)
     ShadedOnly,      // 艺术外观着色
     Wireframe,       // 静态线框
-    TranslucentXRay, // 半透明透视
+    WireframeDimmedHidden = 6, // 淡化隐藏线 (keep existing toolbar indices)
+    TranslucentXRay = 3, // 半透明透视
     ZebraAnalysis,   // 斑马纹反射分析
     ScalarHeatmap,   // 拔模 / 壁厚 / 曲率 / 偏差彩虹云图
 };
@@ -37,7 +42,9 @@ enum class SelectionFilterKind {
 enum class EdgeChainIntent {
     SingleEdge,      // 单条边
     TangentChain,    // 相切边链
-    FaceBoundary,    // 面边界环
+    ConnectedChain = 3,
+    ConnectedStopIntersection,
+    FaceBoundary = 2,    // 面边界环
 };
 
 enum class SketchInteractiveTool {
@@ -60,6 +67,14 @@ enum class SketchInteractiveTool {
     SketchMirror,
     SketchProject3D,
     PickConstraintEntities,
+    EllipseCenter,
+    ArcCenterEndpoints,
+    Circle3Point,
+    RotatedRectangle3Pt,
+    SketchPoint,
+    QuickExtend,
+    MakeCorner,
+    RapidDimensionSmart,
 };
 
 struct MeasurementOverlay3D {
@@ -94,6 +109,17 @@ public:
 
     void setPartDocument(PartDocument* doc);
     void setAssemblyDocument(AssemblyDocument* assyDoc); // Non-null when in Assembly mode
+    // Top-Down In-Context Assembly Modeling (renders peer assembly components as translucent ghosted context while modeling Work Part!)
+    void setContextAssemblyForWorkPart(AssemblyDocument* contextAssy, SafeTag workCompInstanceTag);
+    void clearContextAssemblyForWorkPart();
+    [[nodiscard]] SafeTag contextWorkComponentTag() const noexcept { return contextWorkCompTag_; }
+
+    // 3D Component Degrees of Freedom (DOF) Arrows & Examine Geometry Defect Markers
+    void setDisplayedComponentDof(const std::optional<ComponentDofInfo>& dofInfo);
+    void clearDisplayedComponentDof();
+    void setGeometryDefectMarkers(const std::vector<GeometryDefectItem>& defects);
+    void clearGeometryDefectMarkers();
+
     void setThemeMode(ThemeMode mode);
 
     // Display & Section Controls
@@ -101,6 +127,16 @@ public:
     [[nodiscard]] RenderStyleMode renderStyle() const noexcept { return renderStyle_; }
     void setSelectionFilter(SelectionFilterKind filter) noexcept { selectionFilter_ = filter; }
     void setEdgeChainIntent(EdgeChainIntent intent) noexcept { edgeChainIntent_ = intent; }
+    void setFaceSelectionRule(FaceSelectionRule rule) noexcept { faceSelectionRule_ = rule; }
+    [[nodiscard]] FaceSelectionRule faceSelectionRule() const noexcept { return faceSelectionRule_; }
+    [[nodiscard]] SelectionFilterKind selectionFilter() const noexcept { return selectionFilter_; }
+    [[nodiscard]] EdgeChainIntent edgeChainIntent() const noexcept { return edgeChainIntent_; }
+    void setWheelZoomInverted(bool inverted) noexcept { invertWheelZoom_ = inverted; }
+    [[nodiscard]] bool isWheelZoomInverted() const noexcept { return invertWheelZoom_; }
+    void setRotateAboutCursor(bool enabled) noexcept { rotateAboutCursor_ = enabled; }
+    [[nodiscard]] bool rotateAboutCursor() const noexcept { return rotateAboutCursor_; }
+    void setOrthographicProjection(bool ortho) { orthographic_ = ortho; update(); }
+    [[nodiscard]] bool isOrthographicProjection() const noexcept { return orthographic_; }
     void setPointSnapMode(PointSnapMode mode) noexcept { pointSnapMode_ = mode; }
     [[nodiscard]] PointSnapMode pointSnapMode() const noexcept { return pointSnapMode_; }
 
@@ -113,6 +149,21 @@ public:
 
     // Camera Controls (Standard NX Views + Smooth Fit + F8 Snap Closest Ortho)
     void fitViewToScene();
+    void setTrimetricView();
+    void setIsometricView();
+    void setWcsVisible(bool visible);
+    [[nodiscard]] bool isWcsVisible() const noexcept;
+    void setWcsDynamicsActive(bool active);
+    [[nodiscard]] bool isWcsDynamicsActive() const noexcept { return wcsDynamicsActive_; }
+    [[nodiscard]] CoordinateSystem wcsFrame() const noexcept;
+    void setWcsFrame(const CoordinateSystem& csys);
+    void alignWcsToSelection();
+    void setPartMoveBodyTag(SafeTag sceneBodyTag);
+    [[nodiscard]] SafeTag partMoveBodyTag() const noexcept { return partMoveBodyTag_; }
+    [[nodiscard]] const RigidTransform& partMovePreviewTransform() const noexcept { return partMoveDeltaXf_; }
+    void resetPartMovePreviewTransform();
+    [[nodiscard]] QImage captureHighResImage(int widthPx = 2560, int heightPx = 1440,
+                                             bool transparentBackground = false);
     void setStandardView(const Vec3& forwardDir, const Vec3& upDir);
     void snapToClosestOrthographicView(); // F8!
 
@@ -122,6 +173,12 @@ public:
     void setInterferenceBodies(const std::vector<BrepBody>& redBodies);
     void setCurvatureComb(const std::vector<CurvatureCombTooth>& comb);
     void setHeatmapLegend(const QString& title, const ScalarFieldStats& stats);
+
+    // Interactive X-Form / NURBS Control Pole Cage Editing
+    void setNurbsPoleCage(const std::optional<NurbsControlGrid>& grid, SafeTag targetBodyTag = kNullTag, int faceIndex = 1);
+    void clearNurbsPoleCage();
+    [[nodiscard]] bool hasNurbsPoleCage() const noexcept { return nurbsCage_.has_value(); }
+    [[nodiscard]] const std::optional<NurbsControlGrid>& nurbsPoleCage() const noexcept { return nurbsCage_; }
 
     // 3D Direct Manipulation Arrow Handle + On-Canvas Floating Dimension Box + 3D Measure Overlay
     void setManipulator(const ManipulatorHandle3D& handle);
@@ -148,15 +205,31 @@ public:
     void reSolveActiveSketch();
     [[nodiscard]] const std::vector<std::pair<int, bool>>& pickedSketchEntities() const noexcept { return pickedSketchEntities_; }
     void clearPickedSketchEntities();
+    void setSketchSliceActive(bool sliceOn);
+    [[nodiscard]] bool isSketchSliceActive() const noexcept { return sketchSliceActive_; }
+    void setShowOpenEndsDiagnostic(bool show);
+    [[nodiscard]] bool showOpenEndsDiagnostic() const noexcept { return showOpenEndsDiag_; }
+    void togglePickedSketchConstruction();
+    [[nodiscard]] const std::vector<std::pair<SafeTag, int>>& selectedSketchRegions() const noexcept { return selectedSketchRegions_; }
+    void clearSelectedSketchRegions();
 
 signals:
+    void nurbsPoleMoved(int uIndex, int vIndex, const Vec3& newWorldPos, const NurbsControlGrid& updatedGrid);
+    void middleButtonClicked();
+    void contextMenuRequestedAt(const QPoint& globalPos, const std::optional<PickHit>& topHit);
+    void radialCommandTriggered(const QString& commandId);
+    void wcsFrameChanged(const CoordinateSystem& newWcs);
+    void partBodyMoveDragged(SafeTag sceneBodyTag, const RigidTransform& deltaTransform);
+    void deleteShortcutPressed();
     void entityPicked(const TopoRef& ref, bool multiSelectToggle);
     void boxSelectionCompleted(const std::vector<TopoRef>& refs, bool additive);
     void datumPlanePicked(SafeTag datumFeatureTag, const CoordinateSystem& plane);
     void manipulatorDragged(const QString& parameterKey, double newValue);
+    void sketchRegionPicked(SafeTag sketchFeatureTag, int regionId, bool additive);
     void sketchModified(const SketchSolveReport& report);
     void sketchConstraintEntitiesPicked(const std::vector<std::pair<int, bool>>& entityIdsAndIsPoint);
     void assemblyComponentMoved(SafeTag instanceTag, const RigidTransform& newTransform);
+    void assemblyComponentDoubleClicked(SafeTag instanceTag);
     void cursorWorldCoordinatesChanged(const Vec3& pos);
     void statusPromptRequested(const QString& prompt);
 
@@ -178,6 +251,10 @@ private:
     Vec2 screenToSketchUV(const QPoint& logicalPos) const;
 
     void drawOverlayHudAndSketch(QPainter& painter);
+    void drawComponentDofOverlay(QPainter& painter);
+    void drawGeometryDefectOverlay(QPainter& painter);
+    void drawNurbsPoleCage(QPainter& painter) const;
+    int nurbsPoleAt(const QPoint& pos) const;
     void drawViewCubeHud(QPainter& painter);
     void drawWcsTriadHud(QPainter& painter);
     void drawDatumCsysOverlay(QPainter& painter);
@@ -187,17 +264,41 @@ private:
     void drawExplosionTracesAndTriad(QPainter& painter);
     void drawSketchCanvasOverlay(QPainter& painter);
     void rebuildSectionCapCache();
+    void refreshModelSketchCache();
+    bool profileCommandActive() const;
+    using RegionKey = std::pair<SafeTag, int>;
+    std::optional<RegionKey> modelSketchRegionAt(const QPoint& pos);
+    void selectSketchRegion(RegionKey region, bool additive);
+    QColor regionColor(RegionKey region) const;
+    std::optional<SketchDimension> smartLineDimension(const QPoint& cursor) const;
+    int sketchDimensionAt(const QPoint& pos) const;
     bool handleViewCubeClick(const QPoint& pos);
     bool hitTestManipulator(const QPoint& pos) const;
-    int hitTestAssemblyTriad(const QPoint& pos) const;
+    enum class TriadTarget { Assembly, Part, Wcs };
+    std::optional<CoordinateSystem> triadFrame(TriadTarget target) const;
+    void drawTriad(QPainter& painter, TriadTarget target);
+    int hitTestTriad(const QPoint& pos, TriadTarget target) const;
+    void dragTriad(const QPoint& pos, bool smooth);
+    std::vector<PickHit> hitsAt(const QPoint& pos, bool camera = false) const;
+    RigidTransform partPlacement(SafeTag bodyTag) const;
+    TopoRef pickRef(const PickHit& hit, SubshapeKind kind, int index) const;
+    void selectPickedRef(const TopoRef& ref, bool toggle);
+    void quickPickHeld();
+    void beginOrbit(const QPoint& pos);
+    void finishSketchStroke();
+    int renderWidth() const { return captureSize_.isValid() ? captureSize_.width() : width(); }
+    int renderHeight() const { return captureSize_.isValid() ? captureSize_.height() : height(); }
     void showQuickPickMenu(const QPoint& globalPos, const std::vector<PickHit>& hits, bool multiToggle);
 
     PartDocument* partDoc_ = nullptr;
     AssemblyDocument* assyDoc_ = nullptr;
+    AssemblyDocument* contextAssyDoc_ = nullptr;
+    SafeTag contextWorkCompTag_ = kNullTag;
     ThemeMode themeMode_ = ThemeMode::HorizonLight;
     RenderStyleMode renderStyle_ = RenderStyleMode::ShadedWithEdges;
     SelectionFilterKind selectionFilter_ = SelectionFilterKind::NoFilter;
     EdgeChainIntent edgeChainIntent_ = EdgeChainIntent::SingleEdge;
+    FaceSelectionRule faceSelectionRule_ = FaceSelectionRule::SingleFace;
     PointSnapMode pointSnapMode_ = PointSnapMode::AutoInfer;
 
     // Camera (Orbit target + distance + orthonormal right/up/forward)
@@ -206,12 +307,22 @@ private:
     Vec3 camForward_{-0.57735, 0.57735, -0.57735};
     Vec3 camUp_{0.0, 0.0, 1.0};
     bool orthographic_ = false;
+    bool invertWheelZoom_ = false;
+    bool rotateAboutCursor_ = true;
+    Vec3 orbitPivotWorld_;
+    bool orbitScreenRollMode_ = false;
 
     // Mouse interaction & Rubber-band Box Selection state
     QPoint lastMousePos_;
     QPoint pressMousePos_;
     bool orbiting_ = false;
     bool panning_ = false;
+    bool zoomDragging_ = false;
+    QPoint mb2PressPos_, rightPressPos_;
+    bool rightPressPending_ = false, radialMenuActive_ = false;
+    int radialHoverSector_ = -1;
+    QTimer* quickPickHoldTimer_ = nullptr;
+    bool consumeLeftRelease_ = false, quickPickOpen_ = false;
     bool draggingManipulator_ = false;
     double manipDragStartVal_ = 0.0;
     bool boxSelecting_ = false;
@@ -221,6 +332,7 @@ private:
     bool sectionEnabled_ = false;
     CoordinateSystem sectionPlane_{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}};
     std::vector<RenderMesh> sectionCapMeshes_;
+    std::vector<ColorRgba> sectionCapColors_;
     bool sectionCapDirty_ = true;
 
     // Preview & Analysis Overlays
@@ -229,6 +341,13 @@ private:
     RenderMesh previewMesh_;
     std::vector<RenderMesh> interferenceMeshes_;
     std::vector<CurvatureCombTooth> curvatureComb_;
+    std::optional<ComponentDofInfo> displayedDof_;
+    std::vector<GeometryDefectItem> defectMarkers_;
+    std::optional<NurbsControlGrid> nurbsCage_;
+    SafeTag nurbsTargetBodyTag_ = kNullTag;
+    int nurbsFaceIndex_ = 1;
+    int hoveredPoleIndex_ = -1;
+    int draggingPoleIndex_ = -1;
     QString heatmapTitle_;
     ScalarFieldStats heatmapStats_;
     MeasurementOverlay3D measurementOverlay_;
@@ -244,8 +363,14 @@ private:
     ManipulatorHandle3D manipulator_;
     QLineEdit* onCanvasInput_ = nullptr;
     SafeTag assyMoveCompTag_ = kNullTag;
-    int activeAssyTriadAxis_ = 0; // 0=none, 1..3=Trans X/Y/Z, 4..6=Rot X/Y/Z
-    RigidTransform assyDragStartXf_ = RigidTransform::identity();
+    SafeTag partMoveBodyTag_ = kNullTag;
+    RigidTransform partMoveDeltaXf_;
+    CoordinateSystem wcs_;
+    bool wcsVisible_ = false, wcsDynamicsActive_ = false;
+    TriadTarget dragTarget_ = TriadTarget::Assembly;
+    int triadHandle_ = 0; // 1..3 translate, 4..6 rotate
+    CoordinateSystem dragStartFrame_;
+    RigidTransform dragStartXf_;
 
     // Sketch Task State + On-Cursor Dynamic Input Boxes
     Sketch* activeSketch_ = nullptr;
@@ -253,6 +378,22 @@ private:
     SketchInteractiveTool sketchTool_ = SketchInteractiveTool::SelectAndDrag;
     SketchSolveReport lastSolveReport_;
     SketchSnapResult currentSnap_;
+    bool sketchSliceActive_ = false;
+    bool showOpenEndsDiag_ = false;
+    int pendingSketchCurveId_ = 0;
+    std::vector<SketchClosedRegion> activeSketchRegions_;
+    std::vector<SketchOpenEndDiagnostic> openSketchEnds_;
+    std::vector<RegionKey> selectedSketchRegions_;
+    std::optional<RegionKey> hoveredSketchRegion_;
+    struct ModelSketchCache {
+        std::uint64_t signature = 0;
+        CoordinateSystem plane;
+        std::vector<SketchClosedRegion> regions;
+        std::vector<RenderMesh> regionMeshes;
+        RenderMesh curves;
+        RenderMesh constructionCurves;
+    };
+    std::map<SafeTag, ModelSketchCache> modelSketches_;
     std::vector<Vec2> strokePointsUV_;
     int draggingSketchPointId_ = 0;
     int draggingSketchDimId_ = 0;
@@ -269,6 +410,8 @@ private:
     unsigned int ebo_ = 0;
     unsigned int hudTex_ = 0;
     bool glReady_ = false;
+    QSize captureSize_;
+    bool transparentCapture_ = false;
 };
 
 } // namespace ugnx::ui

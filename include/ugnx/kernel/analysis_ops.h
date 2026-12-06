@@ -4,6 +4,7 @@
 #include "ugnx/core/types.h"
 #include "ugnx/kernel/brep_body.h"
 #include "ugnx/kernel/tessellator.h"
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,67 @@ struct CurvatureCombTooth {
     Vec3 curvePoint;
     Vec3 combTipPoint;
     double curvatureInvMm = 0.0;
+};
+
+struct SectionInertiaReport {
+    bool valid = false;
+    double areaMm2 = 0.0;
+    double perimeterMm = 0.0;
+    Vec2 centroidUV{0.0, 0.0};
+    Vec3 centroidWorld{0.0, 0.0, 0.0};
+    // Second moments of area about centroidal UV axes (mm^4)
+    double IxxMm4 = 0.0; // Integral(y^2 dA) — bending about U/X axis
+    double IyyMm4 = 0.0; // Integral(x^2 dA) — bending about V/Y axis
+    double IxyMm4 = 0.0; // Product of inertia Integral(x*y dA)
+    double polarJzMm4 = 0.0; // Ixx + Iyy
+    // Principal moments & orientation
+    double ImaxPrincipalMm4 = 0.0;
+    double IminPrincipalMm4 = 0.0;
+    double principalAngleDeg = 0.0;
+    // Elastic section moduli Wx = Ixx / y_max, Wy = Iyy / x_max (mm^3) & Radii of gyration rx, ry (mm)
+    double sectionModulusWxMm3 = 0.0;
+    double sectionModulusWyMm3 = 0.0;
+    double radiusOfGyrationRxMm = 0.0;
+    double radiusOfGyrationRyMm = 0.0;
+    BrepBody sectionFaceBody; // Planar section face used for calculation & 3D preview!
+};
+
+struct GeometryDefectItem {
+    enum class DefectKind {
+        InvalidTopology,
+        OpenFreeEdge,
+        TinySliverEdge,
+        TinySliverFace,
+        SelfIntersection,
+    } kind = DefectKind::TinySliverEdge;
+    SubshapeKind subshapeKind = SubshapeKind::Edge;
+    int subshapeIndex = 1;
+    Vec3 locationWorld{0.0, 0.0, 0.0};
+    double metricValue = 0.0; // e.g. edge length in mm or face area in mm^2
+    std::string descriptionZh;
+};
+
+struct ExamineGeometryReport {
+    bool passedClean = true;
+    bool bRepCheckValid = true;
+    bool isClosedWatertightSolid = false;
+    int openFreeEdgeCount = 0;
+    int tinyEdgeCount = 0;
+    int tinyFaceCount = 0;
+    int invalidShapeCount = 0;
+    std::vector<GeometryDefectItem> defects;
+    std::string summaryReportZh;
+};
+
+struct MinimumRadiusReport {
+    bool foundConcave = false;
+    double minConcaveRadiusMm = 0.0;
+    double maxRecommendedEndmillDiaMm = 0.0; // 2 * minConcaveRadiusMm
+    int minConcaveFaceIndex = 0;
+    Vec3 minConcavePointWorld{0.0, 0.0, 0.0};
+    double minOverallRadiusMm = 0.0;
+    int minOverallFaceIndex = 0;
+    std::string summaryZh;
 };
 
 class AnalysisOps {
@@ -129,6 +191,21 @@ public:
         int edgeIndex,
         int sampleCount = 64,
         double combScaleFactor = 200.0);
+
+    // 1. 2D / Planar Section Inertia Analysis (accepts a planar face index on body, a planar profile BrepBody, OR slices a 3D solid by sectionPlane!)
+    static Result<SectionInertiaReport> computeSectionInertia(
+        const BrepBody& body,
+        int planarFaceIndex = 0,
+        const std::optional<CoordinateSystem>& slicePlane = std::nullopt);
+
+    // 2. Examine Geometry (BRepCheck_Analyzer + ShapeAnalysis_Shell/FreeBounds + Sliver Edge/Face & Self-Intersection Check!)
+    static ExamineGeometryReport examineGeometry(
+        const BrepBody& body,
+        double tinyEdgeThresholdMm = 0.05,
+        double tinyFaceAreaThresholdMm2 = 0.02);
+
+    // 3. Minimum Concave Fillet / Corner Radius Check (for CNC endmill tool clearance!)
+    static MinimumRadiusReport computeMinimumRadiusCheck(const BrepBody& body);
 };
 
 } // namespace ugnx

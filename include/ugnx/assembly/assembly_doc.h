@@ -5,6 +5,7 @@
 #include "ugnx/kernel/analysis_ops.h"
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ugnx {
@@ -32,6 +33,36 @@ struct AssemblyComponent {
     bool visible = true;
     bool fixed = false;
     Vec3 explosionOffset{0.0, 0.0, 0.0}; // Offset applied when Exploded View is active
+    SafeTag parentComponentTag = kNullTag; // Top-level when null
+    bool isSubAssemblyNode = false;
+    bool suppressed = false;
+    bool isStandardFastenerOrShaft = false; // GB/T 4458.1 longitudinal section convention
+};
+
+struct ComponentDofInfo {
+    SafeTag instanceTag = kNullTag;
+    int translationalDofCount = 3;
+    int rotationalDofCount = 3;
+    std::vector<Vec3> freeTranslationAxesWorld;
+    std::vector<Vec3> freeRotationAxesWorld;
+    Vec3 originWorld{0.0, 0.0, 0.0};
+    std::string summaryZh;
+};
+
+struct AssemblyArrangement {
+    std::string name = "默认工作布置 (Default)";
+    std::vector<std::pair<SafeTag, RigidTransform>> componentTransforms;
+    std::vector<SafeTag> suppressedComponentTags;
+    bool exploded = false;
+};
+
+struct WaveGeometryLink {
+    SafeTag linkId = kNullTag;
+    SafeTag sourceCompTag = kNullTag;
+    SafeTag targetCompTag = kNullTag;
+    TopoRef sourceRef;
+    SafeTag createdFeatureTagInTarget = kNullTag;
+    bool copyWholeBody = false;
 };
 
 struct AssemblyMate {
@@ -82,6 +113,41 @@ public:
     [[nodiscard]] const std::vector<AssemblyComponent>& components() const noexcept { return components_; }
     [[nodiscard]] std::vector<AssemblyComponent>& componentsMut() noexcept { return components_; }
 
+    SafeTag createSubAssemblyNode(const std::string& subAssyName, SafeTag parentTag = kNullTag);
+    bool reparentComponent(SafeTag childInstanceTag, SafeTag newParentSubAssyTag);
+    bool setActiveWorkComponent(SafeTag instanceTag);
+    [[nodiscard]] SafeTag activeWorkComponentTag() const noexcept { return activeWorkCompTag_; }
+    [[nodiscard]] AssemblyComponent* activeWorkComponent();
+    [[nodiscard]] const AssemblyComponent* activeWorkComponent() const;
+
+    std::vector<SafeTag> patternComponentLinear(
+        SafeTag seedInstanceTag, const Vec3& dir1World, int count1, double pitch1Mm,
+        const Vec3& dir2World = {0.0, 1.0, 0.0}, int count2 = 1, double pitch2Mm = 30.0);
+    std::vector<SafeTag> patternComponentCircular(
+        SafeTag seedInstanceTag, const Vec3& axisOriginWorld, const Vec3& axisDirWorld,
+        int totalCount, double spanAngleDeg = 360.0);
+    std::vector<SafeTag> patternComponentOnHostHoles(SafeTag fastenerInstanceTag, SafeTag targetHostCompTag);
+    SafeTag mirrorComponent(SafeTag sourceInstanceTag, const CoordinateSystem& mirrorPlaneWorld);
+    bool replaceComponentPart(SafeTag instanceTag, std::shared_ptr<PartDocument> newPart, bool reSolveMates = true);
+    std::vector<SafeTag> createComponentsFromMultiBodyPart(const PartDocument& masterPart);
+
+    Result<SafeTag> createWaveLink(
+        SafeTag sourceCompTag, const TopoRef& sourceRef, SafeTag targetCompTag, bool copyWholeBody = false);
+    ErrorCode updateAllWaveLinks();
+    [[nodiscard]] const std::vector<WaveGeometryLink>& waveLinks() const noexcept { return waveLinks_; }
+    ErrorCode applyAssemblyCut(const BrepBody& toolBodyWorld, const std::vector<SafeTag>& targetCompTags);
+
+    bool setComponentExplosionOffset(SafeTag instanceTag, const Vec3& explosionDeltaWorld);
+    [[nodiscard]] ComponentDofInfo analyzeComponentDof(SafeTag instanceTag) const;
+    void saveArrangement(const std::string& arrangementName);
+    bool activateArrangement(const std::string& arrangementName);
+    [[nodiscard]] const std::vector<AssemblyArrangement>& arrangements() const noexcept { return arrangements_; }
+    void stepKinematicMotion(
+        SafeTag driverCompTag, const Vec3& driverAxisOriginWorld, const Vec3& driverAxisDirWorld,
+        double deltaAngleDeg, SafeTag drivenGearCompTag = kNullTag,
+        const Vec3& drivenAxisOriginWorld = {0.0, 0.0, 0.0}, const Vec3& drivenAxisDirWorld = {0.0, 0.0, 1.0},
+        double teethRatioDriverOverDriven = 0.0);
+
     SafeTag addMate(AssemblyMate mate, bool solveNow = true);
     bool removeMate(SafeTag mateTag, bool solveNow = true);
     [[nodiscard]] const std::vector<AssemblyMate>& mates() const noexcept { return mates_; }
@@ -111,6 +177,9 @@ private:
     std::vector<AssemblyComponent> components_;
     std::vector<AssemblyMate> mates_;
     bool explodedActive_ = false;
+    SafeTag activeWorkCompTag_ = kNullTag;
+    std::vector<AssemblyArrangement> arrangements_;
+    std::vector<WaveGeometryLink> waveLinks_;
 };
 
 // Built-in GB/ISO Standard Fasteners, Bearings, Pins, Keys, Circlips, Gears & Structural Profiles Reuse Library

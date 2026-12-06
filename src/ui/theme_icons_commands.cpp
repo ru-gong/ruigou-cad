@@ -589,6 +589,32 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     const QPen orangePen(pal.orangeActive, 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
 
     switch (id) {
+    case CadIconId::AssyWorkPart: {
+        drawIsoBox(p, 12, 14, 8, 4, 9, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        drawIsoBox(p, 22, 17, 6, 3, 7, pal.orangeActive, pal.steelLeft, pal.steelRight, edgePen);
+        break;
+    }
+    case CadIconId::AssySubAssembly: {
+        p.setPen(thinPen);
+        p.drawLine(16, 10, 16, 16);
+        p.drawLine(8, 16, 24, 16);
+        for (int x : {8, 24}) {
+            p.drawLine(x, 16, x, 21);
+            drawIsoBox(p, x, 21, 5, 3, 5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
+        }
+        drawIsoBox(p, 16, 5, 6, 3, 6, pal.orangeActive, pal.steelLeft, pal.steelRight, edgePen);
+        break;
+    }
+    case CadIconId::AnalyzeSection: {
+        p.setBrush(pal.steelTop);
+        p.setPen(edgePen);
+        p.drawRect(7, 5, 18, 5);
+        p.drawRect(14, 10, 4, 12);
+        p.drawRect(7, 22, 18, 5);
+        p.setPen(orangePen);
+        p.drawLine(3, 16, 29, 16);
+        break;
+    }
     case CadIconId::AppLogo: {
         p.setPen(Qt::NoPen);
         p.setBrush(QColor("#006487"));
@@ -638,9 +664,11 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawRect(QRectF(17, 5.5, 3, 5));
         break;
     }
+    case CadIconId::ImportMesh:
     case CadIconId::ExportStep:
         drawDocumentSheet(p, pal, QStringLiteral("STEP"), QColor("#006487"));
         break;
+    case CadIconId::SmdLaserDxf:
     case CadIconId::ExportDxf:
         drawDocumentSheet(p, pal, QStringLiteral("DXF"), QColor("#D97706"));
         break;
@@ -675,6 +703,8 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(19.2, 19.2), QPointF(27.0, 27.0));
         break;
     }
+    case CadIconId::SmdPreferences:
+    case CadIconId::Preferences:
     case CadIconId::ThemeSwitch: {
         p.setPen(edgePen);
         p.setBrush(pal.orangeLight);
@@ -734,6 +764,8 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     case CadIconId::AppSurface:
+    case CadIconId::SurfCurveMesh:
+    case CadIconId::SurfPoleEdit:
     case CadIconId::SurfThroughCurves: {
         QPainterPath srf;
         srf.moveTo(4, 21);
@@ -750,6 +782,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     case CadIconId::AppSheetMetal:
+    case CadIconId::SmdSketchBend:
     case CadIconId::SmdFlange: {
         QPolygonF base{QPointF(5, 22), QPointF(18, 27), QPointF(28, 21), QPointF(15, 16)};
         QPolygonF wall{QPointF(18, 27), QPointF(28, 21), QPointF(28, 8), QPointF(18, 14)};
@@ -829,6 +862,28 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawVertexDot(p, QPointF(16, 16), pal.orangeActive, pal.outline);
         break;
     }
+    case CadIconId::SketchEllipse:
+        p.setPen(QPen(pal.tealCurve, 2.5));
+        p.save();
+        p.translate(16, 16);
+        p.rotate(-28);
+        p.drawEllipse(QRectF(-12, -7, 24, 14));
+        p.restore();
+        break;
+    case CadIconId::SketchPoint:
+        drawVertexDot(p, QPointF(16, 16), pal.orangeLight, pal.outline);
+        break;
+    case CadIconId::SketchReference:
+        p.setPen(QPen(pal.tealCurve, 2.4, Qt::DashLine));
+        p.drawLine(QPointF(4, 25), QPointF(28, 7));
+        break;
+    case CadIconId::TextEmboss:
+        p.setPen(QPen(pal.tealCurve, 3.0));
+        p.drawLine(QPointF(6, 8), QPointF(26, 8));
+        p.drawLine(QPointF(16, 8), QPointF(16, 26));
+        break;
+    case CadIconId::SyncAngularDim:
+    case CadIconId::CurveLineArc:
     case CadIconId::SketchArc: {
         QPainterPath arc;
         arc.moveTo(6, 23);
@@ -872,6 +927,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     case CadIconId::SketchSpline:
+    case CadIconId::CurveLaw:
     case CadIconId::Curve3DSpline: {
         QPainterPath sp;
         sp.moveTo(4, 24);
@@ -939,6 +995,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPolygon(rightTri);
         break;
     }
+    case CadIconId::CurveProject:
     case CadIconId::SketchProject: {
         drawIsoBox(p, 16, 12, 8.0, 4.2, 6.0, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
         p.setPen(orangePen);
@@ -947,6 +1004,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawArrow(p, QPointF(16, 16), QPointF(16, 23), pal.orangeActive, 1.8, 4.2);
         break;
     }
+    case CadIconId::SyncRelation:
     case CadIconId::SketchConstraint: {
         p.setPen(curvePen);
         p.drawLine(QPointF(6, 24), QPointF(26, 24));
@@ -958,6 +1016,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     case CadIconId::SketchDimension:
+    case CadIconId::SyncLinearDim:
     case CadIconId::DraftSmartDim: {
         p.setPen(curvePen);
         p.drawLine(QPointF(6, 24), QPointF(26, 24));
@@ -991,6 +1050,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawArrow(p, QPointF(9, 10), QPointF(6.5, 7.0), pal.orangeActive, 2.0, 4.8);
         break;
     }
+    case CadIconId::SurfSweptGuides:
     case CadIconId::Sweep: {
         QPainterPath spine;
         spine.moveTo(6, 25);
@@ -1070,6 +1130,8 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPath(blendStrip);
         break;
     }
+    case CadIconId::SyncResizeChamfer:
+    case CadIconId::SmdClosedCorner:
     case CadIconId::Chamfer: {
         drawIsoBox(p, 16, 17, 10.0, 5.6, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
         QPolygonF bevel{QPointF(6, 11.8), QPointF(16, 17.4), QPointF(16, 20.4), QPointF(6, 14.8)};
@@ -1086,6 +1148,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPolygon(cavity);
         break;
     }
+    case CadIconId::SyncRadiateFace:
     case CadIconId::Draft: {
         QPolygonF front{QPointF(6, 25), QPointF(16, 29), QPointF(16, 14), QPointF(9, 10)};
         QPolygonF right{QPointF(16, 29), QPointF(26, 25), QPointF(23, 10), QPointF(16, 14)};
@@ -1182,6 +1245,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         }
         break;
     }
+    case CadIconId::SyncPatternFace:
     case CadIconId::PatternCircular: {
         p.setPen(QPen(pal.subtleGrid, 1.0, Qt::DashLine));
         p.setBrush(Qt::NoBrush);
@@ -1195,6 +1259,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         }
         break;
     }
+    case CadIconId::SyncMirrorFace:
     case CadIconId::MirrorBody: {
         p.setPen(QPen(pal.orangeActive, 1.6, Qt::DashDotLine));
         p.drawLine(QPointF(16, 3), QPointF(16, 29));
@@ -1202,6 +1267,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawIsoBox(p, 22.8, 17.5, 5.2, 3.0, 7.5, pal.orangeLight, pal.orangeActive, QColor("#B45309"), thinPen);
         break;
     }
+    case CadIconId::WcsTriad:
     case CadIconId::DatumCsys: {
         const QPointF o(13, 19);
         drawArrow(p, o, QPointF(27, 23), QColor("#DC2626"), 2.2, 5.0);
@@ -1210,6 +1276,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawVertexDot(p, o, pal.orangeLight, pal.outline);
         break;
     }
+    case CadIconId::SurfBoundedPlane:
     case CadIconId::DatumPlane: {
         QPolygonF pl{QPointF(5, 19), QPointF(17, 26), QPointF(27, 13), QPointF(15, 6)};
         QColor fill = pal.tealCurve;
@@ -1232,11 +1299,13 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawArrow(p, QPointF(19, 17), QPointF(29, 13), pal.orangeActive, 2.3, 5.2);
         break;
     }
+    case CadIconId::SyncReplaceFace:
     case CadIconId::SyncPullFace: {
         drawIsoBox(p, 16, 19, 9.0, 5.0, 8.5, pal.orangeActive, pal.steelLeft, pal.steelRight, edgePen);
         drawArrow(p, QPointF(16, 13), QPointF(16, 4), pal.orangeActive, 2.4, 5.4);
         break;
     }
+    case CadIconId::SyncOptimizeBody:
     case CadIconId::SyncDeleteFace: {
         drawIsoBox(p, 16, 17, 9.5, 5.2, 9.5, pal.steelTop, pal.steelLeft, pal.steelRight, edgePen);
         p.setPen(QPen(pal.redAlert, 2.6, Qt::SolidLine, Qt::RoundCap));
@@ -1251,6 +1320,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawArrow(p, QPointF(21, 12), QPointF(27, 6), pal.orangeActive, 1.8, 4.5);
         break;
     }
+    case CadIconId::SyncRadialDim:
     case CadIconId::SyncResizeFace: {
         drawIsoCylinder(p, 16, 9, 7.0, 3.5, 14.0, pal.orangeLight, pal.orangeActive, QColor("#B45309"), edgePen);
         drawArrow(p, QPointF(9, 16), QPointF(3, 16), pal.tealCurve, 1.8, 4.2);
@@ -1259,6 +1329,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     }
 
     // --- Curves & Surfaces ---
+    case CadIconId::CurveWrap:
     case CadIconId::CurveHelix: {
         QPainterPath hx;
         hx.moveTo(9, 26);
@@ -1272,6 +1343,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPath(hx);
         break;
     }
+    case CadIconId::CurveComposite:
     case CadIconId::CurveBridge: {
         p.setPen(curvePen);
         p.drawLine(QPointF(4, 25), QPointF(10, 13));
@@ -1284,6 +1356,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPath(br);
         break;
     }
+    case CadIconId::CurveCombinedProj:
     case CadIconId::CurveIntersect: {
         p.setPen(thinPen);
         p.setBrush(pal.steelLeft);
@@ -1294,6 +1367,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(9, 13), QPointF(23, 20));
         break;
     }
+    case CadIconId::SurfBridge:
     case CadIconId::SurfRuled: {
         p.setPen(edgePen);
         p.setBrush(pal.steelTop);
@@ -1314,6 +1388,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawPolygon(poly);
         break;
     }
+    case CadIconId::SurfExtend:
     case CadIconId::SurfOffset: {
         QPainterPath s1;
         s1.moveTo(5, 23);
@@ -1329,6 +1404,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         drawArrow(p, QPointF(16, 18), QPointF(16, 10), pal.orangeActive, 1.8, 4.2);
         break;
     }
+    case CadIconId::SurfUntrim:
     case CadIconId::SurfTrim: {
         p.setPen(edgePen);
         p.setBrush(pal.steelTop);
@@ -1338,6 +1414,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawEllipse(QPointF(19, 16), 5.5, 5.5);
         break;
     }
+    case CadIconId::SurfUnsew:
     case CadIconId::SurfSew: {
         p.setPen(edgePen);
         p.setBrush(pal.steelTop);
@@ -1357,10 +1434,12 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     }
 
     // --- Sheet Metal ---
+    case CadIconId::SmdConvertSolid:
     case CadIconId::SmdTab: {
         drawIsoBox(p, 16, 18, 11.0, 6.0, 3.2, pal.steelTop, pal.orangeActive, pal.steelRight, edgePen);
         break;
     }
+    case CadIconId::SmdJog:
     case CadIconId::SmdContourFlange: {
         QPainterPath cf;
         cf.moveTo(5, 23);
@@ -1437,12 +1516,15 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(20.8, 9.5), QPointF(26.2, 9.5));
         break;
     }
+    case CadIconId::SyncCopyPasteFace:
+    case CadIconId::MoveObject:
     case CadIconId::AssyMoveComp: {
         drawIsoBox(p, 13, 18, 7.0, 4.0, 7.5, pal.steelTop, pal.steelLeft, pal.steelRight, thinPen);
         drawArrow(p, QPointF(16, 12), QPointF(16, 3.5), pal.tealCurve, 2.0, 4.5);
         drawArrow(p, QPointF(19, 17), QPointF(28.5, 17), pal.orangeActive, 2.0, 4.5);
         break;
     }
+    case CadIconId::SyncCoplanar:
     case CadIconId::AssyMateTouch: {
         p.setPen(edgePen);
         p.setBrush(pal.steelLeft);
@@ -1454,6 +1536,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(18, 7), QPointF(18, 25));
         break;
     }
+    case CadIconId::SyncCoaxial:
     case CadIconId::AssyMateConcentric: {
         p.setPen(QPen(pal.tealCurve, 2.2));
         p.setBrush(Qt::NoBrush);
@@ -1575,11 +1658,13 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         }
         break;
     }
+    case CadIconId::ColorFace:
     case CadIconId::ViewShadedEdges: {
         drawIsoBox(p, 16, 16.5, 10.0, 5.6, 10.5, pal.steelTop, pal.steelLeft, pal.steelRight,
                    QPen(pal.outline, 1.8));
         break;
     }
+    case CadIconId::WireframeDimmed:
     case CadIconId::ViewWireframe: {
         p.setPen(QPen(pal.tealCurve, 1.5));
         p.setBrush(Qt::NoBrush);
@@ -1624,6 +1709,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.restore();
         break;
     }
+    case CadIconId::InfoWindow:
     case CadIconId::Expressions: {
         p.setPen(Qt::NoPen);
         p.setBrush(darkTheme ? QColor("#0086B3") : QColor("#006487"));
@@ -1648,6 +1734,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawEllipse(QPointF(16, 16), 11.0, 11.0);
         break;
     }
+    case CadIconId::ShowHide:
     case CadIconId::Layers: {
         const std::array<QColor, 3> cols{pal.steelRight, pal.steelLeft, pal.orangeLight};
         for (int i = 0; i < 3; ++i) {
@@ -1776,6 +1863,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawText(QRectF(11.5, 4.5, 15, 15), Qt::AlignCenter, QStringLiteral("1"));
         break;
     }
+    case CadIconId::SmdBendTable:
     case CadIconId::DraftBomTable: {
         p.setPen(edgePen);
         p.setBrush(pal.paperBg);
@@ -1875,13 +1963,13 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_FILE_NEW", "新建部件", "New Part", "创建新的参数化 .ugnx 部件文档 (Ctrl+N)", "Ctrl+N",
             CadIconId::FileNew, true, "文件", "File", "文档", "Document",
             {"new", "新建", "part", "部件", "xj"}, {W::Gateway, W::Modeling}));
-        v.push_back(makeCmd("UG_FILE_OPEN", "打开部件", "Open Part", "打开本地 .ugnx 参数化部件存档 (Ctrl+O)", "Ctrl+O",
+        v.push_back(makeCmd("UG_FILE_OPEN", "打开", "Open Document", "打开本地 .ugnx 参数化部件存档 (Ctrl+O)", "Ctrl+O",
             CadIconId::FileOpen, true, "文件", "File", "文档", "Document",
             {"open", "打开", "load", "ugnx", "dk"}, {W::Gateway, W::Modeling}));
-        v.push_back(makeCmd("UG_FILE_SAVE", "保存部件", "Save Part", "保存完整特征历史、表达式、草图与 PMI 到 .ugnx (Ctrl+S)", "Ctrl+S",
+        v.push_back(makeCmd("UG_FILE_SAVE", "保存工程", "Save Workspace", "保存完整特征历史、表达式、草图与 PMI 到 .ugnx (Ctrl+S)", "Ctrl+S",
             CadIconId::FileSave, true, "文件", "File", "文档", "Document",
             {"save", "保存", "ugnx", "bc"}, {W::Gateway, W::Modeling}));
-        v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "Ctrl+I",
+        v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "",
             CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
             {"import", "step", "stp", "iges", "igs", "导入"}, {W::Gateway, W::Modeling, W::Assemblies}));
         v.push_back(makeCmd("UG_FILE_EXPORT_STEP", "导出 STEP", "Export STEP", "导出精确 AP214/AP242 STEP 实体交换文件 (.step)", "",
@@ -1976,6 +2064,55 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
             CadIconId::SketchDimension, true, "草图", "Sketch", "约束与尺寸", "Constraints",
             {"dimension", "rapid", "快速尺寸", "标注", "cc"}, {W::SketchTask}));
 
+        v.push_back(makeCmd("UG_SKETCH_ELLIPSE", "椭圆", "Ellipse", "依次指定圆心、长轴端点和短轴", "",
+            CadIconId::SketchEllipse, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_ARC_CENTER", "圆心圆弧", "Center-Ends Arc", "指定圆心、起点和终点", "",
+            CadIconId::SketchArc, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_CIRCLE_3PT", "三点圆", "3-Point Circle", "通过三个点绘制圆", "",
+            CadIconId::SketchCircle, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_RECT_3PT", "三点斜矩形", "3-Point Rotated Rectangle", "以三点指定底边方向与矩形高度", "",
+            CadIconId::SketchRect, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_POINT", "草图点", "Sketch Point", "在草图平面放置一个点", "",
+            CadIconId::SketchPoint, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_TOGGLE_REFERENCE", "切换参考构造线", "Convert to/from Reference", "切换所选曲线的实线与参考构造线状态", "J",
+            CadIconId::SketchReference, false, "草图工具", "Sketch Tools", "绘制", "Draw",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_QUICK_EXTEND", "快速延伸", "Quick Extend", "延伸点击的曲线至相邻交点", "",
+            CadIconId::SketchLine, false, "草图工具", "Sketch Tools", "编辑曲线", "Edit Curves",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_MAKE_CORNER", "制作拐角", "Make Corner", "指定两条曲线的保留侧以构造拐角", "",
+            CadIconId::SketchQuickTrim, false, "草图工具", "Sketch Tools", "编辑曲线", "Edit Curves",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_CHAMFER", "草图倒斜角", "Sketch Chamfer", "在两条草图直线之间创建倒角", "",
+            CadIconId::Chamfer, false, "草图工具", "Sketch Tools", "编辑曲线", "Edit Curves",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_PATTERN", "草图阵列", "Pattern Curve", "在线性网格或圆周上复制草图曲线", "",
+            CadIconId::PatternLinear, false, "草图工具", "Sketch Tools", "编辑曲线", "Edit Curves",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_MOVE_CURVE", "移动/旋转草图曲线", "Move/Rotate Curve", "平移或绕指定中心旋转选定曲线", "",
+            CadIconId::MoveObject, false, "草图工具", "Sketch Tools", "编辑曲线", "Edit Curves",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_SLICE", "切面观察 Slice", "Slice Sketch Plane", "沿当前草图平面剖切前景模型", "",
+            CadIconId::ViewSection, false, "草图工具", "Sketch Tools", "草图管理", "Manage Sketch",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_INTERSECTION_CURVE", "相交曲线", "Sketch Intersection Curve", "提取选定或可见实体与草图平面的交线", "",
+            CadIconId::CurveIntersect, false, "草图工具", "Sketch Tools", "草图管理", "Manage Sketch",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_IMPORT_DXF", "导入 DXF 到草图", "Import 2D DXF", "将二维 DXF 图元导入当前草图", "",
+            CadIconId::ExportDxf, false, "草图工具", "Sketch Tools", "草图管理", "Manage Sketch",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_DIAGNOSE_OPEN_ENDS", "开放端点与欠约束诊断", "Find Open Ends & Movable", "显示开放端点并统计可移动曲线", "",
+            CadIconId::SketchConstraint, false, "草图工具", "Sketch Tools", "草图管理", "Manage Sketch",
+            {}, {W::SketchTask}));
+        v.push_back(makeCmd("UG_SKETCH_REATTACH", "重附着草图", "Reattach Sketch", "更换草图支承平面并更新模型历史", "",
+            CadIconId::DatumPlane, false, "草图工具", "Sketch Tools", "草图管理", "Manage Sketch",
+            {}, {W::SketchTask}));
+
         // --- 4. Datums & Parametric Solid Modeling (UG_MODELING_* / UG_DATUM_*) ---
         v.push_back(makeCmd("UG_DATUM_PLANE", "基准平面", "Datum Plane", "按偏置距离、角度或两面中分面创建参数化基准平面", "",
             CadIconId::DatumPlane, false, "主页", "Home", "基本体与草图", "Base & Sketch",
@@ -2061,6 +2198,40 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
             CadIconId::MirrorBody, false, "主页", "Home", "关联复制", "Associative Copy",
             {"mirror", "镜像", "镜像几何体"}, {W::Modeling}));
 
+        v.push_back(makeCmd("UG_MODELING_PATTERN_ALONG_CURVE", "沿曲线阵列", "Pattern Along Curve", "沿空间曲线等距复制特征或实体", "",
+            CadIconId::PatternLinear, false, "高级特征", "Advanced Features", "设计特征", "Design Features",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_TEXT_EMBOSS", "三维文字与刻字", "3D Text & Emboss", "建立立体字、平面浮雕或圆柱面刻字", "",
+            CadIconId::TextEmboss, false, "高级特征", "Advanced Features", "设计特征", "Design Features",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_GROOVE", "轴类退刀槽/卡簧槽", "Shaft Groove", "在轴或孔上切出环形槽", "",
+            CadIconId::ReuseBearing, false, "高级特征", "Advanced Features", "设计特征", "Design Features",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SLOT", "键槽与T型槽", "Slot / Keyway", "切削平键槽、矩形槽、T 型槽或燕尾槽", "",
+            CadIconId::SketchSlot, false, "高级特征", "Advanced Features", "设计特征", "Design Features",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_TRIM_BODY", "修剪体", "Trim Body", "用片体或平面修剪目标实体", "",
+            CadIconId::SurfTrim, false, "高级特征", "Advanced Features", "几何操作", "Geometry",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_DIVIDE_FACE", "分割面", "Divide Face", "用曲线、草图或基准面分割模型表面", "",
+            CadIconId::SplitBody, false, "高级特征", "Advanced Features", "几何操作", "Geometry",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_FACE_BLEND", "面倒圆", "Face Blend", "在两组面之间生成滚珠圆角", "",
+            CadIconId::EdgeBlend, false, "高级特征", "Advanced Features", "几何操作", "Geometry",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_SCALE_BODY", "缩放体/缩水率", "Scale Body", "按统一比例或三个轴向系数缩放实体", "",
+            CadIconId::MoveObject, false, "高级特征", "Advanced Features", "几何操作", "Geometry",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_EXTRACT_GEOMETRY", "抽取几何特征", "Extract Geometry", "关联复制面、相切面链或整个实体", "",
+            CadIconId::SurfOffset, false, "高级特征", "Advanced Features", "几何操作", "Geometry",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_REMOVE_PARAMETERS", "移除参数", "Remove Parameters", "将当前实体固化为无参数导入体", "",
+            CadIconId::Block, false, "高级特征", "Advanced Features", "模型历史", "History",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_MODELING_FEATURE_REPLAY", "特征逐步回放", "Feature Replay", "逐步显示建模历史", "",
+            CadIconId::JournalMacro, false, "高级特征", "Advanced Features", "模型历史", "History",
+            {}, {W::Modeling}));
+
         // --- 5. Synchronous Modeling (ADM: UG_ADM_*) ---
         v.push_back(makeCmd("UG_ADM_MOVE_FACE", "移动面", "Move Face", "同步建模：无需历史树直接平移/旋转选定面并自动延伸邻接拓扑", "",
             CadIconId::SyncMoveFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
@@ -2118,7 +2289,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_SMD_TAB", "突出块", "Tab", "由闭合轮廓按板厚 t 创建钣金基础平板特征", "",
             CadIconId::SmdTab, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
             {"tab", "base", "突出块", "钣金基体"}, {W::SheetMetal, W::Modeling}));
-        v.push_back(makeCmd("UG_SMD_FLANGE", "弯边", "Flange", "在平板直边上按折弯半径、折弯角与止裂槽自动生成折弯边", "",
+        v.push_back(makeCmd("UG_SMD_FLANGE", "弯边", "Flange", "选择基板或一级、二级立壁的直边创建多级 C 形槽或 U 形回边", "",
             CadIconId::SmdFlange, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
             {"flange", "bend", "弯边", "折弯"}, {W::SheetMetal}));
         v.push_back(makeCmd("UG_SMD_CONTOUR_FLANGE", "轮廓弯边", "Contour Flange", "沿开敞多段折线草图按板厚与内折弯半径挤压连续钣金件", "",
@@ -2189,7 +2360,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_TOOLS_LAYERS", "图层设置", "Layer Settings", "管理 NX 1~256 图层可见性、可选性与分类分配 (Ctrl+L)", "Ctrl+L",
             CadIconId::Layers, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"layer", "图层", "图层设置", "隐藏"}, all3D));
-        v.push_back(makeCmd("UG_TOOLS_JOURNAL_RECORD", "录制/回放日志", "Journal Macro", "导出或回放 JSON 自动化建模事务脚本 (Journal)", "",
+        v.push_back(makeCmd("UG_TOOLS_JOURNAL_RECORD", "录制/回放日志", "Journal Macro", "导出或回放 JSON 自动化建模事务脚本 (Journal)", "Alt+F8",
             CadIconId::JournalMacro, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"journal", "macro", "script", "日志", "宏"}, all3D));
 
@@ -2223,7 +2394,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
             {"pmi", "gdt", "fcf", "形位公差", "几何公差", "位置度", "平面度"}, {W::PmiAnalysis, W::Modeling}));
 
         // --- 10. View & Section Controls (UG_VIEW_*) ---
-        v.push_back(makeCmd("UG_VIEW_FIT", "适合窗口", "Fit View", "自动缩放并居中相机以完整显示全部三维几何体或图纸 (F)", "F",
+        v.push_back(makeCmd("UG_VIEW_FIT", "适合窗口", "Fit View", "自动缩放并居中相机以完整显示全部三维几何体或图纸 (Ctrl+F)", "Ctrl+F",
             CadIconId::ViewFit, true, "视图", "View", "视图导航", "Navigation",
             {"fit", "zoom", "适合窗口", "全屏居中"}, allWbs));
         v.push_back(makeCmd("UG_VIEW_SNAP_ORTHO", "捕捉正交视图", "Snap Orthographic", "将当前相机姿态自动对齐至最近的标准正交平面视图 (F8)", "F8",
@@ -2280,6 +2451,244 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
             CadIconId::DraftBomTable, true, "制图", "Drafting", "表格与注释", "Tables & Notes",
             {"bom", "parts list", "明细表", "明细栏", "物料清单"}, {W::Drafting}));
 
+        v.push_back(makeCmd("UG_ADM_REPLACE_FACE", "替换面", "Replace Face", "用参考平面或自由曲面替换选定面", "",
+            CadIconId::SyncReplaceFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_MAKE_COPLANAR", "设为共面", "Make Coplanar", "移动面至固定目标平面", "",
+            CadIconId::SyncCoplanar, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_MAKE_COAXIAL", "设为同轴", "Make Coaxial", "对齐孔或轴的中心线", "",
+            CadIconId::SyncCoaxial, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RELATION_OTHER", "平行/垂直/相切/对称", "Geometric Face Relations", "在两个面之间建立几何关系", "",
+            CadIconId::SyncRelation, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_LINEAR_DIM", "同步线性尺寸", "Synchronous Linear Dimension", "测量固定面与移动面的距离并驱动移动面", "",
+            CadIconId::SyncLinearDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_ANGULAR_DIM", "同步角度尺寸", "Synchronous Angular Dimension", "通过目标夹角驱动移动面", "",
+            CadIconId::SyncAngularDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RADIAL_DIM", "同步径向/直径尺寸", "Synchronous Radial Dimension", "通过目标半径或直径驱动圆柱面", "",
+            CadIconId::SyncRadialDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_COPY_PASTE_FACE", "复制粘贴面", "Copy & Paste Face", "平移或旋转复制孔、凹槽或凸台", "",
+            CadIconId::SyncCopyPasteFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_MIRROR_FACE", "镜像面", "Mirror Face", "跨平面镜像选定特征面", "",
+            CadIconId::SyncMirrorFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_PATTERN_FACE", "阵列面", "Pattern Face", "线性或圆周阵列选定特征面", "",
+            CadIconId::SyncPatternFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RESIZE_CHAMFER", "调整倒斜角大小", "Resize Chamfer", "输入新的倒斜角距离", "",
+            CadIconId::SyncResizeChamfer, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_RADIATE_FACE", "辐射面", "Radiate Face", "相对指定轴径向移动选定面", "",
+            CadIconId::SyncRadiateFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_ADM_OPTIMIZE_FACE", "优化与简化面", "Optimize Face", "合并冗余拓扑并简化实体", "",
+            CadIconId::SyncOptimizeBody, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
+            {}, {W::Modeling}));
+        v.push_back(makeCmd("UG_CURVE_LINE_ARC", "空间直线与圆弧", "3D Line / Arc / Circle / Point Set", "指定空间点构造直线、圆弧、圆或等弧长点集", "",
+            CadIconId::CurveLineArc, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_PROJECT", "投影曲线", "Project 3D Curve", "沿指定方向将曲线投影到曲面", "",
+            CadIconId::CurveProject, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_COMBINED_PROJ", "组合投影曲线", "Combined Projection", "求两条曲线沿各自方向投影后的交线", "",
+            CadIconId::CurveCombinedProj, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_WRAP_UNWRAP", "缠绕/展开曲线", "Wrap / Unwrap Curve", "在平面与圆柱面之间映射曲线", "",
+            CadIconId::CurveWrap, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_LAW", "规律方程曲线", "Law Curve x(t),y(t),z(t)", "按参数方程或预设生成规律曲线", "",
+            CadIconId::CurveLaw, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_CURVE_COMPOSITE", "复合连接曲线", "Composite / Isoparametric Curve", "连接曲线或提取曲面的等参数曲线", "",
+            CadIconId::CurveComposite, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_BOUNDED_PLANE", "有界平面", "Bounded Plane", "从闭合平面轮廓生成片体", "",
+            CadIconId::SurfBoundedPlane, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_THROUGH_CURVE_MESH", "通过曲线网格", "Through Curve Mesh", "从主曲线串 U 和交叉曲线串 V 构建曲面", "",
+            CadIconId::SurfCurveMesh, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_EXTEND", "延伸片体", "Extend Sheet", "延伸所选片体边界", "",
+            CadIconId::SurfExtend, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_UNTRIM", "取消修剪", "Untrim Sheet", "恢复底层曲面的自然边界", "",
+            CadIconId::SurfUntrim, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_UNSEW", "取消缝合", "Unsew", "将选定面分离成片体", "",
+            CadIconId::SurfUnsew, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_BRIDGE", "桥接曲面", "Bridge Surface", "在两片体边界间建立相切过渡", "",
+            CadIconId::SurfBridge, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_SWEPT_GUIDES", "双轨扫掠曲面", "Multi-Guide Swept", "沿导轨扫掠截面曲线", "",
+            CadIconId::SurfSweptGuides, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SURF_POLE_EDIT", "X-Form 极点塑形", "NURBS Pole Editing", "拖动三维控制笼的极点以调整曲面", "",
+            CadIconId::SurfPoleEdit, false, "曲线与曲面", "Curves & Surfaces", "曲面编辑", "Surface Edit",
+            {}, {W::Modeling, W::ShapeStudio}));
+        v.push_back(makeCmd("UG_SMD_PREFERENCES", "钣金首选项", "Sheet Metal Preferences", "调整厚度、折弯半径、K 因子与止裂槽", "",
+            CadIconId::SmdPreferences, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_JOG", "二次折弯台阶", "Jog", "在选定棱边上创建两个反向折弯", "",
+            CadIconId::SmdJog, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_SKETCH_BEND", "草图折弯线", "Sketched Bend", "沿指定的 UV 直线折弯", "",
+            CadIconId::SmdSketchBend, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_CLOSED_CORNER", "闭合与断裂拐角", "Closed & Break Corner", "闭合相邻弯边或设置拐角半径", "",
+            CadIconId::SmdClosedCorner, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_CONVERT_SOLID", "实体转钣金+撕边", "Convert to Sheet Metal", "指定基准面与撕边生成可展开钣金", "",
+            CadIconId::SmdConvertSolid, false, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_BEND_TABLE", "折弯工序表与回放", "Bend Sequence Table", "查看各道折弯参数并逐步回放", "",
+            CadIconId::SmdBendTable, false, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {}, {W::SheetMetal}));
+        v.push_back(makeCmd("UG_SMD_EXPORT_LASER_DXF", "导出 1:1 激光展开 DXF", "Export Laser Flat DXF", "直接导出毫米原尺寸激光下料展开图", "",
+            CadIconId::SmdLaserDxf, true, "钣金", "Sheet Metal", "展开与冲压", "Unbend & Punch",
+            {}, {W::SheetMetal}));
+
+        v.push_back(makeCmd("UG_ASSY_MAKE_WORK_PART", "设为工作部件 / 返回总成", "Make Work Part / Return", "原位编辑所选零件，再次执行返回总成", "",
+            CadIconId::AssyWorkPart, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_ASSY_RETURN_PARENT", "返回总成装配", "Return to Assembly", "结束原位编辑并更新 WAVE 几何链接", "",
+            CadIconId::AppAssembly, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies, W::Modeling}));
+        v.push_back(makeCmd("UG_ASSY_NEW_SUBASSEMBLY", "新建子装配", "Create Sub-Assembly", "在装配层级中新建组件分组", "",
+            CadIconId::AssySubAssembly, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_PATTERN_COMPONENT", "组件阵列", "Pattern Component", "沿直线、圆周或宿主孔位复制组件", "",
+            CadIconId::PatternLinear, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MIRROR_COMPONENT", "镜像装配组件", "Mirror Component", "关于指定平面镜像组件实例", "",
+            CadIconId::MirrorBody, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_REPLACE_COMPONENT", "替换组件", "Replace Component", "替换实例的零件并保留现有装配配合", "",
+            CadIconId::AssyAddComp, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_WAVE_LINKER", "WAVE 几何链接器", "WAVE Geometry Linker", "关联源组件几何到目标零件", "",
+            CadIconId::CurveComposite, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_CUT", "装配切除", "Assembly Cut", "用同一孔或型腔切除所选组件", "",
+            CadIconId::BoolSubtract, false, "装配", "Assemblies", "组件设计", "Component Design",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_EDIT_EXPLOSION", "手动编辑爆炸步", "Edit Explosion Step", "设置组件的 X、Y、Z 爆炸位移", "",
+            CadIconId::AssyExplode, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_SHOW_DOF", "显示自由度", "Show Degrees of Freedom", "分析剩余平移和转动自由度", "",
+            CadIconId::AssyMoveComp, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_ARRANGEMENTS", "装配布置方案", "Arrangements", "保存或恢复具有名称的装配位置与状态", "",
+            CadIconId::Layers, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_ASSY_MOTION_PREVIEW", "机构运动与齿轮啮合预览", "Kinematic Motion / Gear Coupler", "按角度步进驱动组件并实时检查干涉", "",
+            CadIconId::ReuseGear, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
+            {}, {W::Assemblies}));
+        v.push_back(makeCmd("UG_DRAFT_HALF_SECTION", "半剖视图", "Half Section View", "放置半剖投影视图", "",
+            CadIconId::DraftSectionView, false, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_BREAKOUT_SECTION", "局部剖视图", "Break-Out Section", "放置局部剖切视图", "",
+            CadIconId::DraftDetailView, false, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_BROKEN_VIEW", "长轴断裂视图", "Broken View", "缩短长轴视图并显示断裂线", "",
+            CadIconId::DraftBaseView, false, "制图", "Drafting", "图纸与视图", "Sheet & Views",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_ANGULAR_DIM", "角度尺寸", "Angular Dimension", "标注两方向之间的夹角", "",
+            CadIconId::SyncAngularDim, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_CHAMFER_DIM", "倒角 C 标注", "Chamfer Dimension", "标注倒角尺寸", "",
+            CadIconId::Chamfer, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_ORDINATE_DIM", "坐标尺寸", "Ordinate Dimension", "自基准标注坐标尺寸", "",
+            CadIconId::DraftSmartDim, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_HOLE_CALLOUT", "孔与螺纹标注", "Hole & Thread Callout", "关联孔特征生成孔或螺纹引出标注", "",
+            CadIconId::Thread, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_DATUM_SYMBOL", "基准符号 [A]", "Datum Feature Symbol", "放置带字母框的基准三角符号", "",
+            CadIconId::DraftGdt, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_WELD_SYMBOL", "国标焊接符号", "Weld Symbol GB/T 324", "放置 GB/T 324 焊接引出符号", "",
+            CadIconId::DraftRoughness, false, "制图", "Drafting", "尺寸与公差", "Dimensions & GD&T",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_EDIT_TITLEBLOCK", "编辑标题栏与技术要求", "Edit Title Block", "编辑当前图纸页标题栏和技术要求", "",
+            CadIconId::DraftNewSheet, false, "制图", "Drafting", "表格与注释", "Tables & Notes",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_EXPORT_BOM_CSV", "导出 BOM 清单 CSV", "Export BOM CSV", "将当前图纸的明细栏导出为 CSV", "",
+            CadIconId::DraftBomTable, false, "制图", "Drafting", "表格与注释", "Tables & Notes",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_DRAFT_EXPORT_MULTIPDF", "批量导出多页 PDF", "Export Multi-Sheet PDF", "按图纸页顺序输出一份多页 PDF", "",
+            CadIconId::ExportPdf, false, "制图", "Drafting", "表格与注释", "Tables & Notes",
+            {}, {W::Drafting}));
+        v.push_back(makeCmd("UG_ANALYZE_SECTION_INERTIA", "截面惯性特性", "Section Inertia", "计算截面形心、主惯性矩、截面模量与回转半径", "",
+            CadIconId::AnalyzeSection, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {}, all3D));
+        v.push_back(makeCmd("UG_ANALYZE_EXAMINE_GEOMETRY", "检查几何体", "Examine Geometry", "定位自由边、细小面和无效拓扑", "",
+            CadIconId::AssyInterference, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {}, all3D));
+        v.push_back(makeCmd("UG_ANALYZE_MIN_RADIUS", "最小曲率半径检测", "Minimum Radius CNC Check", "测量最小凹面半径及最大安全刀具直径", "",
+            CadIconId::AnalyzeCurvature, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
+            {}, all3D));
+
+        auto classic = [&](const char* id, const char* zh, const char* en, const char* shortcut, CadIconId icon) {
+            auto cmd = makeCmd(id, zh, en, zh, shortcut, icon, false, "", "", "", "", {}, allWbs);
+            cmd.showInRibbon = false;
+            v.push_back(std::move(cmd));
+        };
+        classic("UG_FILE_SAVE_AS", "另存为", "Save Workspace As", "Ctrl+Shift+A", CadIconId::FileSave);
+        classic("UG_FILE_IMPORT_STL", "导入 STL/OBJ", "Import STL or OBJ", "", CadIconId::ImportMesh);
+        classic("UG_EDIT_DELETE", "删除对象", "Delete Object", "Ctrl+D", CadIconId::SyncDeleteFace);
+        classic("UG_EDIT_MOVE_OBJECT", "移动对象", "Move Object", "Ctrl+T", CadIconId::MoveObject);
+        classic("UG_EDIT_OBJECT_DISPLAY", "编辑对象显示", "Edit Object Display", "Ctrl+J", CadIconId::ColorFace);
+        classic("UG_EDIT_MD_SHOWHIDE_ALL", "显示和隐藏", "Show and Hide by Type", "Ctrl+W", CadIconId::ShowHide);
+        classic("UG_EDIT_BLANK_SELECTED", "隐藏所选", "Hide Selected", "Ctrl+B", CadIconId::ShowHide);
+        classic("UG_EDIT_UNBLANK_SELECTED", "显示所选", "Show Selected", "Ctrl+Shift+K", CadIconId::ShowHide);
+        classic("UG_EDIT_REVERSE_BLANK_ALL", "反转显隐", "Invert Visibility", "Ctrl+Shift+B", CadIconId::ShowHide);
+        classic("UG_EDIT_UNBLANK_ALL_OF_PART", "显示全部", "Show All", "Ctrl+Shift+U", CadIconId::ShowHide);
+        classic("UG_SEL_SELECT_ALL", "全选实体", "Select All Bodies", "Ctrl+A", CadIconId::Block);
+        classic("UG_SEL_FACE_PRIORITY", "面选择优先", "Face Priority", "Shift+G", CadIconId::ColorFace);
+        classic("UG_SEL_EDGE_PRIORITY", "边选择优先", "Edge Priority", "Shift+E", CadIconId::ViewWireframe);
+        classic("UG_SEL_BODY_PRIORITY", "体选择优先", "Body Priority", "Shift+B", CadIconId::Block);
+        classic("UG_SEL_FEATURE_PRIORITY", "特征选择优先", "Feature Priority", "Shift+F", CadIconId::Extrude);
+        classic("UG_SEL_COMPONENT_PRIORITY", "组件选择优先", "Component Priority", "Shift+C", CadIconId::AssyAddComp);
+        classic("UG_TOOLS_REPEAT_LAST_COMMAND", "重复上一命令", "Repeat Last Command", "F4", CadIconId::Redo);
+        classic("UG_WCS_DISPLAY", "显示/隐藏 WCS", "Display WCS", "W", CadIconId::WcsTriad);
+        classic("UG_WCS_DYNAMICS", "动态手柄操作 WCS", "WCS Dynamics", "", CadIconId::WcsTriad);
+        classic("UG_WCS_ORIENT", "对齐 WCS 到所选面/点", "Orient WCS to Geometry", "", CadIconId::WcsTriad);
+        classic("UG_WCS_SAVE_CSYS", "将当前 WCS 保存为基准坐标系", "Save WCS as Datum CSYS", "", CadIconId::DatumCsys);
+        classic("UG_INFO_OBJECT", "对象信息", "Object Information", "Ctrl+I", CadIconId::InfoWindow);
+        classic("UG_INFO_HISTORY", "特征树与表达式完整报表", "Feature and Expression Report", "Ctrl+Shift+S", CadIconId::InfoWindow);
+        classic("UG_PREFERENCES_USER_INTERFACE", "首选项设置", "User Interface Preferences", "Ctrl+2", CadIconId::Preferences);
+        classic("UG_PREFERENCES_VISUALIZATION", "背景与可视化首选项", "Visualization Preferences", "Ctrl+Shift+V", CadIconId::Preferences);
+        classic("UG_VIEW_TRIMETRIC", "正三轴测", "Trimetric View", "Home", CadIconId::ViewFit);
+        classic("UG_VIEW_ISOMETRIC", "等轴测", "Isometric View", "End", CadIconId::ViewFit);
+        classic("UG_VIEW_TOP", "俯视图", "Top View", "Ctrl+Alt+T", CadIconId::ViewFit);
+        classic("UG_VIEW_FRONT", "前视图", "Front View", "Ctrl+Alt+F", CadIconId::ViewFit);
+        classic("UG_VIEW_RIGHT", "右视图", "Right View", "Ctrl+Alt+R", CadIconId::ViewFit);
+        classic("UG_VIEW_LEFT", "左视图", "Left View", "Ctrl+Alt+L", CadIconId::ViewFit);
+        classic("UG_VIEW_BOTTOM", "仰视图", "Bottom View", "", CadIconId::ViewFit);
+        classic("UG_VIEW_BACK", "后视图", "Back View", "", CadIconId::ViewFit);
+        classic("UG_VIEW_SET_TO_WCS", "对齐视图到 WCS", "Orient View to WCS", "Alt+Home", CadIconId::WcsTriad);
+        classic("UG_VIEW_WIREFRAME_DIMMED", "淡化隐藏线框", "Dimmed Hidden Wireframe", "", CadIconId::WireframeDimmed);
+        classic("UG_VIEW_SHADED_ONLY", "艺术外观", "Shaded Only", "", CadIconId::ViewShadedEdges);
+        classic("UG_VIEW_PROJECTION", "透视/平行正交投影切换", "Toggle Projection", "", CadIconId::ViewFit);
+        classic("UG_VIEW_HIGH_QUALITY_IMAGE", "导出高清渲染图", "Export High Resolution Image", "Ctrl+Shift+H", CadIconId::ExportPdf);
+        classic("UG_WINDOW_NEXT_TAB", "下一个文档标签页", "Next Document", "Ctrl+Tab", CadIconId::AppGateway);
+        classic("UG_HELP_SHORTCUTS", "NX 鼠标手势与快捷键速查", "Mouse and Keyboard Reference", "F1", CadIconId::InfoWindow);
+        classic("UG_REUSE_CSINK_SCREW", "沉头螺钉", "Countersunk Screw", "", CadIconId::ReuseBolt);
+        classic("UG_REUSE_FLAT_WASHER", "平垫圈", "Flat Washer", "", CadIconId::ReuseNut);
+        classic("UG_REUSE_SPRING_WASHER", "弹簧垫圈", "Spring Washer", "", CadIconId::ReuseNut);
+        classic("UG_REUSE_CYL_PIN", "圆柱销", "Dowel Pin", "", CadIconId::ReuseBolt);
+        classic("UG_REUSE_FLAT_KEY", "平键", "Parallel Key", "", CadIconId::Block);
+        classic("UG_REUSE_RETAINING_RING", "卡簧", "Retaining Ring", "", CadIconId::ReuseBearing);
+        classic("UG_REUSE_STRUCTURAL_BEAM", "型材", "Structural Beam", "", CadIconId::Extrude);
+
         return v;
     }();
     return kCommands;
@@ -2295,12 +2704,20 @@ const CommandDef* CommandRegistry::findById(const QString& id) {
     return nullptr;
 }
 
+std::vector<const CommandDef*> CommandRegistry::commandsWithPrefix(const QString& prefix) {
+    std::vector<const CommandDef*> result;
+    for (const auto& cmd : allCommands())
+        if (cmd.id.startsWith(prefix)) result.push_back(&cmd);
+    return result;
+}
+
 std::vector<const CommandDef*> CommandRegistry::commandsForWorkbench(AppWorkbench wb) {
     std::vector<const CommandDef*> out;
     const auto& cmds = allCommands();
     out.reserve(cmds.size());
 
     for (const auto& cmd : cmds) {
+        if (!cmd.showInRibbon) continue;
         if (cmd.workbenches.empty()) {
             if (wb != AppWorkbench::Gateway && wb != AppWorkbench::Drafting) {
                 out.push_back(&cmd);

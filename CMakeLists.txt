@@ -3,7 +3,7 @@ if(POLICY CMP0219)
     cmake_policy(SET CMP0219 NEW)
 endif()
 
-project(ug_nx_studio VERSION 3.0.0 LANGUAGES CXX)
+project(ug_nx_studio VERSION 4.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,9 +45,11 @@ endforeach()
 add_library(ugnx_engine STATIC
     src/core/core_math_and_expressions.cpp
     src/core/standards_db.cpp
+    src/core/workspace_archive.cpp
     src/kernel/brep_and_tessellator.cpp
     src/kernel/modeling_ops.cpp
     src/kernel/sync_and_surface_ops.cpp
+    src/kernel/sync_ops_ext.cpp
     src/kernel/sheet_metal_ops.cpp
     src/kernel/analysis_and_exchange.cpp
     src/sketch/sketch_entities_and_solver.cpp
