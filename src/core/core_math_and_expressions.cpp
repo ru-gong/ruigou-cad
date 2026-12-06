@@ -536,6 +536,7 @@ const std::vector<EngineeringMaterial>& MaterialLibrary::builtinMaterials() {
         {"plastic_abs", "ABS 工程塑料", "ABS Polymer", "工程塑料", 1050.0, 2.3, 0.35, 42.0, ColorRgba::fromRgb8(232, 234, 236), 0.10f, 0.45f},
         {"plastic_pc", "PC 聚碳酸酯", "Polycarbonate", "工程塑料", 1200.0, 2.4, 0.37, 62.0, ColorRgba::fromRgb8(190, 216, 238, 220), 0.08f, 0.16f},
         {"plastic_pom", "POM 聚甲醛 (赛钢)", "Acetal Delrin POM", "工程塑料", 1410.0, 3.1, 0.35, 68.0, ColorRgba::fromRgb8(240, 238, 228), 0.12f, 0.35f},
+        {"plastic_peek", "PEEK 聚醚醚酮特种塑料", "PEEK High-Temp Polymer", "工程塑料", 1320.0, 3.6, 0.38, 100.0, ColorRgba::fromRgb8(218, 206, 184), 0.14f, 0.30f},
     };
     return kMats;
 }

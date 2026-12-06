@@ -2,25 +2,34 @@
 
 #include <QAction>
 #include <QCursor>
+#include <QEvent>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QGenericMatrix>
 #include <QInputDialog>
 #include <QKeyEvent>
+#include <QLineF>
 #include <QLinearGradient>
 #include <QMatrix4x4>
 #include <QMenu>
+#include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QSignalBlocker>
 #include <QSurfaceFormat>
+#include <QVariant>
 #include <QVector3D>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <unordered_map>
 
 namespace ugnx::ui {
 
@@ -126,6 +135,351 @@ double distanceVec2ToSegment(const Vec2& p, const Vec2& a, const Vec2& b) {
     const double t = std::clamp((p - a).dot(ab) / lenSq, 0.0, 1.0);
     return (p - (a + ab * t)).length();
 }
+
+bool segmentIntersectsRect2D(const QPointF& a, const QPointF& b, const QRectF& r) {
+    if (r.contains(a) || r.contains(b)) {
+        return true;
+    }
+    const QLineF seg(a, b);
+    const std::array<QLineF, 4> borders{{
+        QLineF(r.topLeft(), r.topRight()),
+        QLineF(r.topRight(), r.bottomRight()),
+        QLineF(r.bottomRight(), r.bottomLeft()),
+        QLineF(r.bottomLeft(), r.topLeft()),
+    }};
+    for (const QLineF& bd : borders) {
+        if (seg.intersects(bd, nullptr) == QLineF::BoundedIntersection) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sameTopoRefIdentity(const TopoRef& a, const TopoRef& b) {
+    return a.componentInstanceTag == b.componentInstanceTag &&
+           a.sceneBodyTag == b.sceneBodyTag &&
+           a.bodyFeatureTag == b.bodyFeatureTag &&
+           a.kind == b.kind &&
+           a.transientIndex == b.transientIndex;
+}
+
+bool refMatchesBodyOwner(const TopoRef& r, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag) {
+    if (compInstTag != kNullTag) {
+        if (r.componentInstanceTag != kNullTag) {
+            if (r.componentInstanceTag != compInstTag) return false;
+        } else if (r.bodyFeatureTag != kNullTag && r.bodyFeatureTag != compInstTag) {
+            return false;
+        }
+        if (r.sceneBodyTag != kNullTag && bodyTag != kNullTag && r.sceneBodyTag != bodyTag) {
+            return false;
+        }
+        return true;
+    }
+    if (r.componentInstanceTag != kNullTag) {
+        return false;
+    }
+    if (r.sceneBodyTag != kNullTag && bodyTag != kNullTag) {
+        return r.sceneBodyTag == bodyTag;
+    }
+    if (r.bodyFeatureTag == kNullTag) {
+        return true;
+    }
+    return (r.bodyFeatureTag == bodyTag) || (r.bodyFeatureTag == featTag);
+}
+
+bool hoverMatchesBodyOwner(const PickHit& h, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag) {
+    if (compInstTag != kNullTag) {
+        if (h.componentInstanceTag != compInstTag) return false;
+        return (h.objectTag == bodyTag) || (h.objectTag == featTag) || (h.objectTag == compInstTag);
+    }
+    if (h.componentInstanceTag != kNullTag) {
+        return false;
+    }
+    return (h.objectTag == bodyTag) || (h.objectTag == featTag);
+}
+
+Vec3 componentLocalCenter(const AssemblyComponent& comp) {
+    if (!comp.part) return Vec3{0.0, 0.0, 0.0};
+    BoundingBox3D box;
+    for (const auto& b : comp.part->activeBodies()) {
+        if (b.mesh.bounds.valid()) {
+            box.expand(b.mesh.bounds);
+        }
+    }
+    return box.valid() ? box.center() : Vec3{0.0, 0.0, 0.0};
+}
+
+Vec3 componentWorldCenter(const AssemblyDocument& doc, const AssemblyComponent& comp) {
+    const RigidTransform xf = doc.effectiveTransform(comp);
+    return xf.applyPoint(componentLocalCenter(comp));
+}
+
+void hashCombineU64(std::uint64_t& seed, std::uint64_t val) noexcept {
+    seed ^= val + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+}
+
+void hashCombineDouble(std::uint64_t& seed, double v) noexcept {
+    const auto q = static_cast<std::int64_t>(std::llround(v * 1000.0));
+    hashCombineU64(seed, static_cast<std::uint64_t>(q));
+}
+
+std::uint64_t computeSectionSceneSignature(
+    const PartDocument* partDoc,
+    const AssemblyDocument* assyDoc,
+    const CoordinateSystem& secPlane) {
+    std::uint64_t h = 1469598103934665603ULL;
+    hashCombineDouble(h, secPlane.origin.x);
+    hashCombineDouble(h, secPlane.origin.y);
+    hashCombineDouble(h, secPlane.origin.z);
+    hashCombineDouble(h, secPlane.zAxis.x);
+    hashCombineDouble(h, secPlane.zAxis.y);
+    hashCombineDouble(h, secPlane.zAxis.z);
+
+    if (assyDoc != nullptr) {
+        hashCombineU64(h, 0xA551ULL);
+        hashCombineU64(h, assyDoc->isExplodedViewActive() ? 1ULL : 0ULL);
+        for (const auto& comp : assyDoc->components()) {
+            if (!comp.visible || !comp.part) continue;
+            hashCombineU64(h, comp.instanceTag);
+            const RigidTransform xf = assyDoc->effectiveTransform(comp);
+            for (double r : xf.rot) hashCombineDouble(h, r);
+            hashCombineDouble(h, xf.trans.x);
+            hashCombineDouble(h, xf.trans.y);
+            hashCombineDouble(h, xf.trans.z);
+            for (const auto& b : comp.part->activeBodies()) {
+                if (b.isCurve || b.isSheet) continue;
+                const bool vis = comp.part->layers().isObjectVisible(b.bodyTag) ||
+                                 comp.part->layers().isObjectVisible(b.ownerFeatureTag);
+                if (!vis) continue;
+                hashCombineU64(h, b.bodyTag);
+                hashCombineU64(h, b.mesh.vertices.size());
+                hashCombineU64(h, b.mesh.indices.size());
+                hashCombineDouble(h, b.mesh.bounds.minPt.x);
+                hashCombineDouble(h, b.mesh.bounds.maxPt.x);
+                hashCombineDouble(h, b.mesh.bounds.maxPt.z);
+            }
+        }
+    } else if (partDoc != nullptr) {
+        hashCombineU64(h, 0xFA27ULL);
+        for (const auto& b : partDoc->activeBodies()) {
+            if (b.isCurve || b.isSheet) continue;
+            const bool vis = partDoc->layers().isObjectVisible(b.bodyTag) ||
+                             partDoc->layers().isObjectVisible(b.ownerFeatureTag);
+            if (!vis) continue;
+            hashCombineU64(h, b.bodyTag);
+            hashCombineU64(h, b.mesh.vertices.size());
+            hashCombineU64(h, b.mesh.indices.size());
+            hashCombineDouble(h, b.mesh.bounds.minPt.x);
+            hashCombineDouble(h, b.mesh.bounds.minPt.y);
+            hashCombineDouble(h, b.mesh.bounds.minPt.z);
+            hashCombineDouble(h, b.mesh.bounds.maxPt.x);
+            hashCombineDouble(h, b.mesh.bounds.maxPt.y);
+            hashCombineDouble(h, b.mesh.bounds.maxPt.z);
+        }
+    }
+    return h;
+}
+
+std::unordered_map<const Viewport3D*, std::uint64_t>& sectionSignatureMap() {
+    static std::unordered_map<const Viewport3D*, std::uint64_t> sMap;
+    return sMap;
+}
+
+// Ensures every section cap mesh has 45-degree cross-section hatch polylines if none were pre-populated
+void ensureSectionCapHatchLines(RenderMesh& cap, const CoordinateSystem& plane) {
+    if (cap.vertices.empty() || cap.indices.size() < 3) return;
+
+    bool hasExplicitHatch = false;
+    const Vec3 diag45 = (plane.xAxis + plane.yAxis).normalized();
+    int diag2PtCount = 0;
+    for (const auto& ep : cap.edges) {
+        if (!ep.isSharpOrBoundary || ep.isSeam || ep.edgeIndex <= 0) {
+            hasExplicitHatch = true;
+            break;
+        }
+        if (ep.points.size() == 2) {
+            const Vec3 d = (ep.points[1] - ep.points[0]).normalized();
+            if (std::abs(d.dot(diag45)) > 0.998) {
+                ++diag2PtCount;
+            }
+        }
+    }
+    if (hasExplicitHatch || diag2PtCount >= 3) {
+        return;
+    }
+
+    double minS = 1e30, maxS = -1e30;
+    for (const auto& v : cap.vertices) {
+        const Vec2 uv = plane.projectToUV(Vec3{v.px, v.py, v.pz});
+        const double s = (uv.x - uv.y) * 0.7071067811865475;
+        minS = std::min(minS, s);
+        maxS = std::max(maxS, s);
+    }
+    if (!(minS < maxS)) return;
+
+    const double span = maxS - minS;
+    const double pitch = std::clamp(span / 18.0, 2.5, 10.0);
+    const double startS = std::ceil(minS / pitch) * pitch;
+
+    for (double sVal = startS; sVal < maxS - 1e-4; sVal += pitch) {
+        std::vector<double> tCrossings;
+        for (std::size_t ti = 0; ti + 2 < cap.indices.size(); ti += 3) {
+            const auto& v0 = cap.vertices[cap.indices[ti]];
+            const auto& v1 = cap.vertices[cap.indices[ti + 1]];
+            const auto& v2 = cap.vertices[cap.indices[ti + 2]];
+            const std::array<Vec2, 3> uv{{
+                plane.projectToUV(Vec3{v0.px, v0.py, v0.pz}),
+                plane.projectToUV(Vec3{v1.px, v1.py, v1.pz}),
+                plane.projectToUV(Vec3{v2.px, v2.py, v2.pz}),
+            }};
+            std::array<double, 3> sv{{
+                (uv[0].x - uv[0].y) * 0.7071067811865475 - sVal,
+                (uv[1].x - uv[1].y) * 0.7071067811865475 - sVal,
+                (uv[2].x - uv[2].y) * 0.7071067811865475 - sVal,
+            }};
+            std::array<double, 3> tv{{
+                (uv[0].x + uv[0].y) * 0.7071067811865475,
+                (uv[1].x + uv[1].y) * 0.7071067811865475,
+                (uv[2].x + uv[2].y) * 0.7071067811865475,
+            }};
+
+            double hits[3];
+            int hitCount = 0;
+            for (int e = 0; e < 3; ++e) {
+                const int nxt = (e + 1) % 3;
+                const double sA = sv[e];
+                const double sB = sv[nxt];
+                if ((sA < 0.0 && sB >= 0.0) || (sB < 0.0 && sA >= 0.0)) {
+                    const double denom = sB - sA;
+                    if (std::abs(denom) > 1e-12) {
+                        const double frac = -sA / denom;
+                        if (hitCount < 3) {
+                            hits[hitCount++] = tv[e] + frac * (tv[nxt] - tv[e]);
+                        }
+                    }
+                }
+            }
+            if (hitCount >= 2) {
+                tCrossings.push_back(std::min(hits[0], hits[1]));
+                tCrossings.push_back(std::max(hits[0], hits[1]));
+            }
+        }
+        if (tCrossings.size() < 2) continue;
+
+        // Merge overlapping collinear intervals from adjacent triangles on this scanline
+        std::vector<std::pair<double, double>> intervals;
+        intervals.reserve(tCrossings.size() / 2);
+        for (std::size_t i = 0; i + 1 < tCrossings.size(); i += 2) {
+            if (tCrossings[i + 1] - tCrossings[i] > 1e-4) {
+                intervals.emplace_back(tCrossings[i], tCrossings[i + 1]);
+            }
+        }
+        if (intervals.empty()) continue;
+        std::sort(intervals.begin(), intervals.end());
+
+        std::vector<std::pair<double, double>> merged;
+        merged.push_back(intervals.front());
+        for (std::size_t i = 1; i < intervals.size(); ++i) {
+            if (intervals[i].first <= merged.back().second + 0.05) {
+                merged.back().second = std::max(merged.back().second, intervals[i].second);
+            } else {
+                merged.push_back(intervals[i]);
+            }
+        }
+
+        for (const auto& [t0, t1] : merged) {
+            if (t1 - t0 < 0.2) continue;
+            const Vec2 uv0{(t0 + sVal) * 0.7071067811865475, (t0 - sVal) * 0.7071067811865475};
+            const Vec2 uv1{(t1 + sVal) * 0.7071067811865475, (t1 - sVal) * 0.7071067811865475};
+            EdgePolyline hp;
+            hp.edgeIndex = 0;
+            hp.isSharpOrBoundary = false;
+            hp.isSeam = false;
+            hp.points = {plane.toWorld(uv0), plane.toWorld(uv1)};
+            cap.edges.push_back(std::move(hp));
+        }
+    }
+}
+
+// Event filter handling Tab switching, Return commit, Escape cancel, and direct numeric entry for Sketch Dynamic Input
+class SketchDynamicInputFilter final : public QObject {
+public:
+    SketchDynamicInputFilter(
+        Viewport3D* viewport,
+        QLineEdit* input1,
+        QLineEdit* input2,
+        std::function<bool()> onCommit,
+        std::function<void()> onCancel)
+        : QObject(viewport),
+          viewport_(viewport),
+          input1_(input1),
+          input2_(input2),
+          onCommit_(std::move(onCommit)),
+          onCancel_(std::move(onCancel)) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() != QEvent::KeyPress || !input1_ || !input1_->isVisible()) {
+            return QObject::eventFilter(watched, event);
+        }
+
+        auto* ke = static_cast<QKeyEvent*>(event);
+        const int key = ke->key();
+
+        if (key == Qt::Key_Tab || key == Qt::Key_Backtab) {
+            if (input2_ && input2_->isVisible()) {
+                if (input1_->hasFocus()) {
+                    input2_->setFocus();
+                    input2_->selectAll();
+                } else {
+                    input1_->setFocus();
+                    input1_->selectAll();
+                }
+            } else {
+                input1_->setFocus();
+                input1_->selectAll();
+            }
+            return true;
+        }
+
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+            if (onCommit_ && onCommit_()) {
+                return true;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+        if (key == Qt::Key_Escape && (watched == input1_ || watched == input2_)) {
+            if (onCancel_) {
+                onCancel_();
+            }
+            return true;
+        }
+
+        if (watched == viewport_ && !(ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+            const QString txt = ke->text();
+            if (txt.size() == 1) {
+                const QChar ch = txt[0];
+                if (ch.isDigit() || ch == QLatin1Char('-') || ch == QLatin1Char('.')) {
+                    input1_->setFocus();
+                    input1_->setProperty("userEdited", true);
+                    input1_->setText(txt);
+                    input1_->setCursorPosition(1);
+                    return true;
+                }
+            }
+        }
+
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    Viewport3D* viewport_ = nullptr;
+    QLineEdit* input1_ = nullptr;
+    QLineEdit* input2_ = nullptr;
+    std::function<bool()> onCommit_;
+    std::function<void()> onCancel_;
+};
 
 QColor rainbowColorAt(double normT) {
     const double t = std::clamp(normT, 0.0, 1.0);
@@ -372,6 +726,259 @@ void drawHudArrow(QPainter& p, const QPointF& from, const QPointF& to, const QCo
     p.drawPolygon(tri);
 }
 
+int findNearestSketchCurve(const Sketch& sk, const Vec2& uv, double maxTolMm, bool linesOnly = false) {
+    int bestId = 0;
+    double bestDist = maxTolMm;
+
+    for (const auto& c : sk.curves()) {
+        if (linesOnly && c.type != SketchCurveType::LineSegment) continue;
+        double d = 1e30;
+        switch (c.type) {
+        case SketchCurveType::LineSegment: {
+            const auto* a = sk.findPoint(c.p1);
+            const auto* b = sk.findPoint(c.p2);
+            if (a && b) d = distanceVec2ToSegment(uv, a->pos, b->pos);
+            break;
+        }
+        case SketchCurveType::Circle: {
+            if (const auto* cp = sk.findPoint(c.p1)) {
+                d = std::abs((uv - cp->pos).length() - c.radius);
+            }
+            break;
+        }
+        case SketchCurveType::Arc: {
+            const auto* cp = sk.findPoint(c.p1);
+            const auto* ps = sk.findPoint(c.p2);
+            const auto* pe = sk.findPoint(c.p3);
+            if (cp && ps && pe) {
+                const double a0 = std::atan2(ps->pos.y - cp->pos.y, ps->pos.x - cp->pos.x);
+                double a1 = std::atan2(pe->pos.y - cp->pos.y, pe->pos.x - cp->pos.x);
+                while (a1 <= a0) a1 += 2.0 * kPi;
+                double ang = std::atan2(uv.y - cp->pos.y, uv.x - cp->pos.x);
+                while (ang < a0) ang += 2.0 * kPi;
+                if (ang <= a1 + 0.08) {
+                    d = std::abs((uv - cp->pos).length() - c.radius);
+                } else {
+                    d = std::min((uv - ps->pos).length(), (uv - pe->pos).length());
+                }
+            }
+            break;
+        }
+        case SketchCurveType::Ellipse: {
+            if (const auto* cp = sk.findPoint(c.p1)) {
+                const double cs = std::cos(c.rotationRad);
+                const double sn = std::sin(c.rotationRad);
+                Vec2 prev;
+                for (int i = 0; i <= 48; ++i) {
+                    const double a = (2.0 * kPi * i) / 48.0;
+                    const double lx = c.radius * std::cos(a);
+                    const double ly = c.minorRadius * std::sin(a);
+                    const Vec2 pt = cp->pos + Vec2{lx * cs - ly * sn, lx * sn + ly * cs};
+                    if (i > 0) d = std::min(d, distanceVec2ToSegment(uv, prev, pt));
+                    prev = pt;
+                }
+            }
+            break;
+        }
+        case SketchCurveType::Spline: {
+            std::vector<Vec2> pts;
+            for (int pid : c.splinePoints) {
+                if (const auto* sp = sk.findPoint(pid)) pts.push_back(sp->pos);
+            }
+            for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+                d = std::min(d, distanceVec2ToSegment(uv, pts[i], pts[i + 1]));
+            }
+            break;
+        }
+        }
+        if (d < bestDist) {
+            bestDist = d;
+            bestId = c.id;
+        }
+    }
+    return bestId;
+}
+
+std::vector<const BrepBody*> collectVisibleBackgroundBodies(const PartDocument* partDoc) {
+    std::vector<const BrepBody*> out;
+    if (!partDoc) return out;
+    for (const auto& b : partDoc->activeBodies()) {
+        if (b.brep.isNull() || b.isCurve) continue;
+        if (!partDoc->layers().isObjectVisible(b.bodyTag) &&
+            !partDoc->layers().isObjectVisible(b.ownerFeatureTag)) {
+            continue;
+        }
+        out.push_back(&b.brep);
+    }
+    return out;
+}
+
+bool computeDimensionAnchors(const Sketch& sk, const SketchDimension& dim, Vec2& anchorA, Vec2& anchorB, bool& hasTwo) {
+    hasTwo = false;
+    if (dim.kind == SketchDimensionKind::Radius || dim.kind == SketchDimensionKind::Diameter) {
+        const auto* cv = sk.findCurve(dim.entityA);
+        if (!cv) return false;
+        const auto* cp = sk.findPoint(cv->p1);
+        if (!cp) return false;
+        anchorA = cp->pos;
+        anchorB = cp->pos + Vec2{cv->radius * 0.7071, cv->radius * 0.7071};
+        return true;
+    }
+    if (dim.entityAIsPoint && dim.entityBIsPoint) {
+        const auto* pa = sk.findPoint(dim.entityA);
+        const auto* pb = sk.findPoint(dim.entityB);
+        if (!pa || !pb) return false;
+        anchorA = pa->pos;
+        anchorB = pb->pos;
+        hasTwo = true;
+        return true;
+    }
+    if (!dim.entityAIsPoint) {
+        const auto* cv = sk.findCurve(dim.entityA);
+        if (!cv) return false;
+        const auto* pa = sk.findPoint(cv->p1);
+        const auto* pb = sk.findPoint(cv->p2);
+        if (!pa || !pb) return false;
+        anchorA = pa->pos;
+        anchorB = pb->pos;
+        hasTwo = true;
+        return true;
+    }
+    return false;
+}
+
+bool isDynamicInputSketchTool(SketchInteractiveTool tool) {
+    switch (tool) {
+    case SketchInteractiveTool::Line:
+    case SketchInteractiveTool::ProfileContinuous:
+    case SketchInteractiveTool::CircleCenter:
+    case SketchInteractiveTool::Rectangle2Point:
+    case SketchInteractiveTool::CenterRectangle:
+    case SketchInteractiveTool::ObroundSlot:
+    case SketchInteractiveTool::RegularPolygon:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void updateSketchDynamicInputBoxes(
+    SketchInteractiveTool tool,
+    bool inSketch,
+    const std::vector<Vec2>& strokePts,
+    const Vec2& curUV,
+    const QPoint& cursorScreenPos,
+    int vpW,
+    int vpH,
+    QLineEdit* in1,
+    QLineEdit* in2,
+    bool resetUserEdited = false) {
+    if (!in1 || !in2) return;
+
+    if (resetUserEdited) {
+        in1->setProperty("userEdited", false);
+        in2->setProperty("userEdited", false);
+    }
+
+    if (!inSketch || strokePts.empty() || !isDynamicInputSketchTool(tool)) {
+        in1->hide();
+        in2->hide();
+        return;
+    }
+
+    bool show1 = true;
+    bool show2 = true;
+    double val1 = 0.0;
+    double val2 = 0.0;
+    QString tip1;
+    QString tip2;
+
+    const Vec2 pFirst = strokePts.front();
+    const Vec2 pLast  = strokePts.back();
+
+    switch (tool) {
+    case SketchInteractiveTool::Line:
+    case SketchInteractiveTool::ProfileContinuous: {
+        const Vec2 d = curUV - pLast;
+        val1 = d.length();
+        val2 = (val1 > 1e-6) ? (std::atan2(d.y, d.x) * 180.0 / kPi) : 0.0;
+        tip1 = QStringLiteral("长度 L (mm)");
+        tip2 = QStringLiteral("角度 ∠ (deg)");
+        break;
+    }
+    case SketchInteractiveTool::CircleCenter: {
+        val1 = 2.0 * (curUV - pFirst).length();
+        show2 = false;
+        tip1 = QStringLiteral("直径 Φ (mm)");
+        break;
+    }
+    case SketchInteractiveTool::Rectangle2Point: {
+        val1 = std::abs(curUV.x - pFirst.x);
+        val2 = std::abs(curUV.y - pFirst.y);
+        tip1 = QStringLiteral("宽度 W (mm)");
+        tip2 = QStringLiteral("高度 H (mm)");
+        break;
+    }
+    case SketchInteractiveTool::CenterRectangle: {
+        val1 = 2.0 * std::abs(curUV.x - pFirst.x);
+        val2 = 2.0 * std::abs(curUV.y - pFirst.y);
+        tip1 = QStringLiteral("中心矩形宽 W (mm)");
+        tip2 = QStringLiteral("中心矩形高 H (mm)");
+        break;
+    }
+    case SketchInteractiveTool::ObroundSlot: {
+        if (strokePts.size() == 1) {
+            val1 = (curUV - pFirst).length();
+            val2 = 12.0;
+        } else {
+            val1 = (strokePts[1] - pFirst).length();
+            val2 = std::max(4.0, 2.0 * distanceVec2ToSegment(curUV, pFirst, strokePts[1]));
+        }
+        tip1 = QStringLiteral("中心距 L (mm)");
+        tip2 = QStringLiteral("腰形槽宽 D (mm)");
+        break;
+    }
+    case SketchInteractiveTool::RegularPolygon: {
+        const Vec2 d = curUV - pFirst;
+        val1 = d.length();
+        val2 = (val1 > 1e-6) ? (std::atan2(d.y, d.x) * 180.0 / kPi) : 0.0;
+        tip1 = QStringLiteral("外接圆半径 R (mm)");
+        tip2 = QStringLiteral("起始角 ∠ (deg)");
+        break;
+    }
+    default:
+        in1->hide();
+        in2->hide();
+        return;
+    }
+
+    const int x1 = std::clamp(cursorScreenPos.x() + 22, 6, std::max(6, vpW - in1->width() - 6));
+    const int y1 = std::clamp(cursorScreenPos.y() + 18, 6, std::max(6, vpH - in1->height() - 6));
+    in1->move(x1, y1);
+    in1->setToolTip(tip1);
+    if (!in1->property("userEdited").toBool()) {
+        QSignalBlocker b1(in1);
+        in1->setText(QString::number(val1, 'f', 2));
+        if (in1->hasFocus()) in1->selectAll();
+    }
+    if (show1 && !in1->isVisible()) in1->show();
+
+    if (show2) {
+        const int x2 = std::clamp(cursorScreenPos.x() + 22, 6, std::max(6, vpW - in2->width() - 6));
+        const int y2 = std::clamp(cursorScreenPos.y() + 46, 6, std::max(6, vpH - in2->height() - 6));
+        in2->move(x2, y2);
+        in2->setToolTip(tip2);
+        if (!in2->property("userEdited").toBool()) {
+            QSignalBlocker b2(in2);
+            in2->setText(QString::number(val2, 'f', 2));
+            if (in2->hasFocus()) in2->selectAll();
+        }
+        if (!in2->isVisible()) in2->show();
+    } else {
+        in2->hide();
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -423,16 +1030,325 @@ Viewport3D::Viewport3D(QWidget* parent)
             update();
         }
     });
+
+    // Compact NX On-Cursor Sketch Dynamic Input Boxes (72x24 px at +(22,18) & +(22,46))
+    const QString dynStyle = QStringLiteral(
+        "QLineEdit { background-color: rgba(255, 255, 255, 246); color: #0F172A; "
+        "border: 1.5px solid #0284C7; border-radius: 4px; font-weight: 700; font-size: 8.5pt; padding: 1px 5px; }"
+        "QLineEdit:focus { border: 2px solid #F57C00; background-color: #FFFBEB; }");
+
+    dynInput1_ = new QLineEdit(this);
+    dynInput1_->setFixedSize(72, 24);
+    dynInput1_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    dynInput1_->setStyleSheet(dynStyle);
+    dynInput1_->hide();
+
+    dynInput2_ = new QLineEdit(this);
+    dynInput2_->setFixedSize(72, 24);
+    dynInput2_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    dynInput2_->setStyleSheet(dynStyle);
+    dynInput2_->hide();
+
+    connect(dynInput1_, &QLineEdit::textEdited, this, [this]() {
+        dynInput1_->setProperty("userEdited", true);
+    });
+    connect(dynInput2_, &QLineEdit::textEdited, this, [this]() {
+        dynInput2_->setProperty("userEdited", true);
+    });
+
+    auto commitSketchDynamicInput = [this]() -> bool {
+        if (!isInSketchTask() || !activeSketch_ || strokePointsUV_.empty() || !isDynamicInputSketchTool(sketchTool_)) {
+            return false;
+        }
+
+        auto evalBox = [this](QLineEdit* box, double fallback, std::string* formulaOut = nullptr) -> double {
+            if (!box) return fallback;
+            const QString raw = box->text().trimmed();
+            if (raw.isEmpty()) {
+                if (formulaOut) *formulaOut = QString::number(fallback, 'f', 2).toStdString();
+                return fallback;
+            }
+            if (partDoc_) {
+                const auto res = partDoc_->expressions().evaluateFormula(raw.toStdString());
+                if (res.ok()) {
+                    if (formulaOut) *formulaOut = raw.toStdString();
+                    return *res.value;
+                }
+            }
+            bool ok = false;
+            const double v = raw.toDouble(&ok);
+            if (ok) {
+                if (formulaOut) *formulaOut = raw.toStdString();
+                return v;
+            }
+            if (formulaOut) *formulaOut = QString::number(fallback, 'f', 2).toStdString();
+            return fallback;
+        };
+
+        const Vec2 cur = currentSnap_.snappedUV;
+        const Vec2 pFirst = strokePointsUV_.front();
+        const Vec2 pLast  = strokePointsUV_.back();
+        bool committed = false;
+
+        switch (sketchTool_) {
+        case SketchInteractiveTool::Line:
+        case SketchInteractiveTool::ProfileContinuous: {
+            const Vec2 rawDelta = cur - pLast;
+            const double defLen = std::max(1.0, rawDelta.length());
+            const double defAng = (rawDelta.length() > 1e-6) ? (std::atan2(rawDelta.y, rawDelta.x) * 180.0 / kPi) : 0.0;
+            std::string fLen, fAng;
+            const double len = evalBox(dynInput1_, defLen, &fLen);
+            const double angDeg = evalBox(dynInput2_, defAng, &fAng);
+            const bool typedAngle = dynInput2_->property("userEdited").toBool();
+
+            if (len > 1e-3) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入草图直线");
+                const double angRad = angDeg * kPi / 180.0;
+                const Vec2 endUV = pLast + Vec2{len * std::cos(angRad), len * std::sin(angRad)};
+                int p1 = 0;
+                for (const auto& pt : activeSketch_->points()) {
+                    if ((pt.pos - pLast).length() < 1e-3) { p1 = pt.id; break; }
+                }
+                if (p1 == 0) p1 = activeSketch_->addPoint(pLast);
+                const int p2 = activeSketch_->addPoint(endUV);
+                const int cid = activeSketch_->addLine(p1, p2);
+
+                SketchDimension dLen;
+                dLen.kind = SketchDimensionKind::LinearParallel;
+                dLen.entityA = p1;
+                dLen.entityB = p2;
+                dLen.entityAIsPoint = true;
+                dLen.entityBIsPoint = true;
+                dLen.value = len;
+                dLen.formulaText = fLen;
+                dLen.labelOffsetUV = Vec2{0.0, 10.0};
+                activeSketch_->addDimension(dLen);
+
+                if (typedAngle) {
+                    SketchDimension dAng;
+                    dAng.kind = SketchDimensionKind::Angular;
+                    dAng.entityA = cid;
+                    dAng.entityB = 0;
+                    dAng.entityAIsPoint = false;
+                    dAng.value = angDeg;
+                    dAng.formulaText = fAng;
+                    dAng.labelOffsetUV = Vec2{0.0, -12.0};
+                    activeSketch_->addDimension(dAng);
+                } else if (std::abs(std::sin(angRad)) < 1e-3) {
+                    activeSketch_->addConstraint(SketchConstraint{0, SketchConstraintKind::Horizontal, cid, 0, 0, false, false});
+                } else if (std::abs(std::cos(angRad)) < 1e-3) {
+                    activeSketch_->addConstraint(SketchConstraint{0, SketchConstraintKind::Vertical, cid, 0, 0, false, false});
+                }
+
+                if (sketchTool_ == SketchInteractiveTool::Line) {
+                    strokePointsUV_.clear();
+                } else {
+                    strokePointsUV_.push_back(endUV);
+                }
+                committed = true;
+            }
+            break;
+        }
+        case SketchInteractiveTool::CircleCenter: {
+            std::string fDia;
+            const double dia = evalBox(dynInput1_, std::max(2.0, 2.0 * (cur - pFirst).length()), &fDia);
+            if (dia > 0.2) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入草图圆");
+                const int cid = activeSketch_->addCircle(pFirst, dia * 0.5);
+                if (cid > 0) {
+                    SketchDimension dim;
+                    dim.kind = SketchDimensionKind::Diameter;
+                    dim.entityA = cid;
+                    dim.entityAIsPoint = false;
+                    dim.value = dia;
+                    dim.formulaText = fDia;
+                    dim.labelOffsetUV = Vec2{dia * 0.35 + 8.0, dia * 0.35 + 6.0};
+                    activeSketch_->addDimension(dim);
+                }
+                strokePointsUV_.clear();
+                committed = true;
+            }
+            break;
+        }
+        case SketchInteractiveTool::Rectangle2Point: {
+            std::string fW, fH;
+            const double w = std::abs(evalBox(dynInput1_, std::max(2.0, std::abs(cur.x - pFirst.x)), &fW));
+            const double h = std::abs(evalBox(dynInput2_, std::max(2.0, std::abs(cur.y - pFirst.y)), &fH));
+            if (w > 0.2 && h > 0.2) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入两点矩形");
+                const double sx = (cur.x >= pFirst.x) ? 1.0 : -1.0;
+                const double sy = (cur.y >= pFirst.y) ? 1.0 : -1.0;
+                const auto lines = activeSketch_->addRectangle2Point(pFirst, Vec2{pFirst.x + sx * w, pFirst.y + sy * h}, true);
+                if (lines.size() == 4) {
+                    SketchDimension dW;
+                    dW.kind = SketchDimensionKind::LinearParallel;
+                    dW.entityA = lines[0];
+                    dW.entityAIsPoint = false;
+                    dW.value = w;
+                    dW.formulaText = fW;
+                    dW.labelOffsetUV = Vec2{0.0, -10.0};
+                    activeSketch_->addDimension(dW);
+
+                    SketchDimension dH;
+                    dH.kind = SketchDimensionKind::LinearParallel;
+                    dH.entityA = lines[1];
+                    dH.entityAIsPoint = false;
+                    dH.value = h;
+                    dH.formulaText = fH;
+                    dH.labelOffsetUV = Vec2{12.0, 0.0};
+                    activeSketch_->addDimension(dH);
+                }
+                strokePointsUV_.clear();
+                committed = true;
+            }
+            break;
+        }
+        case SketchInteractiveTool::CenterRectangle: {
+            std::string fW, fH;
+            const double w = std::abs(evalBox(dynInput1_, std::max(4.0, 2.0 * std::abs(cur.x - pFirst.x)), &fW));
+            const double h = std::abs(evalBox(dynInput2_, std::max(4.0, 2.0 * std::abs(cur.y - pFirst.y)), &fH));
+            if (w > 0.2 && h > 0.2) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入中心矩形");
+                const auto lines = activeSketch_->addCenterRectangle(pFirst, w, h, true);
+                if (lines.size() == 4) {
+                    SketchDimension dW;
+                    dW.kind = SketchDimensionKind::LinearParallel;
+                    dW.entityA = lines[0];
+                    dW.entityAIsPoint = false;
+                    dW.value = w;
+                    dW.formulaText = fW;
+                    dW.labelOffsetUV = Vec2{0.0, -10.0};
+                    activeSketch_->addDimension(dW);
+
+                    SketchDimension dH;
+                    dH.kind = SketchDimensionKind::LinearParallel;
+                    dH.entityA = lines[1];
+                    dH.entityAIsPoint = false;
+                    dH.value = h;
+                    dH.formulaText = fH;
+                    dH.labelOffsetUV = Vec2{12.0, 0.0};
+                    activeSketch_->addDimension(dH);
+                }
+                strokePointsUV_.clear();
+                committed = true;
+            }
+            break;
+        }
+        case SketchInteractiveTool::ObroundSlot: {
+            const Vec2 bRef = (strokePointsUV_.size() >= 2) ? strokePointsUV_[1] : cur;
+            const Vec2 axisVec = bRef - pFirst;
+            const Vec2 dir = (axisVec.length() > 1e-6) ? axisVec.normalized() : Vec2{1.0, 0.0};
+            std::string fL, fD;
+            const double len = std::abs(evalBox(dynInput1_, std::max(10.0, axisVec.length()), &fL));
+            const double defDia = (strokePointsUV_.size() >= 2)
+                ? std::max(4.0, 2.0 * distanceVec2ToSegment(cur, pFirst, bRef))
+                : 12.0;
+            const double dia = std::abs(evalBox(dynInput2_, defDia, &fD));
+            if (len > 0.5 && dia > 0.5) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入腰形槽");
+                const auto curves = activeSketch_->addObroundSlot(pFirst, pFirst + dir * len, dia);
+                if (curves.size() == 4) {
+                    SketchDimension dDia;
+                    dDia.kind = SketchDimensionKind::Diameter;
+                    dDia.entityA = curves[0];
+                    dDia.entityAIsPoint = false;
+                    dDia.value = dia;
+                    dDia.formulaText = fD;
+                    dDia.labelOffsetUV = Vec2{-dia * 0.5 - 8.0, dia * 0.5 + 6.0};
+                    activeSketch_->addDimension(dDia);
+
+                    SketchDimension dLen;
+                    dLen.kind = SketchDimensionKind::LinearParallel;
+                    dLen.entityA = curves[1];
+                    dLen.entityAIsPoint = false;
+                    dLen.value = len;
+                    dLen.formulaText = fL;
+                    dLen.labelOffsetUV = Vec2{0.0, -dia * 0.5 - 8.0};
+                    activeSketch_->addDimension(dLen);
+                }
+                strokePointsUV_.clear();
+                committed = true;
+            }
+            break;
+        }
+        case SketchInteractiveTool::RegularPolygon: {
+            const Vec2 rawDelta = cur - pFirst;
+            const double defR = std::max(5.0, rawDelta.length());
+            const double defAng = (rawDelta.length() > 1e-6) ? (std::atan2(rawDelta.y, rawDelta.x) * 180.0 / kPi) : 0.0;
+            std::string fR, fAng;
+            const double r = std::abs(evalBox(dynInput1_, defR, &fR));
+            const double angDeg = evalBox(dynInput2_, defAng, &fAng);
+            if (r > 0.5) {
+                if (partDoc_) partDoc_->pushUndoMark("动态输入正多边形");
+                const std::size_t prevCurves = activeSketch_->curves().size();
+                const auto edges = activeSketch_->addRegularPolygon(pFirst, 6, r, angDeg * kPi / 180.0);
+                if (!edges.empty()) {
+                    int circumCircleId = 0;
+                    for (std::size_t i = prevCurves; i < activeSketch_->curves().size(); ++i) {
+                        const auto& cv = activeSketch_->curves()[i];
+                        if (cv.construction && cv.type == SketchCurveType::Circle) {
+                            circumCircleId = cv.id;
+                            break;
+                        }
+                    }
+                    if (circumCircleId > 0) {
+                        SketchDimension dRad;
+                        dRad.kind = SketchDimensionKind::Radius;
+                        dRad.entityA = circumCircleId;
+                        dRad.entityAIsPoint = false;
+                        dRad.value = r;
+                        dRad.formulaText = fR;
+                        dRad.labelOffsetUV = Vec2{r * 0.7 + 8.0, r * 0.7 + 6.0};
+                        activeSketch_->addDimension(dRad);
+                    }
+                }
+                strokePointsUV_.clear();
+                committed = true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+
+        if (committed) {
+            reSolveActiveSketch();
+            updateSketchDynamicInputBoxes(
+                sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
+                lastMousePos_, width(), height(), dynInput1_, dynInput2_, true);
+            setFocus();
+            update();
+            return true;
+        }
+        return false;
+    };
+
+    auto cancelSketchDynamicInput = [this]() {
+        strokePointsUV_.clear();
+        dynInput1_->hide();
+        dynInput2_->hide();
+        setFocus();
+        update();
+    };
+
+    auto* dynFilter = new SketchDynamicInputFilter(
+        this, dynInput1_, dynInput2_, commitSketchDynamicInput, cancelSketchDynamicInput);
+    installEventFilter(dynFilter);
+    dynInput1_->installEventFilter(dynFilter);
+    dynInput2_->installEventFilter(dynFilter);
 }
 
 Viewport3D::~Viewport3D() {
+    sectionSignatureMap().erase(this);
     if (glReady_ && context()) {
         makeCurrent();
         if (vao_ != 0) glDeleteVertexArrays(1, &vao_);
         if (vbo_ != 0) glDeleteBuffers(1, &vbo_);
         if (ebo_ != 0) glDeleteBuffers(1, &ebo_);
+        if (hudTex_ != 0) glDeleteTextures(1, &hudTex_);
         solidShader_.reset();
         lineShader_.reset();
+        hudShader_.reset();
         doneCurrent();
     }
 }
@@ -444,12 +1360,20 @@ Viewport3D::~Viewport3D() {
 void Viewport3D::setPartDocument(PartDocument* doc) {
     partDoc_ = doc;
     hoverHit_.reset();
+    hoverSnapBadge_.clear();
+    sectionCapDirty_ = true;
     update();
 }
 
 void Viewport3D::setAssemblyDocument(AssemblyDocument* assyDoc) {
     assyDoc_ = assyDoc;
     hoverHit_.reset();
+    hoverSnapBadge_.clear();
+    if (assyDoc_ == nullptr) {
+        assyMoveCompTag_ = kNullTag;
+        activeAssyTriadAxis_ = 0;
+    }
+    sectionCapDirty_ = true;
     update();
 }
 
@@ -466,6 +1390,10 @@ void Viewport3D::setRenderStyle(RenderStyleMode style) {
 void Viewport3D::setDynamicSectionEnabled(bool enabled, const CoordinateSystem& clipPlane) {
     sectionEnabled_ = enabled;
     sectionPlane_ = clipPlane;
+    sectionCapDirty_ = true;
+    if (!sectionEnabled_) {
+        sectionCapMeshes_.clear();
+    }
     update();
 }
 
@@ -473,7 +1401,49 @@ void Viewport3D::setSectionOffset(double offsetMm) {
     const Vec3 n = sectionPlane_.zAxis.normalized();
     const Vec3 baseOrigin = sectionPlane_.origin - n * sectionPlane_.origin.dot(n);
     sectionPlane_.origin = baseOrigin + n * offsetMm;
+    sectionCapDirty_ = true;
     update();
+}
+
+void Viewport3D::rebuildSectionCapCache() {
+    sectionCapMeshes_.clear();
+    sectionCapDirty_ = false;
+    if (!sectionEnabled_) {
+        return;
+    }
+
+    if (assyDoc_ != nullptr) {
+        for (const auto& comp : assyDoc_->components()) {
+            if (!comp.visible || !comp.part) continue;
+            const RigidTransform xf = assyDoc_->effectiveTransform(comp);
+            for (const auto& b : comp.part->activeBodies()) {
+                if (b.isCurve || b.isSheet || b.brep.isNull()) continue;
+                if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
+                    !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
+                    continue;
+                }
+                RenderMesh cap = Tessellator::computeSectionCapMesh(b.brep, sectionPlane_, xf);
+                if (!cap.empty()) {
+                    ensureSectionCapHatchLines(cap, sectionPlane_);
+                    sectionCapMeshes_.push_back(std::move(cap));
+                }
+            }
+        }
+    } else if (partDoc_ != nullptr) {
+        for (const auto& b : partDoc_->activeBodies()) {
+            if (b.isCurve || b.isSheet || b.brep.isNull()) continue;
+            if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
+                !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
+                continue;
+            }
+            RenderMesh cap = Tessellator::computeSectionCapMesh(
+                b.brep, sectionPlane_, RigidTransform::identity());
+            if (!cap.empty()) {
+                ensureSectionCapHatchLines(cap, sectionPlane_);
+                sectionCapMeshes_.push_back(std::move(cap));
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -508,7 +1478,7 @@ void Viewport3D::fitViewToScene() {
     }
 
     BoundingBox3D sceneBox;
-    if (assyDoc_ && !assyDoc_->components().empty()) {
+    if (assyDoc_ != nullptr) {
         for (const auto& comp : assyDoc_->components()) {
             if (!comp.visible || !comp.part) continue;
             const RigidTransform xf = assyDoc_->effectiveTransform(comp);
@@ -531,7 +1501,10 @@ void Viewport3D::fitViewToScene() {
         }
     } else if (partDoc_) {
         for (const auto& b : partDoc_->activeBodies()) {
-            if (!partDoc_->layers().isObjectVisible(b.bodyTag)) continue;
+            if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
+                !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
+                continue;
+            }
             sceneBox.expand(b.mesh.bounds);
         }
     }
@@ -598,7 +1571,7 @@ void Viewport3D::snapToClosestOrthographicView() {
 }
 
 // ============================================================================
-// Preview, Interference, Curvature Comb, Heatmap & Manipulator
+// Preview, Interference, Curvature Comb, Heatmap, Manipulator & Overlays
 // ============================================================================
 
 void Viewport3D::setPreviewBody(const std::optional<BrepBody>& body, bool isSubtractPreview) {
@@ -663,13 +1636,37 @@ void Viewport3D::hideManipulator() {
     update();
 }
 
+void Viewport3D::setMeasurementOverlay(const MeasurementOverlay3D& overlay) {
+    measurementOverlay_ = overlay;
+    update();
+}
+
+void Viewport3D::clearMeasurementOverlay() {
+    measurementOverlay_ = MeasurementOverlay3D{};
+    update();
+}
+
 void Viewport3D::setCurrentSelection(const std::vector<TopoRef>& refs) {
     selectedRefs_ = refs;
     update();
 }
 
+void Viewport3D::setDualSlotHighlights(
+    const std::vector<TopoRef>& slot1Orange,
+    const std::vector<TopoRef>& slot2Cyan) {
+    slot1OrangeRefs_ = slot1Orange;
+    slot2CyanRefs_ = slot2Cyan;
+    update();
+}
+
 void Viewport3D::clearSelection() {
     selectedRefs_.clear();
+    update();
+}
+
+void Viewport3D::setAssemblyMoveComponentTag(SafeTag instanceTag) {
+    assyMoveCompTag_ = instanceTag;
+    activeAssyTriadAxis_ = 0;
     update();
 }
 
@@ -682,8 +1679,12 @@ void Viewport3D::enterSketchTask(Sketch* activeSketch, SafeTag sketchFeatureTag)
     activeSketchFeatTag_ = sketchFeatureTag;
     strokePointsUV_.clear();
     draggingSketchPointId_ = 0;
+    draggingSketchDimId_ = 0;
+    pickedSketchEntities_.clear();
     currentSnap_ = SketchSnapResult{};
     hideManipulator();
+    if (dynInput1_) dynInput1_->hide();
+    if (dynInput2_) dynInput2_->hide();
 
     if (activeSketch_) {
         camTarget_ = activeSketch_->plane().origin;
@@ -700,7 +1701,11 @@ void Viewport3D::exitSketchTask() {
     activeSketchFeatTag_ = kNullTag;
     strokePointsUV_.clear();
     draggingSketchPointId_ = 0;
+    draggingSketchDimId_ = 0;
+    pickedSketchEntities_.clear();
     currentSnap_ = SketchSnapResult{};
+    if (dynInput1_) dynInput1_->hide();
+    if (dynInput2_) dynInput2_->hide();
     camForward_ = Vec3{-0.57735, 0.57735, -0.57735}.normalized();
     camUp_ = Vec3{0.0, 0.0, 1.0};
     update();
@@ -710,6 +1715,9 @@ void Viewport3D::setSketchTool(SketchInteractiveTool tool) {
     sketchTool_ = tool;
     strokePointsUV_.clear();
     draggingSketchPointId_ = 0;
+    draggingSketchDimId_ = 0;
+    if (dynInput1_) dynInput1_->hide();
+    if (dynInput2_) dynInput2_->hide();
     update();
 }
 
@@ -718,6 +1726,11 @@ void Viewport3D::reSolveActiveSketch() {
     const ExpressionTable* exprs = partDoc_ ? &partDoc_->expressions() : nullptr;
     lastSolveReport_ = SketchSolverAndTools::solve(*activeSketch_, exprs);
     emit sketchModified(lastSolveReport_);
+    update();
+}
+
+void Viewport3D::clearPickedSketchEntities() {
+    pickedSketchEntities_.clear();
     update();
 }
 
@@ -818,6 +1831,16 @@ void Viewport3D::resizeGL(int w, int h) {
 void Viewport3D::paintGL() {
     if (!glReady_) return;
 
+    if (sectionEnabled_) {
+        auto& sigMap = sectionSignatureMap();
+        const std::uint64_t curSig = computeSectionSceneSignature(partDoc_, assyDoc_, sectionPlane_);
+        const auto it = sigMap.find(this);
+        if (sectionCapDirty_ || it == sigMap.end() || it->second != curSig) {
+            rebuildSectionCapCache();
+            sigMap[this] = curSig;
+        }
+    }
+
     const qreal dpr = devicePixelRatioF();
     glViewport(0, 0, std::max(1, qRound(width() * dpr)), std::max(1, qRound(height() * dpr)));
 
@@ -889,43 +1912,58 @@ void Viewport3D::paintGL() {
         static_cast<float>(secN.y),
         static_cast<float>(secN.z));
 
-    auto isFaceSelected = [&](SafeTag bodyTag, SafeTag featTag, int faceIdx) -> bool {
-        for (const auto& r : selectedRefs_) {
-            const bool ownerMatch = (r.bodyFeatureTag == kNullTag) ||
-                                    (r.bodyFeatureTag == bodyTag) ||
-                                    (r.bodyFeatureTag == featTag);
-            if (!ownerMatch) continue;
+    auto faceMatchesRefs = [](const std::vector<TopoRef>& refs, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag, int faceIdx) -> bool {
+        for (const auto& r : refs) {
+            if (!refMatchesBodyOwner(r, compInstTag, bodyTag, featTag)) continue;
             if (r.kind == SubshapeKind::Solid || r.kind == SubshapeKind::Shell) return true;
             if (r.kind == SubshapeKind::Face && r.transientIndex == faceIdx) return true;
         }
         return false;
     };
 
-    auto isFaceHovered = [&](SafeTag bodyTag, SafeTag featTag, int faceIdx) -> bool {
-        if (!hoverHit_.has_value()) return false;
-        const bool ownerMatch = (hoverHit_->objectTag == bodyTag) || (hoverHit_->objectTag == featTag);
-        if (!ownerMatch) return false;
-        if (hoverHit_->kind == SubshapeKind::Solid) return true;
-        return hoverHit_->kind == SubshapeKind::Face && hoverHit_->subshapeIndex == faceIdx;
-    };
-
-    auto isEdgeSelected = [&](SafeTag bodyTag, SafeTag featTag, int edgeIdx) -> bool {
-        for (const auto& r : selectedRefs_) {
-            const bool ownerMatch = (r.bodyFeatureTag == kNullTag) ||
-                                    (r.bodyFeatureTag == bodyTag) ||
-                                    (r.bodyFeatureTag == featTag);
-            if (ownerMatch && r.kind == SubshapeKind::Edge && r.transientIndex == edgeIdx) {
-                return true;
-            }
+    auto edgeMatchesRefs = [](const std::vector<TopoRef>& refs, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag, int edgeIdx) -> bool {
+        for (const auto& r : refs) {
+            if (!refMatchesBodyOwner(r, compInstTag, bodyTag, featTag)) continue;
+            if (r.kind == SubshapeKind::Edge && r.transientIndex == edgeIdx) return true;
         }
         return false;
     };
 
-    auto isEdgeHovered = [&](SafeTag bodyTag, SafeTag featTag, int edgeIdx) -> bool {
-        if (!hoverHit_.has_value()) return false;
-        return ((hoverHit_->objectTag == bodyTag) || (hoverHit_->objectTag == featTag)) &&
-               hoverHit_->kind == SubshapeKind::Edge &&
-               hoverHit_->subshapeIndex == edgeIdx;
+    // 0 = none, 1 = Slot 1 Orange (#F57C00), 2 = Slot 2 Cyan (#0284C7), 3 = Hover Sky Cyan
+    auto classifyFaceHighlight = [&](SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag, int faceIdx) -> int {
+        if (!slot1OrangeRefs_.empty() && faceMatchesRefs(slot1OrangeRefs_, compInstTag, bodyTag, featTag, faceIdx)) {
+            return 1;
+        }
+        if (!slot2CyanRefs_.empty() && faceMatchesRefs(slot2CyanRefs_, compInstTag, bodyTag, featTag, faceIdx)) {
+            return 2;
+        }
+        if (slot1OrangeRefs_.empty() && faceMatchesRefs(selectedRefs_, compInstTag, bodyTag, featTag, faceIdx)) {
+            return 1;
+        }
+        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag, featTag)) {
+            if (hoverHit_->kind == SubshapeKind::Solid ||
+                (hoverHit_->kind == SubshapeKind::Face && hoverHit_->subshapeIndex == faceIdx)) {
+                return 3;
+            }
+        }
+        return 0;
+    };
+
+    auto classifyEdgeHighlight = [&](SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag, int edgeIdx) -> int {
+        if (!slot1OrangeRefs_.empty() && edgeMatchesRefs(slot1OrangeRefs_, compInstTag, bodyTag, featTag, edgeIdx)) {
+            return 1;
+        }
+        if (!slot2CyanRefs_.empty() && edgeMatchesRefs(slot2CyanRefs_, compInstTag, bodyTag, featTag, edgeIdx)) {
+            return 2;
+        }
+        if (slot1OrangeRefs_.empty() && edgeMatchesRefs(selectedRefs_, compInstTag, bodyTag, featTag, edgeIdx)) {
+            return 1;
+        }
+        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag, featTag) &&
+            hoverHit_->kind == SubshapeKind::Edge && hoverHit_->subshapeIndex == edgeIdx) {
+            return 3;
+        }
+        return 0;
     };
 
     auto drawRenderMeshSolid = [&](
@@ -936,8 +1974,10 @@ void Viewport3D::paintGL() {
         float roughness,
         float alpha,
         int shaderMode,
+        SafeTag compInstTag,
         SafeTag bodyTag,
-        SafeTag featTag) {
+        SafeTag featTag,
+        bool enableSectionClip = true) {
         if (mesh.vertices.empty() || mesh.indices.empty()) return;
 
         std::vector<GpuSolidVertex> gpuVerts;
@@ -946,11 +1986,14 @@ void Viewport3D::paintGL() {
             float cr = baseCol.r;
             float cg = baseCol.g;
             float cbCol = baseCol.b;
-            if (shaderMode != 3) {
-                if (isFaceSelected(bodyTag, featTag, v.faceIndex)) {
-                    cr = 0.96f; cg = 0.50f; cbCol = 0.08f; // NX Selection Orange
-                } else if (isFaceHovered(bodyTag, featTag, v.faceIndex)) {
-                    cr = 0.28f; cg = 0.74f; cbCol = 0.96f; // NX Hover Cyan
+            if (shaderMode != 3 && (compInstTag != kNullTag || bodyTag != kNullTag || featTag != kNullTag)) {
+                const int hl = classifyFaceHighlight(compInstTag, bodyTag, featTag, v.faceIndex);
+                if (hl == 1) {
+                    cr = 0.961f; cg = 0.486f; cbCol = 0.0f;   // NX Slot 1 Amber-Orange #F57C00
+                } else if (hl == 2) {
+                    cr = 0.008f; cg = 0.518f; cbCol = 0.780f; // NX Slot 2 Cyan-Blue #0284C7
+                } else if (hl == 3) {
+                    cr = 0.28f;  cg = 0.74f;  cbCol = 0.96f;  // NX Hover Cyan
                 }
             }
             gpuVerts.push_back(GpuSolidVertex{
@@ -977,7 +2020,7 @@ void Viewport3D::paintGL() {
         solidShader_->setUniformValue("uRenderMode", shaderMode);
         solidShader_->setUniformValue("uMetallic", metallic);
         solidShader_->setUniformValue("uRoughness", roughness);
-        solidShader_->setUniformValue("uSectionEnabled", sectionEnabled_ ? 1 : 0);
+        solidShader_->setUniformValue("uSectionEnabled", (enableSectionClip && sectionEnabled_) ? 1 : 0);
         solidShader_->setUniformValue("uSectionOrigin", glSecOrig);
         solidShader_->setUniformValue("uSectionNormal", glSecNorm);
         solidShader_->setUniformValue("uScalarMin", static_cast<float>(heatmapStats_.minValue));
@@ -1024,23 +2067,27 @@ void Viewport3D::paintGL() {
         const QMatrix4x4& modelMat,
         const ColorRgba& defaultEdgeCol,
         bool drawAllEdges,
+        SafeTag compInstTag,
         SafeTag bodyTag,
         SafeTag featTag) {
         if (mesh.edges.empty()) return;
 
         std::vector<GpuLineVertex> lineVerts;
         for (const auto& ep : mesh.edges) {
-            const bool sel = isEdgeSelected(bodyTag, featTag, ep.edgeIndex);
-            const bool hov = isEdgeHovered(bodyTag, featTag, ep.edgeIndex);
-            if (!drawAllEdges && !sel && !hov) continue;
-            if (!ep.isSharpOrBoundary && renderStyle_ != RenderStyleMode::Wireframe && !sel && !hov) continue;
+            const int hl = (compInstTag != kNullTag || bodyTag != kNullTag || featTag != kNullTag)
+                ? classifyEdgeHighlight(compInstTag, bodyTag, featTag, ep.edgeIndex)
+                : 0;
+            if (!drawAllEdges && hl == 0) continue;
+            if (!ep.isSharpOrBoundary && renderStyle_ != RenderStyleMode::Wireframe && hl == 0) continue;
             if (ep.points.size() < 2) continue;
 
             ColorRgba c = defaultEdgeCol;
-            if (sel) {
-                c = ColorRgba{1.0f, 0.48f, 0.0f, 1.0f}; // Bright NX #FF7A00
-            } else if (hov) {
-                c = ColorRgba{0.18f, 0.80f, 1.0f, 1.0f}; // Hover Cyan
+            if (hl == 1) {
+                c = ColorRgba{0.961f, 0.486f, 0.0f, 1.0f};   // NX Slot 1 Amber-Orange #F57C00
+            } else if (hl == 2) {
+                c = ColorRgba{0.008f, 0.518f, 0.780f, 1.0f}; // NX Slot 2 Cyan-Blue #0284C7
+            } else if (hl == 3) {
+                c = ColorRgba{0.18f, 0.80f, 1.0f, 1.0f};     // Hover Cyan
             }
 
             for (std::size_t i = 0; i + 1 < ep.points.size(); ++i) {
@@ -1098,7 +2145,7 @@ void Viewport3D::paintGL() {
                               (renderStyle_ == RenderStyleMode::Wireframe) ||
                               (renderStyle_ == RenderStyleMode::TranslucentXRay);
 
-    if (assyDoc_ && !assyDoc_->components().empty()) {
+    if (assyDoc_ != nullptr) {
         for (const auto& comp : assyDoc_->components()) {
             if (!comp.visible || !comp.part) continue;
             const QMatrix4x4 modelMat = rigidTransformToMatrix(assyDoc_->effectiveTransform(comp));
@@ -1108,14 +2155,18 @@ void Viewport3D::paintGL() {
                               : (isInSketchTask() ? 0.48f : 1.0f);
 
             for (const auto& b : comp.part->activeBodies()) {
+                if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
+                    !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
+                    continue;
+                }
                 if (renderStyle_ != RenderStyleMode::Wireframe && !b.isCurve) {
                     if (alpha < 0.99f) glDepthMask(GL_FALSE);
                     drawRenderMeshSolid(b.mesh, modelMat, col, mat.metallic, mat.roughness, alpha, solidMode,
-                                        comp.instanceTag, b.ownerFeatureTag);
+                                        comp.instanceTag, b.bodyTag, b.ownerFeatureTag);
                     if (alpha < 0.99f) glDepthMask(GL_TRUE);
                 }
                 drawRenderMeshEdges(b.mesh, modelMat, sharpEdgeCol, showAllEdges || b.isCurve,
-                                    comp.instanceTag, b.ownerFeatureTag);
+                                    comp.instanceTag, b.bodyTag, b.ownerFeatureTag);
             }
         }
     } else if (partDoc_) {
@@ -1140,13 +2191,96 @@ void Viewport3D::paintGL() {
             if (renderStyle_ != RenderStyleMode::Wireframe && !b.isCurve) {
                 if (alpha < 0.99f) glDepthMask(GL_FALSE);
                 drawRenderMeshSolid(b.mesh, identityMat, col, mat.metallic, mat.roughness, alpha, solidMode,
-                                    b.bodyTag, b.ownerFeatureTag);
+                                    kNullTag, b.bodyTag, b.ownerFeatureTag);
                 if (alpha < 0.99f) glDepthMask(GL_TRUE);
             }
 
             const ColorRgba edgeCol = b.isCurve ? ColorRgba{0.0f, 0.58f, 0.78f, 1.0f} : sharpEdgeCol;
             drawRenderMeshEdges(b.mesh, identityMat, edgeCol, showAllEdges || b.isCurve,
-                                b.bodyTag, b.ownerFeatureTag);
+                                kNullTag, b.bodyTag, b.ownerFeatureTag);
+        }
+    }
+
+    // 2B. True Solid Dynamic Section Cap Pass (Machined Warm Steel-Amber + Orange-Red Contour + 45° Hatch)
+    if (sectionEnabled_ && !sectionCapMeshes_.empty()) {
+        const QMatrix4x4 identityMat;
+        const ColorRgba capFillCol{0.86f, 0.74f, 0.52f, 1.0f};
+        const Vec3 diag45 = (sectionPlane_.xAxis + sectionPlane_.yAxis).normalized();
+
+        for (const auto& cap : sectionCapMeshes_) {
+            if (renderStyle_ != RenderStyleMode::Wireframe && !cap.vertices.empty() && !cap.indices.empty()) {
+                drawRenderMeshSolid(
+                    cap, identityMat, capFillCol, 0.30f, 0.48f,
+                    (renderStyle_ == RenderStyleMode::TranslucentXRay) ? 0.58f : 1.0f,
+                    0, kNullTag, kNullTag, kNullTag, false);
+            }
+
+            if (!cap.edges.empty()) {
+                int diag2PtCount = 0;
+                bool hasExplicitHatch = false;
+                for (const auto& ep : cap.edges) {
+                    if (!ep.isSharpOrBoundary || ep.isSeam || ep.edgeIndex <= 0) {
+                        hasExplicitHatch = true;
+                    } else if (ep.points.size() == 2) {
+                        const Vec3 d = (ep.points[1] - ep.points[0]).normalized();
+                        if (std::abs(d.dot(diag45)) > 0.998) ++diag2PtCount;
+                    }
+                }
+
+                std::vector<GpuLineVertex> capLines;
+                for (const auto& ep : cap.edges) {
+                    if (ep.points.size() < 2) continue;
+                    bool isHatch = !ep.isSharpOrBoundary || ep.isSeam || ep.edgeIndex <= 0;
+                    if (!isHatch && !hasExplicitHatch && diag2PtCount >= 3 && ep.points.size() == 2) {
+                        const Vec3 d = (ep.points[1] - ep.points[0]).normalized();
+                        if (std::abs(d.dot(diag45)) > 0.998) {
+                            isHatch = true;
+                        }
+                    }
+
+                    const ColorRgba lc = isHatch
+                        ? ColorRgba{0.22f, 0.18f, 0.14f, 0.78f}  // Thin dark 45° hatch lines
+                        : ColorRgba{0.96f, 0.34f, 0.08f, 1.00f}; // Bright NX orange-red cut contour
+
+                    for (std::size_t i = 0; i + 1 < ep.points.size(); ++i) {
+                        const Vec3 a = ep.points[i] - secN * 0.02;
+                        const Vec3 b = ep.points[i + 1] - secN * 0.02;
+                        capLines.push_back(GpuLineVertex{
+                            static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z),
+                            lc.r, lc.g, lc.b, lc.a});
+                        capLines.push_back(GpuLineVertex{
+                            static_cast<float>(b.x), static_cast<float>(b.y), static_cast<float>(b.z),
+                            lc.r, lc.g, lc.b, lc.a});
+                    }
+                }
+
+                if (!capLines.empty()) {
+                    lineShader_->bind();
+                    lineShader_->setUniformValue("uScreenSpaceNdc", 0);
+                    lineShader_->setUniformValue("uModel", identityMat);
+                    lineShader_->setUniformValue("uMVP", vpMat);
+                    lineShader_->setUniformValue("uSectionEnabled", 0);
+
+                    glEnable(GL_BLEND);
+                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                    glLineWidth(1.0f);
+
+                    glBufferData(
+                        GL_ARRAY_BUFFER,
+                        static_cast<GLsizeiptr>(capLines.size() * sizeof(GpuLineVertex)),
+                        capLines.data(),
+                        GL_STREAM_DRAW);
+                    glEnableVertexAttribArray(0);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(0));
+                    glEnableVertexAttribArray(1);
+                    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(3 * sizeof(float)));
+                    glDisableVertexAttribArray(2);
+                    glDisableVertexAttribArray(3);
+
+                    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(capLines.size()));
+                    lineShader_->release();
+                }
+            }
         }
     }
 
@@ -1161,9 +2295,9 @@ void Viewport3D::paintGL() {
             : ColorRgba{0.95f, 0.48f, 0.0f, 0.95f};
 
         glDepthMask(GL_FALSE);
-        drawRenderMeshSolid(previewMesh_, identityMat, prevCol, 0.3f, 0.4f, 0.48f, 3, kNullTag, kNullTag);
+        drawRenderMeshSolid(previewMesh_, identityMat, prevCol, 0.3f, 0.4f, 0.48f, 3, kNullTag, kNullTag, kNullTag);
         glDepthMask(GL_TRUE);
-        drawRenderMeshEdges(previewMesh_, identityMat, prevEdgeCol, true, kNullTag, kNullTag);
+        drawRenderMeshEdges(previewMesh_, identityMat, prevEdgeCol, true, kNullTag, kNullTag, kNullTag);
     }
 
     // 4. Interference Volume Highlight Meshes (Vivid Crimson)
@@ -1172,8 +2306,8 @@ void Viewport3D::paintGL() {
         glDepthMask(GL_FALSE);
         for (const auto& im : interferenceMeshes_) {
             drawRenderMeshSolid(im, identityMat, ColorRgba{0.96f, 0.12f, 0.16f, 1.0f},
-                                0.2f, 0.35f, 0.76f, 3, kNullTag, kNullTag);
-            drawRenderMeshEdges(im, identityMat, ColorRgba{1.0f, 0.2f, 0.2f, 1.0f}, true, kNullTag, kNullTag);
+                                0.2f, 0.35f, 0.76f, 3, kNullTag, kNullTag, kNullTag);
+            drawRenderMeshEdges(im, identityMat, ColorRgba{1.0f, 0.2f, 0.2f, 1.0f}, true, kNullTag, kNullTag, kNullTag);
         }
         glDepthMask(GL_TRUE);
     }
@@ -1229,26 +2363,24 @@ void Viewport3D::paintGL() {
             drawOverlayHudAndSketch(hudPainter);
         }
 
-        static std::unique_ptr<QOpenGLShaderProgram> sHudShader;
-        static unsigned int sHudTex = 0;
-        if (!sHudShader) {
-            sHudShader = std::make_unique<QOpenGLShaderProgram>();
-            sHudShader->addShaderFromSourceCode(QOpenGLShader::Vertex,
+        if (!hudShader_) {
+            hudShader_ = std::make_unique<QOpenGLShaderProgram>();
+            hudShader_->addShaderFromSourceCode(QOpenGLShader::Vertex,
                 "#version 330 core\n"
                 "layout(location = 0) in vec3 aPos;\n"
                 "layout(location = 1) in vec4 aUv;\n"
                 "out vec2 vUv;\n"
                 "void main() { vUv = aUv.xy; gl_Position = vec4(aPos.xy, 0.0, 1.0); }\n");
-            sHudShader->addShaderFromSourceCode(QOpenGLShader::Fragment,
+            hudShader_->addShaderFromSourceCode(QOpenGLShader::Fragment,
                 "#version 330 core\n"
                 "in vec2 vUv;\n"
                 "uniform sampler2D uHudTex;\n"
                 "out vec4 FragColor;\n"
                 "void main() { FragColor = texture(uHudTex, vUv); }\n");
-            sHudShader->link();
+            hudShader_->link();
         }
-        if (sHudTex == 0) {
-            glGenTextures(1, &sHudTex);
+        if (hudTex_ == 0) {
+            glGenTextures(1, &hudTex_);
         }
 
         glDisable(GL_DEPTH_TEST);
@@ -1258,7 +2390,7 @@ void Viewport3D::paintGL() {
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
 
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, sHudTex);
+        glBindTexture(GL_TEXTURE_2D, hudTex_);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1278,8 +2410,8 @@ void Viewport3D::paintGL() {
 
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        sHudShader->bind();
-        sHudShader->setUniformValue("uHudTex", 0);
+        hudShader_->bind();
+        hudShader_->setUniformValue("uHudTex", 0);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(hudQuad)), hudQuad.data(), GL_STREAM_DRAW);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(0));
@@ -1288,7 +2420,7 @@ void Viewport3D::paintGL() {
         glDisableVertexAttribArray(2);
         glDisableVertexAttribArray(3);
         glDrawArrays(GL_TRIANGLES, 0, 6);
-        sHudShader->release();
+        hudShader_->release();
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 
@@ -1306,13 +2438,13 @@ void Viewport3D::paintGL() {
 }
 
 // ============================================================================
-// 2D QPainter Overlays (Datum CSYS, PMI, Heatmap, WCS Triad, ViewCube, Sketch)
+// 2D QPainter Overlays (Datum CSYS, Multi-Slot Highlights, Snap, Measure, Box, Assy, Sketch)
 // ============================================================================
 
 void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
 
-    // 1. Origin Datum CSYS + Active Datum Planes
+    // 1. Origin Datum CSYS + Active Datum Planes / Axes
     if (!isInSketchTask()) {
         drawDatumCsysOverlay(painter);
     }
@@ -1322,42 +2454,172 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         drawSketchCanvasOverlay(painter);
     }
 
-    // 3. Thick Anti-Aliased Highlight Overlay for Selected / Hovered Edges & Vertices
-    if (partDoc_ && !isInSketchTask()) {
-        for (const auto& b : partDoc_->activeBodies()) {
-            for (const auto& ep : b.mesh.edges) {
-                bool sel = false;
-                for (const auto& r : selectedRefs_) {
-                    if ((r.bodyFeatureTag == kNullTag || r.bodyFeatureTag == b.bodyTag || r.bodyFeatureTag == b.ownerFeatureTag) &&
-                        r.kind == SubshapeKind::Edge && r.transientIndex == ep.edgeIndex) {
-                        sel = true;
-                        break;
-                    }
+    // 3. Thick Anti-Aliased Multi-Slot Highlight Overlay for Selected / Slot1 / Slot2 / Hovered Edges & Vertices
+    if (!isInSketchTask() || sketchTool_ == SketchInteractiveTool::SketchProject3D) {
+        auto edgeRefsMatch = [](const std::vector<TopoRef>& refs, SafeTag compTag, SafeTag bodyTag, SafeTag featTag, int edgeIdx) -> bool {
+            for (const auto& r : refs) {
+                if (refMatchesBodyOwner(r, compTag, bodyTag, featTag) &&
+                    r.kind == SubshapeKind::Edge && r.transientIndex == edgeIdx) {
+                    return true;
                 }
-                const bool hov = hoverHit_.has_value() &&
-                                 (hoverHit_->objectTag == b.bodyTag || hoverHit_->objectTag == b.ownerFeatureTag) &&
-                                 hoverHit_->kind == SubshapeKind::Edge &&
-                                 hoverHit_->subshapeIndex == ep.edgeIndex;
-                if (!sel && !hov) continue;
+            }
+            return false;
+        };
+
+        auto drawBodyHighlights = [&](const SceneBodyObject& b, SafeTag compTag, const RigidTransform& xf) {
+            // Edges
+            for (const auto& ep : b.mesh.edges) {
+                int hl = 0;
+                if (!slot1OrangeRefs_.empty() && edgeRefsMatch(slot1OrangeRefs_, compTag, b.bodyTag, b.ownerFeatureTag, ep.edgeIndex)) {
+                    hl = 1;
+                } else if (!slot2CyanRefs_.empty() && edgeRefsMatch(slot2CyanRefs_, compTag, b.bodyTag, b.ownerFeatureTag, ep.edgeIndex)) {
+                    hl = 2;
+                } else if (slot1OrangeRefs_.empty() && edgeRefsMatch(selectedRefs_, compTag, b.bodyTag, b.ownerFeatureTag, ep.edgeIndex)) {
+                    hl = 1;
+                } else if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag, b.ownerFeatureTag) &&
+                           hoverHit_->kind == SubshapeKind::Edge && hoverHit_->subshapeIndex == ep.edgeIndex) {
+                    hl = 3;
+                }
+                if (hl == 0) continue;
 
                 QPainterPath edgePath;
                 bool started = false;
-                for (const Vec3& wp : ep.points) {
+                for (const Vec3& localPt : ep.points) {
                     bool inFront = false;
-                    const QPointF sp = worldToScreen(wp, &inFront);
+                    const QPointF sp = worldToScreen(xf.applyPoint(localPt), &inFront);
                     if (!inFront) { started = false; continue; }
                     if (!started) { edgePath.moveTo(sp); started = true; }
                     else { edgePath.lineTo(sp); }
                 }
-                painter.setPen(QPen(sel ? QColor("#FF7A00") : QColor("#38BDF8"), sel ? 2.8 : 2.2));
+                const QColor col = (hl == 1) ? QColor("#F57C00")
+                                 : (hl == 2) ? QColor("#0284C7")
+                                             : QColor("#38BDF8");
+                painter.setPen(QPen(col, (hl == 3) ? 2.2 : 2.9, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter.setBrush(Qt::NoBrush);
                 painter.drawPath(edgePath);
+            }
+
+            // Vertices
+            auto drawVertexSet = [&](const std::vector<TopoRef>& refs, const QColor& col) {
+                for (const auto& r : refs) {
+                    if (!refMatchesBodyOwner(r, compTag, b.bodyTag, b.ownerFeatureTag)) continue;
+                    if (r.kind != SubshapeKind::Vertex) continue;
+                    Vec3 wp = r.hasExactPickPoint ? r.exactPickPoint : xf.applyPoint(r.centroid);
+                    if (!r.hasExactPickPoint && !b.brep.isNull() &&
+                        r.transientIndex >= 1 && r.transientIndex <= b.brep.vertexCount()) {
+                        wp = xf.applyPoint(b.brep.vertexPoint(r.transientIndex));
+                    }
+                    bool inFront = false;
+                    const QPointF sp = worldToScreen(wp, &inFront);
+                    if (!inFront) continue;
+                    painter.setPen(QPen(Qt::white, 1.6));
+                    painter.setBrush(col);
+                    painter.drawEllipse(sp, 5.2, 5.2);
+                }
+            };
+
+            if (!slot1OrangeRefs_.empty()) {
+                drawVertexSet(slot1OrangeRefs_, QColor("#F57C00"));
+            } else {
+                drawVertexSet(selectedRefs_, QColor("#F57C00"));
+            }
+            if (!slot2CyanRefs_.empty()) {
+                drawVertexSet(slot2CyanRefs_, QColor("#0284C7"));
+            }
+            if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag, b.ownerFeatureTag) &&
+                hoverHit_->kind == SubshapeKind::Vertex) {
+                bool inFront = false;
+                const QPointF sp = worldToScreen(hoverHit_->hitPoint, &inFront);
+                if (inFront) {
+                    painter.setPen(QPen(Qt::white, 1.5));
+                    painter.setBrush(QColor("#38BDF8"));
+                    painter.drawEllipse(sp, 5.0, 5.0);
+                }
+            }
+        };
+
+        if (assyDoc_ != nullptr) {
+            for (const auto& comp : assyDoc_->components()) {
+                if (!comp.visible || !comp.part) continue;
+                const RigidTransform xf = assyDoc_->effectiveTransform(comp);
+                for (const auto& b : comp.part->activeBodies()) {
+                    drawBodyHighlights(b, comp.instanceTag, xf);
+                }
+            }
+        } else if (partDoc_) {
+            const RigidTransform idXf = RigidTransform::identity();
+            for (const auto& b : partDoc_->activeBodies()) {
+                if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
+                    !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
+                    continue;
+                }
+                drawBodyHighlights(b, kNullTag, idXf);
             }
         }
     }
 
+    // 3B. Exact 3D Point-Snap Hover Marker Glyph & Badge Tag
+    if (!isInSketchTask() && hoverHit_.has_value() && !hoverSnapBadge_.empty()) {
+        bool inFront = false;
+        const QPointF sp = worldToScreen(hoverHit_->hitPoint, &inFront);
+        if (inFront) {
+            const QString badge = QString::fromStdString(hoverSnapBadge_);
+            const QColor snapCol("#F57C00");
+            painter.setPen(QPen(QColor(15, 23, 42, 170), 3.6));
+            painter.setBrush(Qt::NoBrush);
+
+            auto strokeSnapGlyph = [&](const QPen& pen) {
+                painter.setPen(pen);
+                painter.setBrush(Qt::NoBrush);
+                if (badge.contains(QStringLiteral("端点")) || pointSnapMode_ == PointSnapMode::Endpoint ||
+                    hoverHit_->kind == SubshapeKind::Vertex) {
+                    painter.drawRect(QRectF(sp.x() - 5.2, sp.y() - 5.2, 10.4, 10.4));
+                } else if (badge.contains(QStringLiteral("中点")) || pointSnapMode_ == PointSnapMode::Midpoint) {
+                    QPolygonF tri;
+                    tri << QPointF(sp.x(), sp.y() - 6.5)
+                        << QPointF(sp.x() - 5.8, sp.y() + 4.8)
+                        << QPointF(sp.x() + 5.8, sp.y() + 4.8);
+                    painter.drawPolygon(tri);
+                } else if (badge.contains(QStringLiteral("圆心")) || badge.contains(QStringLiteral("中心")) ||
+                           pointSnapMode_ == PointSnapMode::ArcCenter) {
+                    painter.drawEllipse(sp, 5.8, 5.8);
+                    painter.drawLine(QPointF(sp.x() - 8.2, sp.y()), QPointF(sp.x() + 8.2, sp.y()));
+                    painter.drawLine(QPointF(sp.x(), sp.y() - 8.2), QPointF(sp.x(), sp.y() + 8.2));
+                } else if (badge.contains(QStringLiteral("象限")) || pointSnapMode_ == PointSnapMode::Quadrant) {
+                    QPolygonF dia;
+                    dia << QPointF(sp.x(), sp.y() - 6.5)
+                        << QPointF(sp.x() + 6.5, sp.y())
+                        << QPointF(sp.x(), sp.y() + 6.5)
+                        << QPointF(sp.x() - 6.5, sp.y());
+                    painter.drawPolygon(dia);
+                } else {
+                    painter.drawLine(QPointF(sp.x() - 6.2, sp.y()), QPointF(sp.x() + 6.2, sp.y()));
+                    painter.drawLine(QPointF(sp.x(), sp.y() - 6.2), QPointF(sp.x(), sp.y() + 6.2));
+                    painter.drawEllipse(sp, 2.0, 2.0);
+                }
+            };
+
+            strokeSnapGlyph(QPen(QColor(15, 23, 42, 180), 3.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            strokeSnapGlyph(QPen(snapCol, 2.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+
+            QFont sFont(QStringLiteral("Microsoft YaHei UI"), 7);
+            sFont.setBold(true);
+            painter.setFont(sFont);
+            const double bw = std::max(36.0, QFontMetricsF(sFont).horizontalAdvance(badge) + 12.0);
+            const QRectF tagRect(
+                std::clamp(sp.x() + 10.0, 4.0, std::max(4.0, width() - bw - 4.0)),
+                std::clamp(sp.y() - 20.0, 4.0, std::max(4.0, height() - 22.0)),
+                bw, 17.0);
+            painter.setPen(QPen(QColor("#FFFBEB"), 0.9));
+            painter.setBrush(snapCol);
+            painter.drawRoundedRect(tagRect, 4.0, 4.0);
+            painter.setPen(Qt::white);
+            painter.drawText(tagRect, Qt::AlignCenter, badge);
+        }
+    }
+
     // 4. 3D PMI MBD Annotations (Projected Leaders, Dimensions & GD&T Feature Control Frames)
-    if (partDoc_ && !partDoc_->pmiAnnotations().empty()) {
+    if (assyDoc_ == nullptr && partDoc_ && !partDoc_->pmiAnnotations().empty()) {
         QFont pmiFont(QStringLiteral("Microsoft YaHei UI"), 8);
         pmiFont.setBold(true);
         painter.setFont(pmiFont);
@@ -1414,10 +2676,19 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         }
     }
 
-    // 5. 3D Direct Manipulation Arrow Handle
+    // 5. Assembly Explosion Trace Lines + 6-DOF Component Move Triad
+    drawExplosionTracesAndTriad(painter);
+
+    // 6. 3D Direct Manipulation Arrow Handle
     drawManipulatorOverlay(painter);
 
-    // 6. Scalar Heatmap Rainbow Colorbar Legend
+    // 7. 3D Engineering Measurement Callout Overlay
+    drawMeasurementOverlay(painter);
+
+    // 8. Rubber-Band Box Selection Rectangle
+    drawBoxSelectionOverlay(painter);
+
+    // 9. Scalar Heatmap Rainbow Colorbar Legend
     if (renderStyle_ == RenderStyleMode::ScalarHeatmap) {
         const double barX = width() - 92.0;
         const double barY = 152.0;
@@ -1460,7 +2731,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         }
     }
 
-    // 7. Top-Left Mode Pill + Bottom-Left WCS Triad + Top-Right Interactive ViewCube
+    // 10. Top-Left Mode Pill + Bottom-Left WCS Triad + Top-Right Interactive ViewCube
     {
         QString badgeText = QStringLiteral("带边着色");
         if (isInSketchTask()) {
@@ -1477,7 +2748,10 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             case RenderStyleMode::ScalarHeatmap:   badgeText = QStringLiteral("工程云图 (Heatmap)"); break;
             }
             if (sectionEnabled_) {
-                badgeText += QStringLiteral("  ·  剖切开启");
+                badgeText += QStringLiteral("  ·  剖切封盖开启");
+            }
+            if (assyDoc_ && assyDoc_->isExplodedViewActive()) {
+                badgeText += QStringLiteral("  ·  爆炸视图");
             }
         }
 
@@ -1547,7 +2821,7 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
     };
 
     const double adaptiveAxisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
-    if (partDoc_ && !partDoc_->activeDatums().empty()) {
+    if (assyDoc_ == nullptr && partDoc_ && !partDoc_->activeDatums().empty()) {
         for (const auto& d : partDoc_->activeDatums()) {
             if (d.kind == FeatureKind::DatumCsys) {
                 renderCsys(d.csys, adaptiveAxisLen);
@@ -1561,6 +2835,16 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
                 painter.setPen(QPen(QColor("#0284C7"), 1.3, Qt::DashDotLine));
                 painter.setBrush(QColor(14, 165, 233, 35));
                 painter.drawPolygon(pl);
+            } else if (d.kind == FeatureKind::DatumAxis) {
+                const double s = std::max(25.0, d.displayHalfSizeMm);
+                bool v0 = false, v1 = false;
+                const QPointF p0 = worldToScreen(d.csys.origin - d.csys.zAxis * s, &v0);
+                const QPointF p1 = worldToScreen(d.csys.origin + d.csys.zAxis * s, &v1);
+                if (v0 && v1) {
+                    painter.setPen(QPen(QColor("#0284C7"), 1.6, Qt::DashDotLine));
+                    painter.drawLine(p0, p1);
+                    drawHudArrow(painter, (p0 + p1) * 0.5, p1, QColor("#0284C7"), 1.6, 5.8);
+                }
             }
         }
     } else {
@@ -1758,7 +3042,6 @@ void Viewport3D::drawManipulatorOverlay(QPainter& painter) {
         return;
     }
 
-    // Outer Halo + Bold Shaded Shaft + Origin Grip + Cone Arrowhead
     const QColor glowCol = draggingManipulator_ ? QColor(255, 165, 0, 120) : QColor(232, 116, 0, 75);
     painter.setPen(QPen(glowCol, 8.0, Qt::SolidLine, Qt::RoundCap));
     painter.drawLine(s0, s1);
@@ -1783,7 +3066,6 @@ void Viewport3D::drawManipulatorOverlay(QPainter& painter) {
     painter.setBrush(draggingManipulator_ ? QColor("#FACC15") : QColor("#F59E0B"));
     painter.drawPolygon(cone);
 
-    // Position On-Canvas Dimension Box right beside the arrow tip
     if (onCanvasInput_) {
         const int boxX = std::clamp(qRound(s1.x() + 16.0), 8, std::max(8, width() - onCanvasInput_->width() - 8));
         const int boxY = std::clamp(qRound(s1.y() - 12.0), 8, std::max(8, height() - onCanvasInput_->height() - 8));
@@ -1812,6 +3094,398 @@ bool Viewport3D::hitTestManipulator(const QPoint& pos) const {
 
     if (std::hypot(pos.x() - s1.x(), pos.y() - s1.y()) <= 16.0) return true;
     return distancePointToSegment2D(QPointF(pos), s0, s1) <= 9.0;
+}
+
+void Viewport3D::drawMeasurementOverlay(QPainter& painter) {
+    if (!measurementOverlay_.active) return;
+
+    const bool dark = (themeMode_ == ThemeMode::HorizonDark);
+
+    auto drawCalloutPill = [&](const QPointF& anchor, const QString& mainTxt, const QString& subTxt, const QColor& accentCol) {
+        const QString primary = mainTxt.isEmpty()
+            ? QStringLiteral("%1 mm").arg(measurementOverlay_.primaryValueMm, 0, 'f', 3)
+            : mainTxt;
+
+        QFont mainFont(QStringLiteral("Microsoft YaHei UI"), 9);
+        mainFont.setBold(true);
+        QFont subFont(QStringLiteral("Microsoft YaHei UI"), 8);
+        subFont.setBold(false);
+
+        const QFontMetricsF fmMain(mainFont);
+        const QFontMetricsF fmSub(subFont);
+
+        const bool hasSub = !subTxt.trimmed().isEmpty();
+        const double w = std::max({84.0, fmMain.horizontalAdvance(primary) + 22.0,
+                                   hasSub ? (fmSub.horizontalAdvance(subTxt) + 22.0) : 0.0});
+        const double h = hasSub ? 42.0 : 26.0;
+
+        const double left = std::clamp(anchor.x() - w * 0.5, 8.0, std::max(8.0, width() - w - 8.0));
+        const double top  = std::clamp(anchor.y() - h * 0.5, 8.0, std::max(8.0, height() - h - 8.0));
+        const QRectF rect(left, top, w, h);
+
+        // Soft backdrop shadow + high-contrast pill
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(15, 23, 42, 70));
+        painter.drawRoundedRect(rect.translated(0.0, 2.0), 8.0, 8.0);
+
+        painter.setPen(QPen(accentCol, 1.8));
+        painter.setBrush(dark ? QColor(15, 23, 42, 242) : QColor(255, 255, 255, 246));
+        painter.drawRoundedRect(rect, 8.0, 8.0);
+
+        painter.setFont(mainFont);
+        painter.setPen(dark ? QColor("#F8FAFC") : QColor("#0F172A"));
+        if (hasSub) {
+            painter.drawText(QRectF(left + 8.0, top + 3.0, w - 16.0, 20.0), Qt::AlignCenter, primary);
+            painter.setFont(subFont);
+            painter.setPen(dark ? QColor("#7DD3FC") : QColor("#0284C7"));
+            painter.drawText(QRectF(left + 8.0, top + 21.0, w - 16.0, 18.0), Qt::AlignCenter, subTxt);
+        } else {
+            painter.drawText(rect, Qt::AlignCenter, primary);
+        }
+    };
+
+    if (!measurementOverlay_.isDualEntity) {
+        bool visA = false;
+        const QPointF sA = worldToScreen(measurementOverlay_.pointA, &visA);
+        if (!visA) return;
+
+        const QPointF badgeCenter(
+            std::clamp(sA.x() + 72.0, 60.0, std::max(60.0, width() - 90.0)),
+            std::clamp(sA.y() - 48.0, 36.0, std::max(36.0, height() - 48.0)));
+
+        drawHudArrow(painter, badgeCenter, sA, QColor("#F57C00"), 2.1, 7.0);
+        painter.setPen(QPen(Qt::white, 1.6));
+        painter.setBrush(QColor("#F57C00"));
+        painter.drawEllipse(sA, 5.0, 5.0);
+
+        drawCalloutPill(badgeCenter, measurementOverlay_.badgeText, measurementOverlay_.subBadgeText, QColor("#F57C00"));
+        return;
+    }
+
+    // Dual-Entity Measurement Overlay
+    bool visA = false, visB = false;
+    const QPointF sA = worldToScreen(measurementOverlay_.pointA, &visA);
+    const QPointF sB = worldToScreen(measurementOverlay_.pointB, &visB);
+    if (!visA && !visB) return;
+
+    // 1. Optional Orthogonal ΔX (Red), ΔY (Green), ΔZ (Blue) Component Legs
+    if (measurementOverlay_.showDeltaXYZ) {
+        const Vec3& pA = measurementOverlay_.pointA;
+        const Vec3& pB = measurementOverlay_.pointB;
+        const Vec3 pX{pB.x, pA.y, pA.z};
+        const Vec3 pXY{pB.x, pB.y, pA.z};
+
+        auto drawDeltaLeg = [&](const Vec3& fromW, const Vec3& toW, double deltaMm, const QString& axisName, const QColor& col) {
+            if (std::abs(deltaMm) < 1e-3) return;
+            bool vf = false, vt = false;
+            const QPointF sf = worldToScreen(fromW, &vf);
+            const QPointF st = worldToScreen(toW, &vt);
+            if (!vf || !vt) return;
+
+            painter.setPen(QPen(col, 1.7, Qt::DashLine, Qt::RoundCap));
+            painter.drawLine(sf, st);
+
+            if (std::hypot(st.x() - sf.x(), st.y() - sf.y()) > 26.0) {
+                QFont df(QStringLiteral("Segoe UI"), 7);
+                df.setBold(true);
+                painter.setFont(df);
+                const QString lbl = QStringLiteral("Δ%1 %2").arg(axisName).arg(std::abs(deltaMm), 0, 'f', 2);
+                const double lw = QFontMetricsF(df).horizontalAdvance(lbl) + 10.0;
+                const QPointF mid = (sf + st) * 0.5;
+                const QRectF tag(mid.x() - lw * 0.5, mid.y() - 8.5, lw, 17.0);
+                painter.setPen(QPen(col, 1.0));
+                painter.setBrush(dark ? QColor(15, 23, 42, 220) : QColor(255, 255, 255, 228));
+                painter.drawRoundedRect(tag, 4.0, 4.0);
+                painter.setPen(col);
+                painter.drawText(tag, Qt::AlignCenter, lbl);
+            }
+        };
+
+        drawDeltaLeg(pA,  pX,  pB.x - pA.x, QStringLiteral("X"), QColor("#EF4444"));
+        drawDeltaLeg(pX,  pXY, pB.y - pA.y, QStringLiteral("Y"), QColor("#16A34A"));
+        drawDeltaLeg(pXY, pB,  pB.z - pA.z, QStringLiteral("Z"), QColor("#2563EB"));
+    }
+
+    // 2. Optional Hole / Cylinder Center-to-Center Teal Axis Line (centerA <-> centerB)
+    if (measurementOverlay_.hasCenterAxis) {
+        bool vCA = false, vCB = false;
+        const QPointF sCA = worldToScreen(measurementOverlay_.centerA, &vCA);
+        const QPointF sCB = worldToScreen(measurementOverlay_.centerB, &vCB);
+        if (vCA && vCB) {
+            const QColor tealCol("#0284C7");
+            painter.setPen(QPen(tealCol, 1.3, Qt::DashDotLine));
+            painter.drawLine(sA, sCA);
+            painter.drawLine(sB, sCB);
+
+            const QPointF midC = (sCA + sCB) * 0.5;
+            if (std::hypot(sCB.x() - sCA.x(), sCB.y() - sCA.y()) > 16.0) {
+                drawHudArrow(painter, midC, sCA, tealCol, 2.0, 6.2);
+                drawHudArrow(painter, midC, sCB, tealCol, 2.0, 6.2);
+            } else {
+                painter.setPen(QPen(tealCol, 2.0));
+                painter.drawLine(sCA, sCB);
+            }
+
+            for (const QPointF& sc : {sCA, sCB}) {
+                painter.setPen(QPen(tealCol, 1.6));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawEllipse(sc, 4.8, 4.8);
+                painter.drawLine(QPointF(sc.x() - 7.0, sc.y()), QPointF(sc.x() + 7.0, sc.y()));
+                painter.drawLine(QPointF(sc.x(), sc.y() - 7.0), QPointF(sc.x(), sc.y() + 7.0));
+            }
+        }
+    }
+
+    // 3. Primary Dimension Line pointA <-> pointB with Filled Arrowheads & Slot-Colored Endpoint Dots
+    const QPointF midAB = (sA + sB) * 0.5;
+    const double segPx = std::hypot(sB.x() - sA.x(), sB.y() - sA.y());
+    painter.setPen(QPen(QColor(15, 23, 42, 110), 4.4, Qt::SolidLine, Qt::RoundCap));
+    painter.drawLine(sA, sB);
+
+    if (segPx > 18.0) {
+        drawHudArrow(painter, midAB, sA, QColor("#F57C00"), 2.3, 6.8);
+        drawHudArrow(painter, midAB, sB, QColor("#F57C00"), 2.3, 6.8);
+    } else {
+        painter.setPen(QPen(QColor("#F57C00"), 2.3, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(sA, sB);
+    }
+
+    painter.setPen(QPen(Qt::white, 1.6));
+    painter.setBrush(QColor("#F57C00"));
+    painter.drawEllipse(sA, 5.0, 5.0);
+
+    painter.setPen(QPen(Qt::white, 1.6));
+    painter.setBrush(QColor("#0284C7"));
+    painter.drawEllipse(sB, 5.0, 5.0);
+
+    // 4. Rounded Pill Callout Badge at Midpoint
+    QPointF perp(0.0, -28.0);
+    if (segPx > 8.0) {
+        const QPointF dir = (sB - sA) / segPx;
+        QPointF n(-dir.y(), dir.x());
+        if (n.y() > 0.0) n = -n;
+        perp = n * 28.0;
+    }
+    const QPointF pillPos = midAB + perp;
+    painter.setPen(QPen(QColor("#F57C00"), 1.2, Qt::DotLine));
+    painter.drawLine(midAB, pillPos);
+    drawCalloutPill(pillPos, measurementOverlay_.badgeText, measurementOverlay_.subBadgeText, QColor("#F57C00"));
+}
+
+void Viewport3D::drawBoxSelectionOverlay(QPainter& painter) {
+    if (!boxSelecting_) return;
+    if (std::abs(boxCurrentPos_.x() - pressMousePos_.x()) <= 4 &&
+        std::abs(boxCurrentPos_.y() - pressMousePos_.y()) <= 4) {
+        return;
+    }
+
+    const QRectF rect = QRectF(pressMousePos_, boxCurrentPos_).normalized();
+    const bool insideWindow = (boxCurrentPos_.x() >= pressMousePos_.x());
+
+    if (insideWindow) {
+        painter.setPen(QPen(QColor("#0284C7"), 1.8, Qt::SolidLine));
+        painter.setBrush(QColor(2, 132, 199, 38));
+    } else {
+        painter.setPen(QPen(QColor("#16A34A"), 1.8, Qt::DashLine));
+        painter.setBrush(QColor(22, 163, 74, 38));
+    }
+    painter.drawRect(rect);
+
+    if (rect.width() > 86.0 && rect.height() > 32.0) {
+        QFont f(QStringLiteral("Microsoft YaHei UI"), 7);
+        f.setBold(true);
+        painter.setFont(f);
+        painter.setPen(insideWindow ? QColor("#0369A1") : QColor("#15803D"));
+        painter.drawText(
+            rect.adjusted(6.0, 4.0, -6.0, -4.0),
+            Qt::AlignBottom | Qt::AlignRight,
+            insideWindow ? QStringLiteral("窗口全包含") : QStringLiteral("相交框选"));
+    }
+}
+
+void Viewport3D::drawExplosionTracesAndTriad(QPainter& painter) {
+    if (!assyDoc_ || isInSketchTask()) return;
+
+    // 1. Exploded View Dash-Dot 3D Trace Lines (#0284C7)
+    if (assyDoc_->isExplodedViewActive()) {
+        const auto traces = assyDoc_->computeExplosionTraceLines();
+        for (const auto& seg : traces) {
+            if ((seg.endWorld - seg.startWorld).lengthSq() < 1e-4) continue;
+            bool visS = false, visE = false;
+            const QPointF s0 = worldToScreen(seg.startWorld, &visS);
+            const QPointF s1 = worldToScreen(seg.endWorld, &visE);
+            if (!visS || !visE) continue;
+
+            painter.setPen(QPen(QColor(15, 23, 42, 70), 3.0, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(s0, s1);
+
+            painter.setPen(QPen(QColor("#0284C7"), 1.8, Qt::DashDotLine, Qt::RoundCap));
+            painter.drawLine(s0, s1);
+
+            painter.setPen(QPen(QColor("#0284C7"), 1.4));
+            painter.setBrush(Qt::white);
+            painter.drawEllipse(s0, 3.2, 3.2);
+            painter.setBrush(QColor("#0284C7"));
+            painter.drawEllipse(s1, 3.4, 3.4);
+        }
+    }
+
+    // 2. 6-DOF Component Move Triad (3 RGB Translation Arrows + 3 Rotation Rings)
+    if (assyMoveCompTag_ != kNullTag) {
+        const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_);
+        if (!comp || !comp->visible || !comp->part) return;
+
+        const Vec3 center = componentWorldCenter(*assyDoc_, *comp);
+        bool visC = false;
+        const QPointF sC = worldToScreen(center, &visC);
+        if (!visC) return;
+
+        const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
+        const double ringRad = axisLen * 0.68;
+
+        struct TriadAxisDef {
+            int transId;
+            int rotId;
+            Vec3 axis;
+            Vec3 ringU;
+            Vec3 ringV;
+            QColor col;
+            const char* label;
+        };
+        const std::array<TriadAxisDef, 3> defs{{
+            {1, 4, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, QColor("#EF4444"), "+X"},
+            {2, 5, {0, 1, 0}, {0, 0, 1}, {1, 0, 0}, QColor("#16A34A"), "+Y"},
+            {3, 6, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, QColor("#2563EB"), "+Z"},
+        }};
+
+        // Rotation Ring Handles (4..6)
+        for (const auto& d : defs) {
+            const bool activeRing = (activeAssyTriadAxis_ == d.rotId);
+            const QColor ringCol = activeRing ? QColor("#FACC15") : d.col;
+            QPainterPath arcPath;
+            for (int i = 0; i <= 20; ++i) {
+                const double ang = (15.0 + 60.0 * (i / 20.0)) * kPi / 180.0;
+                const Vec3 wp = center + (d.ringU * std::cos(ang) + d.ringV * std::sin(ang)) * ringRad;
+                const QPointF sp = worldToScreen(wp);
+                if (i == 0) arcPath.moveTo(sp);
+                else arcPath.lineTo(sp);
+            }
+            painter.setPen(QPen(QColor(15, 23, 42, 110), 4.6, Qt::SolidLine, Qt::RoundCap));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(arcPath);
+
+            painter.setPen(QPen(ringCol, activeRing ? 3.2 : 2.3, Qt::SolidLine, Qt::RoundCap));
+            painter.drawPath(arcPath);
+
+            const double midAng = 45.0 * kPi / 180.0;
+            const QPointF bead = worldToScreen(center + (d.ringU * std::cos(midAng) + d.ringV * std::sin(midAng)) * ringRad);
+            painter.setPen(QPen(Qt::white, 1.3));
+            painter.setBrush(ringCol);
+            painter.drawEllipse(bead, activeRing ? 5.2 : 4.2, activeRing ? 5.2 : 4.2);
+        }
+
+        // Translation Arrow Handles (1..3)
+        QFont f(QStringLiteral("Segoe UI"), 8);
+        f.setBold(true);
+        painter.setFont(f);
+
+        for (const auto& d : defs) {
+            const bool activeTrans = (activeAssyTriadAxis_ == d.transId);
+            const QColor col = activeTrans ? QColor("#FACC15") : d.col;
+            bool visT = false;
+            const QPointF sTip = worldToScreen(center + d.axis * axisLen, &visT);
+            if (!visT) continue;
+
+            painter.setPen(QPen(QColor(15, 23, 42, 110), 5.2, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(sC, sTip);
+            drawHudArrow(painter, sC, sTip, col, activeTrans ? 3.5 : 2.7, 7.6);
+
+            painter.setPen(col);
+            painter.drawText(sTip + QPointF(5.0, -4.0), QString::fromUtf8(d.label));
+        }
+
+        painter.setPen(QPen(QColor("#0F172A"), 1.5));
+        painter.setBrush(QColor("#F8FAFC"));
+        painter.drawEllipse(sC, 4.8, 4.8);
+    }
+}
+
+int Viewport3D::hitTestAssemblyTriad(const QPoint& pos) const {
+    if (!assyDoc_ || assyMoveCompTag_ == kNullTag || isInSketchTask()) {
+        return 0;
+    }
+    const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_);
+    if (!comp || !comp->visible || !comp->part) {
+        return 0;
+    }
+
+    const Vec3 center = componentWorldCenter(*assyDoc_, *comp);
+    bool visC = false;
+    const QPointF sC = worldToScreen(center, &visC);
+    if (!visC) return 0;
+
+    const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
+    const double ringRad = axisLen * 0.68;
+    const QPointF p(pos);
+
+    struct AxisHitDef {
+        int transId;
+        int rotId;
+        Vec3 axis;
+        Vec3 ringU;
+        Vec3 ringV;
+    };
+    const std::array<AxisHitDef, 3> triadDefs{{
+        {1, 4, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
+        {2, 5, {0, 1, 0}, {0, 0, 1}, {1, 0, 0}},
+        {3, 6, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}},
+    }};
+
+    int bestAxis = 0;
+    double bestDist = 14.0;
+
+    // 1. Check arrow tips & ring grab beads first
+    for (const auto& d : triadDefs) {
+        const QPointF sTip = worldToScreen(center + d.axis * axisLen);
+        const double dTip = std::hypot(p.x() - sTip.x(), p.y() - sTip.y());
+        if (dTip < bestDist) {
+            bestDist = dTip;
+            bestAxis = d.transId;
+        }
+        const double midAng = 45.0 * kPi / 180.0;
+        const QPointF sBead = worldToScreen(center + (d.ringU * std::cos(midAng) + d.ringV * std::sin(midAng)) * ringRad);
+        const double dBead = std::hypot(p.x() - sBead.x(), p.y() - sBead.y());
+        if (dBead < bestDist) {
+            bestDist = dBead;
+            bestAxis = d.rotId;
+        }
+    }
+    if (bestAxis != 0) return bestAxis;
+
+    // 2. Check ring arcs & arrow shafts
+    bestDist = 9.5;
+    for (const auto& d : triadDefs) {
+        QPointF prev;
+        for (int i = 0; i <= 16; ++i) {
+            const double ang = (15.0 + 60.0 * (i / 16.0)) * kPi / 180.0;
+            const QPointF cur = worldToScreen(center + (d.ringU * std::cos(ang) + d.ringV * std::sin(ang)) * ringRad);
+            if (i > 0) {
+                const double segD = distancePointToSegment2D(p, prev, cur);
+                if (segD < bestDist) {
+                    bestDist = segD;
+                    bestAxis = d.rotId;
+                }
+            }
+            prev = cur;
+        }
+        const QPointF sTip = worldToScreen(center + d.axis * axisLen);
+        const double shaftD = distancePointToSegment2D(p, sC, sTip);
+        if (shaftD < bestDist) {
+            bestDist = shaftD;
+            bestAxis = d.transId;
+        }
+    }
+    return bestAxis;
 }
 
 // ============================================================================
@@ -1868,29 +3542,36 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     painter.setPen(QColor("#16A34A")); painter.drawText(uvToScreen(Vec2{0.0, majorStep * 4.15}) + QPointF(4, -2), QStringLiteral("+YC"));
 
     // 2. Determine DOF Color for Sketch Curves
-    QColor dofColor = dark ? QColor("#38BDF8") : QColor("#0369A1"); // UnderConstrained Royal Blue
+    QColor dofColor = dark ? QColor("#38BDF8") : QColor("#0369A1");
     if (lastSolveReport_.state == SketchDofState::FullyConstrained) {
-        dofColor = dark ? QColor("#22C55E") : QColor("#15803D"); // Emerald Green
+        dofColor = dark ? QColor("#22C55E") : QColor("#15803D");
     } else if (lastSolveReport_.state == SketchDofState::OverConstrained) {
-        dofColor = dark ? QColor("#F87171") : QColor("#DC2626"); // OverConstrained Crimson
+        dofColor = dark ? QColor("#F87171") : QColor("#DC2626");
     }
 
-    // 3. Draw All Sketch Curves
-    for (const auto& c : activeSketch_->curves()) {
-        if (c.construction) {
-            painter.setPen(QPen(dark ? QColor("#94A3B8") : QColor("#64748B"), 1.5, Qt::DashDotLine));
-        } else {
-            painter.setPen(QPen(dofColor, 2.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    auto pickedEntityRank = [&](int id, bool isPoint) -> int {
+        for (std::size_t i = 0; i < pickedSketchEntities_.size(); ++i) {
+            if (pickedSketchEntities_[i].first == id && pickedSketchEntities_[i].second == isPoint) {
+                return static_cast<int>(i);
+            }
         }
-        painter.setBrush(Qt::NoBrush);
+        return -1;
+    };
 
+    int pendingCurveA = 0;
+    if (!strokePointsUV_.empty() &&
+        (sketchTool_ == SketchInteractiveTool::SketchFillet ||
+         sketchTool_ == SketchInteractiveTool::SketchChamfer ||
+         sketchTool_ == SketchInteractiveTool::SketchMirror)) {
+        pendingCurveA = static_cast<int>(std::round(strokePointsUV_.front().x));
+    }
+
+    auto strokeCurveGeometry = [&](const SketchCurveEntity& c) {
         switch (c.type) {
         case SketchCurveType::LineSegment: {
             const auto* pa = activeSketch_->findPoint(c.p1);
             const auto* pb = activeSketch_->findPoint(c.p2);
-            if (pa && pb) {
-                painter.drawLine(uvToScreen(pa->pos), uvToScreen(pb->pos));
-            }
+            if (pa && pb) painter.drawLine(uvToScreen(pa->pos), uvToScreen(pb->pos));
             break;
         }
         case SketchCurveType::Circle: {
@@ -1968,14 +3649,53 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
             break;
         }
         }
+    };
+
+    // 3. Draw All Sketch Curves (with Magenta / Cyan Highlight for PickConstraintEntities!)
+    for (const auto& c : activeSketch_->curves()) {
+        const int pickRank = pickedEntityRank(c.id, false);
+        painter.setBrush(Qt::NoBrush);
+
+        if (pickRank >= 0) {
+            const QColor hlCol = (pickRank == 0) ? QColor("#D946EF") : QColor("#06B6D4");
+            painter.setPen(QPen(QColor(hlCol.red(), hlCol.green(), hlCol.blue(), 95), 6.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            strokeCurveGeometry(c);
+            painter.setPen(QPen(hlCol, 3.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            strokeCurveGeometry(c);
+            continue;
+        }
+
+        if (c.id == pendingCurveA) {
+            painter.setPen(QPen(QColor("#F57C00"), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            strokeCurveGeometry(c);
+            continue;
+        }
+
+        if (c.construction) {
+            painter.setPen(QPen(dark ? QColor("#94A3B8") : QColor("#64748B"), 1.5, Qt::DashDotLine));
+        } else {
+            painter.setPen(QPen(dofColor, 2.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        }
+        strokeCurveGeometry(c);
     }
 
-    // 4. Draw All Sketch Points
+    // 4. Draw All Sketch Points (with Magenta / Cyan Highlight when Picked!)
     for (const auto& pt : activeSketch_->points()) {
         const QPointF sp = uvToScreen(pt.pos);
-        painter.setPen(QPen(dark ? QColor("#0F172A") : QColor("#FFFFFF"), 1.2));
-        painter.setBrush(pt.fixed ? QColor("#D97706") : dofColor);
-        painter.drawEllipse(sp, 3.3, 3.3);
+        const int pickRank = pickedEntityRank(pt.id, true);
+        if (pickRank >= 0) {
+            const QColor hlCol = (pickRank == 0) ? QColor("#D946EF") : QColor("#06B6D4");
+            painter.setPen(QPen(hlCol, 2.0));
+            painter.setBrush(QColor(hlCol.red(), hlCol.green(), hlCol.blue(), 65));
+            painter.drawEllipse(sp, 6.8, 6.8);
+            painter.setPen(QPen(Qt::white, 1.3));
+            painter.setBrush(hlCol);
+            painter.drawEllipse(sp, 4.2, 4.2);
+        } else {
+            painter.setPen(QPen(dark ? QColor("#0F172A") : QColor("#FFFFFF"), 1.2));
+            painter.setBrush(pt.fixed ? QColor("#D97706") : dofColor);
+            painter.drawEllipse(sp, 3.3, 3.3);
+        }
     }
 
     // 5. Draw Geometric Constraint Badges (H, V, ⊥, T, =, ◎, ∥)
@@ -2017,7 +3737,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         painter.drawText(bRect, Qt::AlignCenter, glyph);
     }
 
-    // 6. Draw Driving Sketch Dimensions (Double-clickable!)
+    // 6. Draw Driving Sketch Dimensions (Draggable & Double-Clickable!)
     QFont dimFont(QStringLiteral("Segoe UI"), 8);
     dimFont.setBold(true);
     painter.setFont(dimFont);
@@ -2026,31 +3746,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     for (const auto& dim : activeSketch_->dimensions()) {
         Vec2 anchorA{0, 0}, anchorB{0, 0};
         bool hasTwo = false;
-
-        if (dim.kind == SketchDimensionKind::Radius || dim.kind == SketchDimensionKind::Diameter) {
-            const auto* cv = activeSketch_->findCurve(dim.entityA);
-            if (!cv) continue;
-            const auto* cp = activeSketch_->findPoint(cv->p1);
-            if (!cp) continue;
-            anchorA = cp->pos;
-            anchorB = cp->pos + Vec2{cv->radius * 0.7071, cv->radius * 0.7071};
-        } else if (dim.entityAIsPoint && dim.entityBIsPoint) {
-            const auto* pa = activeSketch_->findPoint(dim.entityA);
-            const auto* pb = activeSketch_->findPoint(dim.entityB);
-            if (!pa || !pb) continue;
-            anchorA = pa->pos;
-            anchorB = pb->pos;
-            hasTwo = true;
-        } else if (!dim.entityAIsPoint) {
-            const auto* cv = activeSketch_->findCurve(dim.entityA);
-            if (!cv) continue;
-            const auto* pa = activeSketch_->findPoint(cv->p1);
-            const auto* pb = activeSketch_->findPoint(cv->p2);
-            if (!pa || !pb) continue;
-            anchorA = pa->pos;
-            anchorB = pb->pos;
-            hasTwo = true;
-        } else {
+        if (!computeDimensionAnchors(*activeSketch_, dim, anchorA, anchorB, hasTwo)) {
             continue;
         }
 
@@ -2060,7 +3756,10 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         const QPointF sB = uvToScreen(anchorB);
         const QPointF sL = uvToScreen(labelUV);
 
-        const QColor dCol = dim.conflicting ? QColor("#DC2626") : (dark ? QColor("#FBBF24") : QColor("#006487"));
+        const bool isDraggingThis = (draggingSketchDimId_ == dim.id);
+        const QColor dCol = dim.conflicting ? QColor("#DC2626")
+                          : isDraggingThis  ? QColor("#F57C00")
+                          : (dark ? QColor("#FBBF24") : QColor("#006487"));
         painter.setPen(QPen(dCol, 1.2));
         if (hasTwo) {
             const QPointF delta = sL - (sA + sB) * 0.5;
@@ -2075,10 +3774,12 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         }
 
         QString prefix;
+        QString suffix;
         if (dim.kind == SketchDimensionKind::Diameter) prefix = QStringLiteral("Φ");
         else if (dim.kind == SketchDimensionKind::Radius) prefix = QStringLiteral("R");
+        else if (dim.kind == SketchDimensionKind::Angular) suffix = QStringLiteral("°");
 
-        QString labelTxt = QStringLiteral("%1%2").arg(prefix).arg(dim.value, 0, 'f', 2);
+        QString labelTxt = QStringLiteral("%1%2%3").arg(prefix).arg(dim.value, 0, 'f', 2).arg(suffix);
         if (!dim.expressionName.empty()) {
             labelTxt = QStringLiteral("%1 = %2").arg(QString::fromStdString(dim.expressionName), labelTxt);
         }
@@ -2088,7 +3789,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
 
         const double boxW = std::max(46.0, dimFm.horizontalAdvance(labelTxt) + 14.0);
         const QRectF pill(sL.x() - boxW * 0.5, sL.y() - 10.5, boxW, 21.0);
-        painter.setPen(QPen(dCol, 1.4));
+        painter.setPen(QPen(dCol, isDraggingThis ? 2.0 : 1.4));
         painter.setBrush(dark ? QColor(24, 32, 42, 240) : QColor(255, 255, 255, 244));
         painter.drawRoundedRect(pill, 4.0, 4.0);
         painter.setPen(dim.conflicting ? QColor("#DC2626") : (dark ? QColor("#F8FAFC") : QColor("#0F172A")));
@@ -2147,9 +3848,38 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
             painter.drawPolygon(rPoly);
             break;
         }
-        case SketchInteractiveTool::ObroundSlot:
-            painter.drawLine(uvToScreen(p0), uvToScreen(strokePointsUV_.size() > 1 ? strokePointsUV_[1] : curUV));
+        case SketchInteractiveTool::ObroundSlot: {
+            if (strokePointsUV_.size() == 1) {
+                painter.drawLine(uvToScreen(p0), uvToScreen(curUV));
+            } else {
+                const Vec2 b = strokePointsUV_[1];
+                const double r = std::max(2.0, distanceVec2ToSegment(curUV, p0, b));
+                const Vec2 axis = b - p0;
+                const double len = axis.length();
+                if (len > 1e-4) {
+                    const Vec2 dir = axis / len;
+                    const Vec2 perp{-dir.y, dir.x};
+                    painter.drawLine(uvToScreen(p0 - perp * r), uvToScreen(b - perp * r));
+                    painter.drawLine(uvToScreen(b + perp * r), uvToScreen(p0 + perp * r));
+                    const double baseA = std::atan2(perp.y, perp.x);
+                    QPainterPath caps;
+                    for (int i = 0; i <= 24; ++i) {
+                        const double a = baseA + kPi * (i / 24.0);
+                        const QPointF sp = uvToScreen(p0 + Vec2{r * std::cos(a), r * std::sin(a)});
+                        if (i == 0) caps.moveTo(sp);
+                        else caps.lineTo(sp);
+                    }
+                    for (int i = 0; i <= 24; ++i) {
+                        const double a = (baseA + kPi) + kPi * (i / 24.0);
+                        const QPointF sp = uvToScreen(b + Vec2{r * std::cos(a), r * std::sin(a)});
+                        if (i == 0) caps.moveTo(sp);
+                        else caps.lineTo(sp);
+                    }
+                    painter.drawPath(caps);
+                }
+            }
             break;
+        }
         case SketchInteractiveTool::RegularPolygon: {
             const double r = std::max(1.0, (curUV - p0).length());
             const double aStart = std::atan2(curUV.y - p0.y, curUV.x - p0.x);
@@ -2176,7 +3906,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         }
     }
 
-    // 8. Inference Guide Lines & Orange NX Snap Marker
+    // 8. Inference Guide Lines & Orange NX Snap Marker (including 3D Background Snaps!)
     if (currentSnap_.inferredHorizontal || currentSnap_.inferredVertical ||
         currentSnap_.inferredTangent || currentSnap_.inferredPerpendicular) {
         painter.setPen(QPen(QColor("#F97316"), 1.2, Qt::DashLine));
@@ -2192,16 +3922,28 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         } else if (currentSnap_.kind == SketchSnapKind::Midpoint) {
             QPolygonF tri{QPointF(sp.x(), sp.y() - 5.5), QPointF(sp.x() - 5.0, sp.y() + 4.5), QPointF(sp.x() + 5.0, sp.y() + 4.5)};
             painter.drawPolygon(tri);
+        } else if (currentSnap_.kind == SketchSnapKind::Center) {
+            painter.drawEllipse(sp, 5.2, 5.2);
+            painter.drawLine(QPointF(sp.x() - 7.5, sp.y()), QPointF(sp.x() + 7.5, sp.y()));
+            painter.drawLine(QPointF(sp.x(), sp.y() - 7.5), QPointF(sp.x(), sp.y() + 7.5));
+        } else if (currentSnap_.kind == SketchSnapKind::Quadrant) {
+            QPolygonF dia{QPointF(sp.x(), sp.y() - 5.5), QPointF(sp.x() + 5.5, sp.y()),
+                          QPointF(sp.x(), sp.y() + 5.5), QPointF(sp.x() - 5.5, sp.y())};
+            painter.drawPolygon(dia);
         } else {
             painter.drawEllipse(sp, 5.0, 5.0);
         }
 
         if (!currentSnap_.badgeLabel.empty()) {
             const QString btxt = QString::fromStdString(currentSnap_.badgeLabel);
-            const QRectF tagRect(sp.x() + 9.0, sp.y() - 18.0, 36.0, 16.0);
+            QFont sf(QStringLiteral("Microsoft YaHei UI"), 7);
+            sf.setBold(true);
+            painter.setFont(sf);
+            const double bw = std::max(36.0, QFontMetricsF(sf).horizontalAdvance(btxt) + 12.0);
+            const QRectF tagRect(sp.x() + 9.0, sp.y() - 18.0, bw, 17.0);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor("#E87400"));
-            painter.drawRoundedRect(tagRect, 3.0, 3.0);
+            painter.setBrush(btxt.startsWith(QStringLiteral("3D")) ? QColor("#0284C7") : QColor("#E87400"));
+            painter.drawRoundedRect(tagRect, 3.5, 3.5);
             painter.setPen(Qt::white);
             painter.drawText(tagRect, Qt::AlignCenter, btxt);
         }
@@ -2214,28 +3956,175 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
 
 namespace {
 
-int findNearestSketchCurve(const Sketch& sk, const Vec2& uv, double maxTolMm, bool linesOnly = false) {
-    int bestId = 0;
-    double bestDist = maxTolMm;
+std::vector<PickHit> collectSceneRayHits(
+    const PartDocument* partDoc,
+    const AssemblyDocument* assyDoc,
+    SelectionFilterKind selectionFilter,
+    bool sectionEnabled,
+    const CoordinateSystem& sectionPlane,
+    const Ray3D& ray,
+    double pickRadMm,
+    bool forceAllowEdgesAndFaces = false) {
+    std::vector<PickHit> allHits;
+    if (!forceAllowEdgesAndFaces && selectionFilter == SelectionFilterKind::DatumOnly) {
+        return allHits;
+    }
 
-    for (const auto& c : sk.curves()) {
-        if (linesOnly && c.type != SketchCurveType::LineSegment) continue;
-        double d = 1e30;
-        if (c.type == SketchCurveType::LineSegment) {
-            const auto* a = sk.findPoint(c.p1);
-            const auto* b = sk.findPoint(c.p2);
-            if (a && b) d = distanceVec2ToSegment(uv, a->pos, b->pos);
-        } else if (c.type == SketchCurveType::Circle || c.type == SketchCurveType::Arc) {
-            if (const auto* cp = sk.findPoint(c.p1)) {
-                d = std::abs((uv - cp->pos).length() - c.radius);
+    const bool allowFaces = forceAllowEdgesAndFaces ||
+                            (selectionFilter == SelectionFilterKind::NoFilter) ||
+                            (selectionFilter == SelectionFilterKind::FaceOnly) ||
+                            (selectionFilter == SelectionFilterKind::SolidBody);
+    const bool allowEdges = forceAllowEdgesAndFaces ||
+                            (selectionFilter == SelectionFilterKind::NoFilter) ||
+                            (selectionFilter == SelectionFilterKind::EdgeOnly);
+    const bool allowVerts = !forceAllowEdgesAndFaces &&
+                            ((selectionFilter == SelectionFilterKind::NoFilter) ||
+                             (selectionFilter == SelectionFilterKind::VertexPoint));
+
+    const Vec3 secN = sectionPlane.zAxis.normalized();
+    auto keepHit = [&](const PickHit& h) -> bool {
+        if (!sectionEnabled) return true;
+        return (h.hitPoint - sectionPlane.origin).dot(secN) <= 0.08;
+    };
+
+    if (assyDoc != nullptr) {
+        for (const auto& comp : assyDoc->components()) {
+            if (!comp.visible || !comp.part) continue;
+            const RigidTransform xf = assyDoc->effectiveTransform(comp);
+            for (const auto& bodyObj : comp.part->activeBodies()) {
+                if (!comp.part->layers().isObjectVisible(bodyObj.bodyTag) &&
+                    !comp.part->layers().isObjectVisible(bodyObj.ownerFeatureTag)) {
+                    continue;
+                }
+                auto hits = Tessellator::pickBodyTransformed(
+                    bodyObj.bodyTag,
+                    comp.instanceTag,
+                    comp.instanceName,
+                    bodyObj.brep,
+                    bodyObj.mesh,
+                    xf,
+                    ray,
+                    pickRadMm,
+                    allowFaces,
+                    allowEdges,
+                    allowVerts);
+                for (auto& h : hits) {
+                    if (keepHit(h)) allHits.push_back(std::move(h));
+                }
             }
         }
-        if (d < bestDist) {
-            bestDist = d;
-            bestId = c.id;
+    } else if (partDoc != nullptr) {
+        for (const auto& b : partDoc->activeBodies()) {
+            if (!partDoc->layers().isObjectSelectable(b.bodyTag)) continue;
+            auto hits = Tessellator::pickBody(
+                b.bodyTag, b.name, b.brep, b.mesh,
+                ray, pickRadMm, allowFaces, allowEdges, allowVerts);
+            for (auto& h : hits) {
+                if (keepHit(h)) allHits.push_back(std::move(h));
+            }
         }
     }
-    return bestId;
+
+    std::sort(allHits.begin(), allHits.end(), [](const PickHit& a, const PickHit& b) {
+        const bool aEdgeOrVert = (a.kind == SubshapeKind::Edge || a.kind == SubshapeKind::Vertex);
+        const bool bEdgeOrVert = (b.kind == SubshapeKind::Edge || b.kind == SubshapeKind::Vertex);
+        if (aEdgeOrVert != bEdgeOrVert && std::abs(a.distanceAlongRay - b.distanceAlongRay) < 3.0) {
+            return aEdgeOrVert;
+        }
+        return a.distanceAlongRay < b.distanceAlongRay;
+    });
+    return allHits;
+}
+
+const SceneBodyObject* resolveHitSceneBody(
+    const PartDocument* partDoc,
+    const AssemblyDocument* assyDoc,
+    const PickHit& hit,
+    RigidTransform* worldXfOut,
+    SafeTag* ownerFeatureTagOut) {
+    if (worldXfOut) *worldXfOut = RigidTransform::identity();
+    if (ownerFeatureTagOut) *ownerFeatureTagOut = hit.objectTag;
+
+    if (assyDoc != nullptr && hit.componentInstanceTag != kNullTag) {
+        if (const AssemblyComponent* comp = assyDoc->findComponent(hit.componentInstanceTag)) {
+            if (worldXfOut) *worldXfOut = assyDoc->effectiveTransform(*comp);
+            if (comp->part) {
+                if (const SceneBodyObject* sb = comp->part->findBody(hit.objectTag)) {
+                    if (ownerFeatureTagOut) {
+                        *ownerFeatureTagOut = (sb->ownerFeatureTag != kNullTag) ? sb->ownerFeatureTag : sb->bodyTag;
+                    }
+                    return sb;
+                }
+                if (const SceneBodyObject* prim = comp->part->primarySolidBody()) {
+                    if (ownerFeatureTagOut) {
+                        *ownerFeatureTagOut = (prim->ownerFeatureTag != kNullTag) ? prim->ownerFeatureTag : prim->bodyTag;
+                    }
+                    return prim;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    if (partDoc != nullptr) {
+        if (const SceneBodyObject* sb = partDoc->findBody(hit.objectTag)) {
+            if (ownerFeatureTagOut) {
+                *ownerFeatureTagOut = (sb->ownerFeatureTag != kNullTag) ? sb->ownerFeatureTag : sb->bodyTag;
+            }
+            return sb;
+        }
+        for (const auto& b : partDoc->activeBodies()) {
+            if (b.ownerFeatureTag == hit.objectTag) {
+                if (ownerFeatureTagOut) *ownerFeatureTagOut = b.ownerFeatureTag;
+                return &b;
+            }
+        }
+    }
+    return nullptr;
+}
+
+TopoRef buildTopoRefFromPickHit(
+    const PartDocument* partDoc,
+    const AssemblyDocument* assyDoc,
+    const PickHit& hit,
+    SubshapeKind kindOverride,
+    int idxOverride,
+    PointSnapMode snapMode) {
+    RigidTransform worldXf = RigidTransform::identity();
+    SafeTag ownerTag = hit.objectTag;
+    const SceneBodyObject* sb = resolveHitSceneBody(partDoc, assyDoc, hit, &worldXf, &ownerTag);
+
+    TopoRef ref;
+    ref.bodyFeatureTag = ownerTag;
+    ref.kind = kindOverride;
+    ref.transientIndex = idxOverride;
+
+    if (sb && !sb->brep.isNull()) {
+        if (kindOverride == SubshapeKind::Face && idxOverride >= 1 && idxOverride <= sb->brep.faceCount()) {
+            ref = sb->brep.makeFaceRef(idxOverride, ownerTag);
+        } else if (kindOverride == SubshapeKind::Edge && idxOverride >= 1 && idxOverride <= sb->brep.edgeCount()) {
+            ref = sb->brep.makeEdgeRef(idxOverride, ownerTag);
+        } else if (kindOverride == SubshapeKind::Vertex && idxOverride >= 1 && idxOverride <= sb->brep.vertexCount()) {
+            ref = sb->brep.makeVertexRef(idxOverride, ownerTag);
+        } else if (kindOverride == SubshapeKind::Solid || kindOverride == SubshapeKind::Shell) {
+            ref.bodyFeatureTag = ownerTag;
+            ref.kind = sb->isSheet ? SubshapeKind::Shell : SubshapeKind::Solid;
+            ref.transientIndex = 1;
+            ref.centroid = worldXf.applyPoint(sb->brep.boundingBox().center());
+        }
+
+        std::string badge;
+        const Vec3 snapped = Tessellator::snapPointOnHit(sb->brep, hit, snapMode, worldXf, &badge);
+        ref.exactPickPoint = snapped;
+        ref.hasExactPickPoint = true;
+    } else {
+        ref.exactPickPoint = hit.hitPoint;
+        ref.hasExactPickPoint = true;
+    }
+
+    ref.sceneBodyTag = (sb != nullptr) ? sb->bodyTag : hit.objectTag;
+    ref.componentInstanceTag = hit.componentInstanceTag;
+    return ref;
 }
 
 } // namespace
@@ -2266,6 +4155,9 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                 reSolveActiveSketch();
             }
             strokePointsUV_.clear();
+            updateSketchDynamicInputBoxes(
+                sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
+                pos, width(), height(), dynInput1_, dynInput2_, true);
             update();
             return;
         }
@@ -2290,7 +4182,18 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
-    // 2. 3D Manipulator Arrow Drag Start
+    // 2. Assembly 6-DOF Move Triad Drag Start
+    const int triadAxis = hitTestAssemblyTriad(pos);
+    if (triadAxis > 0 && assyDoc_) {
+        if (const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_)) {
+            activeAssyTriadAxis_ = triadAxis;
+            assyDragStartXf_ = comp->transform;
+            setCursor(Qt::ClosedHandCursor);
+            return;
+        }
+    }
+
+    // 3. 3D Manipulator Arrow Drag Start
     if (hitTestManipulator(pos)) {
         draggingManipulator_ = true;
         manipDragStartVal_ = manipulator_.currentValue;
@@ -2298,15 +4201,76 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
-    // 3. Interactive In-Viewport 2D Sketch Task Tools
+    // 4. Interactive In-Viewport 2D Sketch Task Tools
     if (isInSketchTask() && activeSketch_) {
         const double pickTolMm = std::max(1.5, camDistance_ * 0.018);
-        const std::optional<Vec2> strokeStart =
-            (strokePointsUV_.empty() || sketchTool_ == SketchInteractiveTool::SketchFillet)
-                ? std::nullopt
-                : std::optional<Vec2>(strokePointsUV_.back());
-        currentSnap_ = SketchSolverAndTools::snapCursor(
-            *activeSketch_, screenToSketchUV(pos), pickTolMm, strokeStart);
+
+        // Allow dragging existing SketchDimension labels when not mid-stroke
+        if (strokePointsUV_.empty() &&
+            (sketchTool_ == SketchInteractiveTool::SelectAndDrag ||
+             sketchTool_ == SketchInteractiveTool::AddLinearDimension ||
+             sketchTool_ == SketchInteractiveTool::AddRadiusDiameterDim ||
+             sketchTool_ == SketchInteractiveTool::PickConstraintEntities)) {
+            const CoordinateSystem& pl = activeSketch_->plane();
+            for (const auto& dim : activeSketch_->dimensions()) {
+                Vec2 a{0, 0}, b{0, 0};
+                bool hasTwo = false;
+                if (!computeDimensionAnchors(*activeSketch_, dim, a, b, hasTwo)) continue;
+                const QPointF sL = worldToScreen(pl.toWorld((a + b) * 0.5 + dim.labelOffsetUV));
+                if (QRectF(sL.x() - 34.0, sL.y() - 13.0, 68.0, 26.0).contains(pos)) {
+                    draggingSketchDimId_ = dim.id;
+                    setCursor(Qt::ClosedHandCursor);
+                    update();
+                    return;
+                }
+            }
+        }
+
+        // 3D Edge / Face Projection into Active Sketch
+        if (sketchTool_ == SketchInteractiveTool::SketchProject3D) {
+            const Ray3D ray = screenToWorldRay(pos);
+            const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+            const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
+            const auto hits = collectSceneRayHits(
+                partDoc_, nullptr, SelectionFilterKind::NoFilter,
+                sectionEnabled_, sectionPlane_, ray, std::max(0.8, worldPerPx * 8.0), true);
+            if (!hits.empty()) {
+                const PickHit& hit = hits.front();
+                const SceneBodyObject* sb = resolveHitSceneBody(partDoc_, nullptr, hit, nullptr, nullptr);
+                if (sb && !sb->brep.isNull()) {
+                    if (hit.kind == SubshapeKind::Edge) {
+                        if (partDoc_) partDoc_->pushUndoMark("投影三维边到草图");
+                        const int cid = SketchSolverAndTools::project3DEdgeIntoSketch(
+                            *activeSketch_, sb->brep, hit.subshapeIndex);
+                        if (cid > 0) {
+                            reSolveActiveSketch();
+                            emit statusPromptRequested(QStringLiteral("已将三维边 #%1 投影至当前草图").arg(hit.subshapeIndex));
+                        }
+                    } else if (hit.kind == SubshapeKind::Face) {
+                        if (partDoc_) partDoc_->pushUndoMark("投影三维面环到草图");
+                        const auto cids = SketchSolverAndTools::project3DFaceLoopsIntoSketch(
+                            *activeSketch_, sb->brep, hit.subshapeIndex);
+                        if (!cids.empty()) {
+                            reSolveActiveSketch();
+                            emit statusPromptRequested(
+                                QStringLiteral("已将三维面 #%1 的 %2 条边界投影至当前草图")
+                                    .arg(hit.subshapeIndex)
+                                    .arg(cids.size()));
+                        }
+                    }
+                }
+            }
+            update();
+            return;
+        }
+
+        const bool useStrokeRef = !strokePointsUV_.empty() && isDynamicInputSketchTool(sketchTool_);
+        const std::optional<Vec2> strokeStart = useStrokeRef
+            ? std::optional<Vec2>(strokePointsUV_.back())
+            : std::nullopt;
+        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_);
+        currentSnap_ = SketchSolverAndTools::snapCursorWith3DBackground(
+            *activeSketch_, screenToSketchUV(pos), pickTolMm, bgBodies, strokeStart);
         const Vec2 uv = currentSnap_.snappedUV;
 
         auto ensurePointId = [&](const Vec2& pUV, int snappedPtId) -> int {
@@ -2327,6 +4291,58 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                     bestD = d;
                     draggingSketchPointId_ = pt.id;
                 }
+            }
+            if (draggingSketchPointId_ == 0) {
+                const int hitCv = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 1.8, false);
+                if (hitCv > 0) {
+                    if (!(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
+                        pickedSketchEntities_.clear();
+                    }
+                    const std::pair<int, bool> entry{hitCv, false};
+                    auto it = std::find(pickedSketchEntities_.begin(), pickedSketchEntities_.end(), entry);
+                    if (it != pickedSketchEntities_.end()) pickedSketchEntities_.erase(it);
+                    else pickedSketchEntities_.push_back(entry);
+                    emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
+                } else {
+                    boxSelecting_ = true;
+                    boxCurrentPos_ = pos;
+                }
+            }
+            break;
+        }
+        case SketchInteractiveTool::PickConstraintEntities: {
+            int hitPt = 0;
+            double bestPtD = pickTolMm * 1.6;
+            for (const auto& pt : activeSketch_->points()) {
+                const double d = (pt.pos - screenToSketchUV(pos)).length();
+                if (d < bestPtD) {
+                    bestPtD = d;
+                    hitPt = pt.id;
+                }
+            }
+            std::pair<int, bool> target{0, false};
+            if (hitPt > 0) {
+                target = {hitPt, true};
+            } else {
+                const int hitCv = findNearestSketchCurve(*activeSketch_, screenToSketchUV(pos), pickTolMm * 2.0, false);
+                if (hitCv > 0) {
+                    target = {hitCv, false};
+                }
+            }
+
+            if (target.first > 0) {
+                auto it = std::find(pickedSketchEntities_.begin(), pickedSketchEntities_.end(), target);
+                if (it != pickedSketchEntities_.end()) {
+                    pickedSketchEntities_.erase(it);
+                } else {
+                    pickedSketchEntities_.push_back(target);
+                }
+                emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
+                emit statusPromptRequested(
+                    QStringLiteral("已选 %1 个草图约束对象（粉色=对象1，青色=对象2）").arg(pickedSketchEntities_.size()));
+            } else {
+                boxSelecting_ = true;
+                boxCurrentPos_ = pos;
             }
             break;
         }
@@ -2480,8 +4496,73 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                     const int lineA = static_cast<int>(std::round(strokePointsUV_.front().x));
                     strokePointsUV_.clear();
                     if (lineA != hitLine) {
+                        if (partDoc_) partDoc_->pushUndoMark("草图圆角");
                         SketchSolverAndTools::filletCorner(*activeSketch_, lineA, hitLine, 5.0);
                         reSolveActiveSketch();
+                    }
+                }
+            }
+            break;
+        }
+        case SketchInteractiveTool::SketchChamfer: {
+            const int hitLine = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 2.0, true);
+            if (hitLine > 0) {
+                if (strokePointsUV_.empty()) {
+                    strokePointsUV_.push_back(Vec2{static_cast<double>(hitLine), 0.0});
+                    emit statusPromptRequested(QStringLiteral("已选第一条直线，请点击相邻第二条直线以创建 3×3 倒斜角"));
+                } else {
+                    const int lineA = static_cast<int>(std::round(strokePointsUV_.front().x));
+                    strokePointsUV_.clear();
+                    if (lineA != hitLine) {
+                        if (partDoc_) partDoc_->pushUndoMark("草图倒斜角");
+                        const auto res = SketchSolverAndTools::chamferCorner(*activeSketch_, lineA, hitLine, 3.0, 3.0);
+                        reSolveActiveSketch();
+                        if (res.ok()) {
+                            emit statusPromptRequested(QStringLiteral("已创建草图等距倒斜角 (3.0 × 3.0 mm)"));
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case SketchInteractiveTool::SketchOffset: {
+            const int hitCurve = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 2.2, false);
+            if (hitCurve > 0) {
+                if (partDoc_) partDoc_->pushUndoMark("草图偏置曲线");
+                const auto created = SketchSolverAndTools::offsetChain(*activeSketch_, {hitCurve}, 5.0);
+                if (!created.empty()) {
+                    reSolveActiveSketch();
+                    emit statusPromptRequested(QStringLiteral("已生成 %1 条草图偏置曲线 (+5.0 mm)").arg(created.size()));
+                }
+            }
+            break;
+        }
+        case SketchInteractiveTool::SketchMirror: {
+            if (strokePointsUV_.empty()) {
+                const int hitCurve = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 2.2, false);
+                if (hitCurve > 0) {
+                    strokePointsUV_.push_back(Vec2{static_cast<double>(hitCurve), 0.0});
+                    emit statusPromptRequested(QStringLiteral("已选待镜像曲线，请点击作为对称中心线的草图直线"));
+                }
+            } else {
+                const int mirrorLine = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 2.2, true);
+                if (mirrorLine > 0) {
+                    std::vector<int> srcIds{static_cast<int>(std::round(strokePointsUV_.front().x))};
+                    for (const auto& [eid, isPt] : pickedSketchEntities_) {
+                        if (!isPt && eid != mirrorLine &&
+                            std::find(srcIds.begin(), srcIds.end(), eid) == srcIds.end()) {
+                            srcIds.push_back(eid);
+                        }
+                    }
+                    srcIds.erase(std::remove(srcIds.begin(), srcIds.end(), mirrorLine), srcIds.end());
+                    strokePointsUV_.clear();
+                    if (!srcIds.empty()) {
+                        if (partDoc_) partDoc_->pushUndoMark("草图镜像曲线");
+                        const auto created = SketchSolverAndTools::mirrorEntities(*activeSketch_, srcIds, mirrorLine);
+                        if (!created.empty()) {
+                            reSolveActiveSketch();
+                            emit statusPromptRequested(QStringLiteral("已完成 %1 条草图曲线对称镜像").arg(created.size()));
+                        }
                     }
                 }
             }
@@ -2557,170 +4638,39 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
             }
             break;
         }
+        case SketchInteractiveTool::SketchProject3D:
+            break;
         }
+
+        updateSketchDynamicInputBoxes(
+            sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
+            pos, width(), height(), dynInput1_, dynInput2_, true);
         update();
         return;
     }
 
-    // 4. 3D BVH Ray-Picking + Edge Chain Intent + Quick Pick (Shift+Left)
+    // 5. 3D Mode: Quick Pick (Shift+Left on overlapping entities) or Start Empty-Space Box / Single-Pick
     const Ray3D ray = screenToWorldRay(pos);
     const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
     const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
     const double pickRadMm = std::max(0.8, worldPerPx * 7.5);
 
-    const bool allowFaces = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                            (selectionFilter_ == SelectionFilterKind::FaceOnly) ||
-                            (selectionFilter_ == SelectionFilterKind::SolidBody);
-    const bool allowEdges = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                            (selectionFilter_ == SelectionFilterKind::EdgeOnly);
-    const bool allowVerts = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                            (selectionFilter_ == SelectionFilterKind::VertexPoint);
-
-    std::vector<PickHit> allHits;
-    if (selectionFilter_ != SelectionFilterKind::DatumOnly) {
-        if (assyDoc_ && !assyDoc_->components().empty()) {
-            for (const auto& comp : assyDoc_->components()) {
-                if (!comp.visible || !comp.part) continue;
-                const RigidTransform xf = assyDoc_->effectiveTransform(comp);
-                const RigidTransform invXf = xf.inverse();
-                const Ray3D localRay{invXf.applyPoint(ray.origin), invXf.applyVector(ray.direction).normalized()};
-                for (const auto& b : comp.part->activeBodies()) {
-                    auto hits = Tessellator::pickBody(
-                        comp.instanceTag, comp.instanceName, b.brep, b.mesh,
-                        localRay, pickRadMm, allowFaces, allowEdges, allowVerts);
-                    for (auto& h : hits) {
-                        h.hitPoint = xf.applyPoint(h.hitPoint);
-                        h.hitNormal = xf.applyVector(h.hitNormal).normalized();
-                        allHits.push_back(std::move(h));
-                    }
-                }
-            }
-        } else if (partDoc_) {
-            for (const auto& b : partDoc_->activeBodies()) {
-                if (!partDoc_->layers().isObjectSelectable(b.bodyTag)) continue;
-                auto hits = Tessellator::pickBody(
-                    b.bodyTag, b.name, b.brep, b.mesh,
-                    ray, pickRadMm, allowFaces, allowEdges, allowVerts);
-                allHits.insert(allHits.end(), hits.begin(), hits.end());
-            }
-        }
-    }
-
-    std::sort(allHits.begin(), allHits.end(), [](const PickHit& a, const PickHit& b) {
-        const bool aEdgeOrVert = (a.kind == SubshapeKind::Edge || a.kind == SubshapeKind::Vertex);
-        const bool bEdgeOrVert = (b.kind == SubshapeKind::Edge || b.kind == SubshapeKind::Vertex);
-        if (aEdgeOrVert != bEdgeOrVert && std::abs(a.distanceAlongRay - b.distanceAlongRay) < 3.0) {
-            return aEdgeOrVert;
-        }
-        return a.distanceAlongRay < b.distanceAlongRay;
-    });
+    const std::vector<PickHit> allHits = collectSceneRayHits(
+        partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
 
     const bool multiToggle = (event->modifiers() & Qt::ControlModifier) != 0;
-
     if ((event->modifiers() & Qt::ShiftModifier) && allHits.size() > 1) {
         showQuickPickMenu(event->globalPosition().toPoint(), allHits, multiToggle);
         return;
     }
 
-    if (!allHits.empty()) {
-        const PickHit& hit = allHits.front();
-        const BrepBody* hitBrep = nullptr;
-        SafeTag ownerTag = hit.objectTag;
-
-        if (partDoc_) {
-            if (const SceneBodyObject* sb = partDoc_->findBody(hit.objectTag)) {
-                hitBrep = &sb->brep;
-                ownerTag = (sb->ownerFeatureTag != kNullTag) ? sb->ownerFeatureTag : sb->bodyTag;
-            }
-        } else if (assyDoc_) {
-            if (const AssemblyComponent* comp = assyDoc_->findComponent(hit.objectTag)) {
-                if (comp->part && !comp->part->activeBodies().empty()) {
-                    hitBrep = &comp->part->activeBodies().front().brep;
-                }
-            }
-        }
-
-        if (!multiToggle) {
-            selectedRefs_.clear();
-        }
-
-        auto applySingleHit = [&](SubshapeKind kind, int idx) {
-            TopoRef ref;
-            ref.bodyFeatureTag = ownerTag;
-            ref.kind = kind;
-            ref.transientIndex = idx;
-            if (hitBrep && !hitBrep->isNull()) {
-                if (kind == SubshapeKind::Face && idx >= 1 && idx <= hitBrep->faceCount()) {
-                    ref = hitBrep->makeFaceRef(idx, ownerTag);
-                } else if (kind == SubshapeKind::Edge && idx >= 1 && idx <= hitBrep->edgeCount()) {
-                    ref = hitBrep->makeEdgeRef(idx, ownerTag);
-                } else if (kind == SubshapeKind::Vertex && idx >= 1 && idx <= hitBrep->vertexCount()) {
-                    ref = hitBrep->makeVertexRef(idx, ownerTag);
-                }
-            }
-            selectedRefs_.push_back(ref);
-            emit entityPicked(ref, multiToggle);
-        };
-
-        if (selectionFilter_ == SelectionFilterKind::SolidBody) {
-            applySingleHit(SubshapeKind::Solid, 1);
-        } else if (hit.kind == SubshapeKind::Edge && hitBrep && !hitBrep->isNull() &&
-                   edgeChainIntent_ != EdgeChainIntent::SingleEdge) {
-            std::vector<int> chain;
-            if (edgeChainIntent_ == EdgeChainIntent::TangentChain) {
-                chain = hitBrep->tangentEdgeChain(hit.subshapeIndex);
-            } else if (edgeChainIntent_ == EdgeChainIntent::FaceBoundary) {
-                for (int fi = 1; fi <= hitBrep->faceCount(); ++fi) {
-                    auto loop = hitBrep->faceBoundaryEdges(fi);
-                    if (std::find(loop.begin(), loop.end(), hit.subshapeIndex) != loop.end()) {
-                        chain = std::move(loop);
-                        break;
-                    }
-                }
-                if (chain.empty()) chain.push_back(hit.subshapeIndex);
-            }
-            for (std::size_t i = 0; i < chain.size(); ++i) {
-                TopoRef r = hitBrep->makeEdgeRef(chain[i], ownerTag);
-                selectedRefs_.push_back(r);
-                emit entityPicked(r, multiToggle || i > 0);
-            }
-        } else {
-            applySingleHit(hit.kind, hit.subshapeIndex);
-        }
-
-        update();
-        return;
-    }
-
-    // 5. Datum CSYS Plane Picking Fallback (XY / YZ / ZX)
-    {
-        const double plSz = std::clamp(camDistance_ * 0.14, 18.0, 65.0) * 0.62;
-        const std::array<std::pair<CoordinateSystem, const char*>, 3> planes{{
-            {CoordinateSystem::worldXY(), "基准平面 XY"},
-            {CoordinateSystem::worldYZ(), "基准平面 YZ"},
-            {CoordinateSystem::worldZX(), "基准平面 ZX"},
-        }};
-        for (const auto& [pl, name] : planes) {
-            QPolygonF quad;
-            quad << worldToScreen(pl.origin)
-                 << worldToScreen(pl.origin + pl.xAxis * plSz)
-                 << worldToScreen(pl.origin + pl.xAxis * plSz + pl.yAxis * plSz)
-                 << worldToScreen(pl.origin + pl.yAxis * plSz);
-            if (quad.containsPoint(pos, Qt::OddEvenFill)) {
-                SafeTag dTag = kNullTag;
-                if (partDoc_ && !partDoc_->activeDatums().empty()) {
-                    dTag = partDoc_->activeDatums().front().featureTag;
-                }
-                emit datumPlanePicked(dTag, pl);
-                emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromUtf8(name)));
-                update();
-                return;
-            }
-        }
-    }
-
-    if (!multiToggle) {
-        clearSelection();
+    if (allHits.empty()) {
+        // Pressed on empty background (or datum): start tracking rubber-band box selection immediately
+        boxSelecting_ = true;
+        boxCurrentPos_ = pos;
+    } else {
+        boxSelecting_ = false;
+        boxCurrentPos_ = pos;
     }
 }
 
@@ -2735,6 +4685,8 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         if (isInSketchTask() && activeSketch_) {
             const Vec2 uv = screenToSketchUV(pos);
             emit cursorWorldCoordinatesChanged(activeSketch_->plane().toWorld(uv));
+        } else if (hoverHit_.has_value()) {
+            emit cursorWorldCoordinatesChanged(hoverHit_->hitPoint);
         } else {
             const Vec3 focalPt = r.origin + r.direction * camDistance_;
             emit cursorWorldCoordinatesChanged(focalPt);
@@ -2768,6 +4720,63 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
+    // Assembly 6-DOF Triad Live Translation / Rotation Drag
+    if (activeAssyTriadAxis_ >= 1 && activeAssyTriadAxis_ <= 6 && assyDoc_) {
+        if (AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_)) {
+            const Vec3 localCenter = componentLocalCenter(*comp);
+            const Vec3 expOff = assyDoc_->isExplodedViewActive() ? comp->explosionOffset : Vec3{0.0, 0.0, 0.0};
+            const Vec3 startWorldCenter = assyDragStartXf_.applyPoint(localCenter) + expOff;
+
+            if (activeAssyTriadAxis_ <= 3) {
+                const Vec3 axisDir = (activeAssyTriadAxis_ == 1) ? Vec3{1.0, 0.0, 0.0}
+                                   : (activeAssyTriadAxis_ == 2) ? Vec3{0.0, 1.0, 0.0}
+                                                                 : Vec3{0.0, 0.0, 1.0};
+                const QPointF p0 = worldToScreen(startWorldCenter);
+                const QPointF p10 = worldToScreen(startWorldCenter + axisDir * 10.0);
+                const QPointF screenAxis = p10 - p0;
+                const double pxPer10Mm = std::hypot(screenAxis.x(), screenAxis.y());
+                if (pxPer10Mm > 1e-3) {
+                    const QPointF totalDrag(pos - pressMousePos_);
+                    const double projPx = (totalDrag.x() * screenAxis.x() + totalDrag.y() * screenAxis.y()) / pxPer10Mm;
+                    const double deltaMm = std::round(((projPx / pxPer10Mm) * 10.0) * 20.0) / 20.0;
+                    RigidTransform nextXf = assyDragStartXf_;
+                    nextXf.trans = assyDragStartXf_.trans + axisDir * deltaMm;
+                    comp->transform = nextXf;
+                    sectionCapDirty_ = true;
+                    emit assemblyComponentMoved(assyMoveCompTag_, comp->transform);
+                    update();
+                }
+            } else {
+                const Vec3 rotAxis = (activeAssyTriadAxis_ == 4) ? Vec3{1.0, 0.0, 0.0}
+                                   : (activeAssyTriadAxis_ == 5) ? Vec3{0.0, 1.0, 0.0}
+                                                                 : Vec3{0.0, 0.0, 1.0};
+                const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+                const QPointF pCenter = worldToScreen(startWorldCenter);
+                const QPointF v0 = QPointF(pressMousePos_) - pCenter;
+                const QPointF v1 = QPointF(pos) - pCenter;
+                double angleRad = 0.0;
+                if (std::hypot(v0.x(), v0.y()) > 8.0 && std::hypot(v1.x(), v1.y()) > 8.0 &&
+                    std::abs(rotAxis.dot(cb.fwd)) > 0.2) {
+                    const double raw = std::atan2(v0.x() * v1.y() - v0.y() * v1.x(),
+                                                  v0.x() * v1.x() + v0.y() * v1.y());
+                    const double sgn = (rotAxis.dot(cb.fwd) >= 0.0) ? 1.0 : -1.0;
+                    angleRad = sgn * raw;
+                } else {
+                    angleRad = ((pos.x() - pressMousePos_.x()) - (pos.y() - pressMousePos_.y())) * 0.01;
+                }
+                const double snappedDeg = std::round((angleRad * 180.0 / kPi) * 2.0) * 0.5;
+                const Vec3 pivotUnexploded = assyDragStartXf_.applyPoint(localCenter);
+                const RigidTransform deltaRot = RigidTransform::axisAngle(
+                    pivotUnexploded, rotAxis, snappedDeg * kPi / 180.0);
+                comp->transform = deltaRot.compose(assyDragStartXf_);
+                sectionCapDirty_ = true;
+                emit assemblyComponentMoved(assyMoveCompTag_, comp->transform);
+                update();
+            }
+        }
+        return;
+    }
+
     if (draggingManipulator_ && manipulator_.visible) {
         const Vec3 dir = manipulator_.direction.normalized();
         const QPointF p0 = worldToScreen(manipulator_.origin);
@@ -2788,10 +4797,22 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
-    // Sketch Task Live Snap, Rubber-Band & Point Dragging
+    // Sketch Task Live Snap (with 3D Background), Dimension Drag, Point Drag, Box Select & Dynamic Input
     if (isInSketchTask() && activeSketch_) {
         const double pickTolMm = std::max(1.5, camDistance_ * 0.018);
         const Vec2 rawUV = screenToSketchUV(pos);
+
+        if (draggingSketchDimId_ > 0 && (event->buttons() & Qt::LeftButton)) {
+            if (SketchDimension* dim = activeSketch_->findDimension(draggingSketchDimId_)) {
+                Vec2 a{0, 0}, b{0, 0};
+                bool hasTwo = false;
+                if (computeDimensionAnchors(*activeSketch_, *dim, a, b, hasTwo)) {
+                    dim->labelOffsetUV = rawUV - (a + b) * 0.5;
+                    update();
+                    return;
+                }
+            }
+        }
 
         if (draggingSketchPointId_ > 0 && (event->buttons() & Qt::LeftButton)) {
             if (auto* pt = activeSketch_->findPoint(draggingSketchPointId_)) {
@@ -2801,6 +4822,12 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
             }
         }
 
+        if (boxSelecting_ && (event->buttons() & Qt::LeftButton)) {
+            boxCurrentPos_ = pos;
+            update();
+            return;
+        }
+
         if (sketchTool_ == SketchInteractiveTool::QuickTrim && (event->buttons() & Qt::LeftButton)) {
             if (SketchSolverAndTools::quickTrimAt(*activeSketch_, rawUV, pickTolMm * 1.4)) {
                 reSolveActiveSketch();
@@ -2808,61 +4835,545 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
             }
         }
 
-        const std::optional<Vec2> strokeStart =
-            (strokePointsUV_.empty() || sketchTool_ == SketchInteractiveTool::SketchFillet)
-                ? std::nullopt
-                : std::optional<Vec2>(strokePointsUV_.back());
-        currentSnap_ = SketchSolverAndTools::snapCursor(
-            *activeSketch_, rawUV, pickTolMm, strokeStart);
+        if (sketchTool_ == SketchInteractiveTool::SketchProject3D) {
+            const Ray3D ray = screenToWorldRay(pos);
+            const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+            const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
+            const auto hits = collectSceneRayHits(
+                partDoc_, nullptr, SelectionFilterKind::NoFilter,
+                sectionEnabled_, sectionPlane_, ray, std::max(0.8, worldPerPx * 7.5), true);
+            hoverHit_ = hits.empty() ? std::nullopt : std::optional<PickHit>(hits.front());
+            update();
+            return;
+        }
+
+        const bool useStrokeRef = !strokePointsUV_.empty() && isDynamicInputSketchTool(sketchTool_);
+        const std::optional<Vec2> strokeStart = useStrokeRef
+            ? std::optional<Vec2>(strokePointsUV_.back())
+            : std::nullopt;
+        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_);
+        currentSnap_ = SketchSolverAndTools::snapCursorWith3DBackground(
+            *activeSketch_, rawUV, pickTolMm, bgBodies, strokeStart);
+
+        updateSketchDynamicInputBoxes(
+            sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
+            pos, width(), height(), dynInput1_, dynInput2_, false);
         update();
         return;
     }
 
-    // Hover Pre-Highlighting in 3D Mode
+    // 3D Rubber-Band Box Selection Drag (> 6 px threshold when dragging with Left Button)
+    if (event->buttons() & Qt::LeftButton) {
+        const double dragDist = std::hypot(pos.x() - pressMousePos_.x(), pos.y() - pressMousePos_.y());
+        if (boxSelecting_ || dragDist > 6.0) {
+            boxSelecting_ = true;
+            boxCurrentPos_ = pos;
+            hoverHit_.reset();
+            hoverSnapBadge_.clear();
+            update();
+            return;
+        }
+    }
+
+    // Hover Pre-Highlighting & Exact 3D Point Snap in 3D Mode (Part & Assembly!)
     std::optional<PickHit> nextHover;
-    if (partDoc_ && selectionFilter_ != SelectionFilterKind::DatumOnly) {
+    std::string nextBadge;
+    if (selectionFilter_ != SelectionFilterKind::DatumOnly && (partDoc_ != nullptr || assyDoc_ != nullptr)) {
         const Ray3D ray = screenToWorldRay(pos);
         const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
         const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
         const double pickRadMm = std::max(0.8, worldPerPx * 7.0);
 
-        const bool allowFaces = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                                (selectionFilter_ == SelectionFilterKind::FaceOnly) ||
-                                (selectionFilter_ == SelectionFilterKind::SolidBody);
-        const bool allowEdges = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                                (selectionFilter_ == SelectionFilterKind::EdgeOnly);
-        const bool allowVerts = (selectionFilter_ == SelectionFilterKind::NoFilter) ||
-                                (selectionFilter_ == SelectionFilterKind::VertexPoint);
-
-        for (const auto& b : partDoc_->activeBodies()) {
-            if (!partDoc_->layers().isObjectSelectable(b.bodyTag)) continue;
-            auto hits = Tessellator::pickBody(
-                b.bodyTag, b.name, b.brep, b.mesh, ray, pickRadMm, allowFaces, allowEdges, allowVerts);
-            for (const auto& h : hits) {
-                if (!nextHover.has_value() || h.distanceAlongRay < nextHover->distanceAlongRay) {
-                    nextHover = h;
-                }
+        auto hits = collectSceneRayHits(
+            partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
+        if (!hits.empty()) {
+            nextHover = hits.front();
+            RigidTransform worldXf = RigidTransform::identity();
+            const SceneBodyObject* sb = resolveHitSceneBody(partDoc_, assyDoc_, *nextHover, &worldXf, nullptr);
+            if (sb && !sb->brep.isNull()) {
+                nextHover->hitPoint = Tessellator::snapPointOnHit(
+                    sb->brep, *nextHover, pointSnapMode_, worldXf, &nextBadge);
             }
         }
     }
 
-    const bool changed = (nextHover.has_value() != hoverHit_.has_value()) ||
+    const bool changed =
+        (nextHover.has_value() != hoverHit_.has_value()) ||
+        (nextBadge != hoverSnapBadge_) ||
         (nextHover.has_value() && hoverHit_.has_value() &&
-         (nextHover->objectTag != hoverHit_->objectTag ||
+         (nextHover->componentInstanceTag != hoverHit_->componentInstanceTag ||
+          nextHover->objectTag != hoverHit_->objectTag ||
           nextHover->kind != hoverHit_->kind ||
-          nextHover->subshapeIndex != hoverHit_->subshapeIndex));
+          nextHover->subshapeIndex != hoverHit_->subshapeIndex ||
+          (nextHover->hitPoint - hoverHit_->hitPoint).lengthSq() > 1e-4));
+
     if (changed) {
         hoverHit_ = nextHover;
+        hoverSnapBadge_ = nextBadge;
         update();
     }
 }
 
 void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
+    const QPoint pos = event->position().toPoint();
+    const bool wasOrbiting = orbiting_;
+    const bool wasPanning = panning_;
+    const bool wasManip = draggingManipulator_;
+    const bool wasAssyTriad = (activeAssyTriadAxis_ != 0);
+    const bool wasSketchPt = (draggingSketchPointId_ != 0);
+    const bool wasSketchDim = (draggingSketchDimId_ != 0);
+
     orbiting_ = false;
     panning_ = false;
     draggingManipulator_ = false;
+    activeAssyTriadAxis_ = 0;
     draggingSketchPointId_ = 0;
+    draggingSketchDimId_ = 0;
     unsetCursor();
+
+    if (event->button() != Qt::LeftButton || wasOrbiting || wasPanning || wasManip || wasAssyTriad || wasSketchPt || wasSketchDim) {
+        boxSelecting_ = false;
+        update();
+        QOpenGLWidget::mouseReleaseEvent(event);
+        return;
+    }
+
+    const bool ctrlHeld = (event->modifiers() & Qt::ControlModifier) != 0;
+    const bool ctrlOrShiftHeld = (event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) != 0;
+    const int boxDx = std::abs(pos.x() - pressMousePos_.x());
+    const int boxDy = std::abs(pos.y() - pressMousePos_.y());
+
+    // 1. Sketch Mode Box Selection Release
+    if (isInSketchTask() && activeSketch_) {
+        if (boxSelecting_) {
+            boxSelecting_ = false;
+            if (boxDx > 4 && boxDy > 4) {
+                const QRectF rect = QRectF(pressMousePos_, pos).normalized();
+                const bool insideWindow = (pos.x() >= pressMousePos_.x());
+                const CoordinateSystem& pl = activeSketch_->plane();
+
+                if (!ctrlOrShiftHeld) {
+                    pickedSketchEntities_.clear();
+                }
+
+                auto addSketchPick = [&](int id, bool isPt) {
+                    const std::pair<int, bool> item{id, isPt};
+                    if (std::find(pickedSketchEntities_.begin(), pickedSketchEntities_.end(), item) == pickedSketchEntities_.end()) {
+                        pickedSketchEntities_.push_back(item);
+                    }
+                };
+
+                for (const auto& pt : activeSketch_->points()) {
+                    if (pt.fixed) continue;
+                    bool vis = false;
+                    const QPointF sp = worldToScreen(pl.toWorld(pt.pos), &vis);
+                    if (vis && rect.contains(sp)) {
+                        addSketchPick(pt.id, true);
+                    }
+                }
+
+                for (const auto& c : activeSketch_->curves()) {
+                    std::vector<Vec2> samples;
+                    if (c.type == SketchCurveType::LineSegment) {
+                        const auto* pa = activeSketch_->findPoint(c.p1);
+                        const auto* pb = activeSketch_->findPoint(c.p2);
+                        if (pa && pb) samples = {pa->pos, (pa->pos + pb->pos) * 0.5, pb->pos};
+                    } else if (c.type == SketchCurveType::Circle) {
+                        if (const auto* cp = activeSketch_->findPoint(c.p1)) {
+                            for (int i = 0; i < 12; ++i) {
+                                const double a = (2.0 * kPi * i) / 12.0;
+                                samples.push_back(cp->pos + Vec2{c.radius * std::cos(a), c.radius * std::sin(a)});
+                            }
+                        }
+                    } else if (c.type == SketchCurveType::Arc) {
+                        const auto* cp = activeSketch_->findPoint(c.p1);
+                        const auto* ps = activeSketch_->findPoint(c.p2);
+                        const auto* pe = activeSketch_->findPoint(c.p3);
+                        if (cp && ps && pe) {
+                            const double a0 = std::atan2(ps->pos.y - cp->pos.y, ps->pos.x - cp->pos.x);
+                            double a1 = std::atan2(pe->pos.y - cp->pos.y, pe->pos.x - cp->pos.x);
+                            while (a1 <= a0) a1 += 2.0 * kPi;
+                            for (int i = 0; i <= 8; ++i) {
+                                const double a = a0 + (a1 - a0) * (i / 8.0);
+                                samples.push_back(cp->pos + Vec2{c.radius * std::cos(a), c.radius * std::sin(a)});
+                            }
+                        }
+                    } else if (c.type == SketchCurveType::Spline) {
+                        for (int pid : c.splinePoints) {
+                            if (const auto* sp = activeSketch_->findPoint(pid)) samples.push_back(sp->pos);
+                        }
+                    }
+
+                    if (samples.empty()) continue;
+                    bool allIn = true;
+                    bool anyIn = false;
+                    QPointF prevSp;
+                    for (std::size_t i = 0; i < samples.size(); ++i) {
+                        bool vis = false;
+                        const QPointF sp = worldToScreen(pl.toWorld(samples[i]), &vis);
+                        if (!vis || !rect.contains(sp)) allIn = false;
+                        if (vis && rect.contains(sp)) anyIn = true;
+                        if (!insideWindow && vis && i > 0 && segmentIntersectsRect2D(prevSp, sp, rect)) {
+                            anyIn = true;
+                        }
+                        prevSp = sp;
+                    }
+                    if ((insideWindow && allIn) || (!insideWindow && anyIn)) {
+                        addSketchPick(c.id, false);
+                    }
+                }
+
+                emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
+            } else if (!ctrlOrShiftHeld) {
+                pickedSketchEntities_.clear();
+                emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
+            }
+            update();
+        }
+        QOpenGLWidget::mouseReleaseEvent(event);
+        return;
+    }
+
+    // 2. 3D Rubber-Band Box Selection Completion (drag > 4x4 px)
+    if (boxSelecting_ && (boxDx > 4 && boxDy > 4)) {
+        boxSelecting_ = false;
+        const QRectF rect = QRectF(pressMousePos_, pos).normalized();
+        const bool insideWindow = (pos.x() >= pressMousePos_.x());
+
+        std::vector<TopoRef> boxedRefs;
+        auto pushUniqueRef = [&](const TopoRef& r) {
+            for (const auto& ex : boxedRefs) {
+                if (sameTopoRefIdentity(ex, r)) return;
+            }
+            boxedRefs.push_back(r);
+        };
+
+        auto collectBodyBoxRefs = [&](const SceneBodyObject& b, SafeTag compInstTag, const RigidTransform& xf) {
+            const SafeTag ownerTag = (b.ownerFeatureTag != kNullTag) ? b.ownerFeatureTag : b.bodyTag;
+            auto finalizeRef = [&](TopoRef r) {
+                r.sceneBodyTag = b.bodyTag;
+                r.componentInstanceTag = compInstTag;
+                r.exactPickPoint = xf.applyPoint(r.centroid);
+                r.hasExactPickPoint = true;
+                pushUniqueRef(r);
+            };
+
+            if (selectionFilter_ == SelectionFilterKind::SolidBody) {
+                if (b.mesh.vertices.empty()) return;
+                bool allIn = true;
+                bool anyIn = false;
+                for (const auto& v : b.mesh.vertices) {
+                    bool vis = false;
+                    const QPointF sp = worldToScreen(xf.applyPoint(Vec3{v.px, v.py, v.pz}), &vis);
+                    if (!vis || !rect.contains(sp)) allIn = false;
+                    if (vis && rect.contains(sp)) anyIn = true;
+                }
+                if (!insideWindow && !anyIn) {
+                    for (const auto& ep : b.mesh.edges) {
+                        for (std::size_t i = 0; i + 1 < ep.points.size(); ++i) {
+                            const QPointF p0 = worldToScreen(xf.applyPoint(ep.points[i]));
+                            const QPointF p1 = worldToScreen(xf.applyPoint(ep.points[i + 1]));
+                            if (segmentIntersectsRect2D(p0, p1, rect)) { anyIn = true; break; }
+                        }
+                        if (anyIn) break;
+                    }
+                }
+                if ((insideWindow && allIn) || (!insideWindow && anyIn)) {
+                    TopoRef r;
+                    r.bodyFeatureTag = ownerTag;
+                    r.kind = b.isSheet ? SubshapeKind::Shell : SubshapeKind::Solid;
+                    r.transientIndex = 1;
+                    r.centroid = b.mesh.bounds.center();
+                    finalizeRef(r);
+                }
+                return;
+            }
+
+            if (selectionFilter_ == SelectionFilterKind::VertexPoint && !b.brep.isNull()) {
+                const int nv = b.brep.vertexCount();
+                for (int vi = 1; vi <= nv; ++vi) {
+                    const Vec3 wp = xf.applyPoint(b.brep.vertexPoint(vi));
+                    bool vis = false;
+                    const QPointF sp = worldToScreen(wp, &vis);
+                    if (vis && rect.contains(sp)) {
+                        finalizeRef(b.brep.makeVertexRef(vi, ownerTag));
+                    }
+                }
+                return;
+            }
+
+            // Edges (EdgeOnly or NoFilter)
+            if (selectionFilter_ == SelectionFilterKind::EdgeOnly ||
+                selectionFilter_ == SelectionFilterKind::NoFilter) {
+                for (const auto& ep : b.mesh.edges) {
+                    if (ep.points.empty() || ep.edgeIndex < 1) continue;
+                    if (ep.isSeam && selectionFilter_ != SelectionFilterKind::EdgeOnly) continue;
+
+                    bool allIn = true;
+                    bool anyIn = false;
+                    for (std::size_t i = 0; i < ep.points.size(); ++i) {
+                        bool vis = false;
+                        const QPointF sp = worldToScreen(xf.applyPoint(ep.points[i]), &vis);
+                        if (!vis || !rect.contains(sp)) allIn = false;
+                        if (vis && rect.contains(sp)) anyIn = true;
+                        if (!insideWindow && vis && i + 1 < ep.points.size()) {
+                            bool visNext = false;
+                            const QPointF spNext = worldToScreen(xf.applyPoint(ep.points[i + 1]), &visNext);
+                            if (visNext && segmentIntersectsRect2D(sp, spNext, rect)) {
+                                anyIn = true;
+                            }
+                        }
+                    }
+                    if ((insideWindow && allIn) || (!insideWindow && anyIn)) {
+                        TopoRef r;
+                        if (!b.brep.isNull() && ep.edgeIndex <= b.brep.edgeCount()) {
+                            r = b.brep.makeEdgeRef(ep.edgeIndex, ownerTag);
+                        } else {
+                            r.bodyFeatureTag = ownerTag;
+                            r.kind = SubshapeKind::Edge;
+                            r.transientIndex = ep.edgeIndex;
+                            r.centroid = ep.points[ep.points.size() / 2];
+                        }
+                        finalizeRef(r);
+                    }
+                }
+            }
+
+            // Faces (FaceOnly or NoFilter)
+            if (selectionFilter_ == SelectionFilterKind::FaceOnly ||
+                selectionFilter_ == SelectionFilterKind::NoFilter) {
+                struct FaceBoxState {
+                    bool hasSamples = false;
+                    bool allIn = true;
+                    bool anyIn = false;
+                };
+                std::map<int, FaceBoxState> faceStates;
+                for (const auto& v : b.mesh.vertices) {
+                    if (v.faceIndex < 1) continue;
+                    auto& st = faceStates[v.faceIndex];
+                    st.hasSamples = true;
+                    bool vis = false;
+                    const QPointF sp = worldToScreen(xf.applyPoint(Vec3{v.px, v.py, v.pz}), &vis);
+                    if (!vis || !rect.contains(sp)) st.allIn = false;
+                    if (vis && rect.contains(sp)) st.anyIn = true;
+                }
+
+                if (!insideWindow) {
+                    for (std::size_t ti = 0; ti + 2 < b.mesh.indices.size(); ti += 3) {
+                        const auto& v0 = b.mesh.vertices[b.mesh.indices[ti]];
+                        const auto& v1 = b.mesh.vertices[b.mesh.indices[ti + 1]];
+                        const auto& v2 = b.mesh.vertices[b.mesh.indices[ti + 2]];
+                        if (v0.faceIndex < 1) continue;
+                        auto& st = faceStates[v0.faceIndex];
+                        if (st.anyIn) continue;
+                        const Vec3 triMid{
+                            (v0.px + v1.px + v2.px) / 3.0,
+                            (v0.py + v1.py + v2.py) / 3.0,
+                            (v0.pz + v1.pz + v2.pz) / 3.0};
+                        bool visM = false;
+                        const QPointF sM = worldToScreen(xf.applyPoint(triMid), &visM);
+                        if (visM && rect.contains(sM)) {
+                            st.anyIn = true;
+                            continue;
+                        }
+                        const QPointF s0 = worldToScreen(xf.applyPoint(Vec3{v0.px, v0.py, v0.pz}));
+                        const QPointF s1 = worldToScreen(xf.applyPoint(Vec3{v1.px, v1.py, v1.pz}));
+                        const QPointF s2 = worldToScreen(xf.applyPoint(Vec3{v2.px, v2.py, v2.pz}));
+                        if (segmentIntersectsRect2D(s0, s1, rect) ||
+                            segmentIntersectsRect2D(s1, s2, rect) ||
+                            segmentIntersectsRect2D(s2, s0, rect)) {
+                            st.anyIn = true;
+                        }
+                    }
+                }
+
+                for (const auto& [fi, st] : faceStates) {
+                    if (!st.hasSamples) continue;
+                    if ((insideWindow && st.allIn) || (!insideWindow && st.anyIn)) {
+                        TopoRef r;
+                        if (!b.brep.isNull() && fi <= b.brep.faceCount()) {
+                            r = b.brep.makeFaceRef(fi, ownerTag);
+                        } else {
+                            r.bodyFeatureTag = ownerTag;
+                            r.kind = SubshapeKind::Face;
+                            r.transientIndex = fi;
+                        }
+                        finalizeRef(r);
+                    }
+                }
+            }
+        };
+
+        if (assyDoc_ != nullptr) {
+            for (const auto& comp : assyDoc_->components()) {
+                if (!comp.visible || !comp.part) continue;
+                const RigidTransform xf = assyDoc_->effectiveTransform(comp);
+                for (const auto& b : comp.part->activeBodies()) {
+                    if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
+                        !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
+                        continue;
+                    }
+                    collectBodyBoxRefs(b, comp.instanceTag, xf);
+                }
+            }
+        } else if (partDoc_ != nullptr) {
+            const RigidTransform idXf = RigidTransform::identity();
+            for (const auto& b : partDoc_->activeBodies()) {
+                if (!partDoc_->layers().isObjectSelectable(b.bodyTag)) continue;
+                collectBodyBoxRefs(b, kNullTag, idXf);
+            }
+        }
+
+        const std::vector<TopoRef> prevSelection = selectedRefs_;
+        if (!ctrlOrShiftHeld) {
+            selectedRefs_ = boxedRefs;
+        } else {
+            for (const auto& r : boxedRefs) {
+                bool exists = false;
+                for (const auto& ex : selectedRefs_) {
+                    if (sameTopoRefIdentity(ex, r)) { exists = true; break; }
+                }
+                if (!exists) selectedRefs_.push_back(r);
+            }
+        }
+
+        bool selectionChanged = (selectedRefs_.size() != prevSelection.size());
+        if (!selectionChanged) {
+            for (std::size_t i = 0; i < selectedRefs_.size(); ++i) {
+                if (!sameTopoRefIdentity(selectedRefs_[i], prevSelection[i])) {
+                    selectionChanged = true;
+                    break;
+                }
+            }
+        }
+
+        emit boxSelectionCompleted(boxedRefs, ctrlOrShiftHeld);
+        if (selectionChanged) {
+            for (std::size_t i = 0; i < boxedRefs.size(); ++i) {
+                emit entityPicked(boxedRefs[i], ctrlOrShiftHeld || i > 0);
+            }
+        }
+
+        emit statusPromptRequested(
+            QStringLiteral("%1已框选 %2 个图元")
+                .arg(insideWindow ? QStringLiteral("窗口包含：") : QStringLiteral("相交框选："))
+                .arg(boxedRefs.size()));
+        update();
+        QOpenGLWidget::mouseReleaseEvent(event);
+        return;
+    }
+
+    // 3. Single-Click 3D Picking (click drag <= 6 px)
+    boxSelecting_ = false;
+    const Ray3D ray = screenToWorldRay(pos);
+    const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+    const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
+    const double pickRadMm = std::max(0.8, worldPerPx * 7.5);
+
+    const std::vector<PickHit> allHits = collectSceneRayHits(
+        partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
+
+    if (!allHits.empty()) {
+        const PickHit& hit = allHits.front();
+        RigidTransform worldXf = RigidTransform::identity();
+        SafeTag ownerTag = hit.objectTag;
+        const SceneBodyObject* sb = resolveHitSceneBody(partDoc_, assyDoc_, hit, &worldXf, &ownerTag);
+
+        if (!ctrlHeld) {
+            selectedRefs_.clear();
+        }
+
+        if (selectionFilter_ == SelectionFilterKind::SolidBody) {
+            const TopoRef ref = buildTopoRefFromPickHit(
+                partDoc_, assyDoc_, hit, SubshapeKind::Solid, 1, pointSnapMode_);
+            selectedRefs_.push_back(ref);
+            emit entityPicked(ref, ctrlHeld);
+        } else if (hit.kind == SubshapeKind::Edge && sb && !sb->brep.isNull() &&
+                   edgeChainIntent_ != EdgeChainIntent::SingleEdge) {
+            std::vector<int> chain;
+            if (edgeChainIntent_ == EdgeChainIntent::TangentChain) {
+                chain = sb->brep.tangentEdgeChain(hit.subshapeIndex);
+            } else if (edgeChainIntent_ == EdgeChainIntent::FaceBoundary) {
+                for (int fi = 1; fi <= sb->brep.faceCount(); ++fi) {
+                    auto loop = sb->brep.faceBoundaryEdges(fi);
+                    if (std::find(loop.begin(), loop.end(), hit.subshapeIndex) != loop.end()) {
+                        chain = std::move(loop);
+                        break;
+                    }
+                }
+                if (chain.empty()) chain.push_back(hit.subshapeIndex);
+            }
+            for (std::size_t i = 0; i < chain.size(); ++i) {
+                PickHit chainHit = hit;
+                chainHit.subshapeIndex = chain[i];
+                const TopoRef r = buildTopoRefFromPickHit(
+                    partDoc_, assyDoc_, chainHit, SubshapeKind::Edge, chain[i], pointSnapMode_);
+                selectedRefs_.push_back(r);
+                emit entityPicked(r, ctrlHeld || i > 0);
+            }
+        } else {
+            const TopoRef ref = buildTopoRefFromPickHit(
+                partDoc_, assyDoc_, hit, hit.kind, hit.subshapeIndex, pointSnapMode_);
+            selectedRefs_.push_back(ref);
+            emit entityPicked(ref, ctrlHeld);
+        }
+
+        update();
+        QOpenGLWidget::mouseReleaseEvent(event);
+        return;
+    }
+
+    // 4. Datum Plane Picking Fallback (Active Custom Datum Planes + World XY/YZ/ZX)
+    if (assyDoc_ == nullptr) {
+        if (partDoc_ && !partDoc_->activeDatums().empty()) {
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.kind != FeatureKind::DatumPlane) continue;
+                const double s = d.displayHalfSizeMm;
+                QPolygonF pl;
+                pl << worldToScreen(d.csys.origin - d.csys.xAxis * s - d.csys.yAxis * s)
+                   << worldToScreen(d.csys.origin + d.csys.xAxis * s - d.csys.yAxis * s)
+                   << worldToScreen(d.csys.origin + d.csys.xAxis * s + d.csys.yAxis * s)
+                   << worldToScreen(d.csys.origin - d.csys.xAxis * s + d.csys.yAxis * s);
+                if (pl.containsPoint(pos, Qt::OddEvenFill)) {
+                    emit datumPlanePicked(d.featureTag, d.csys);
+                    emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromStdString(d.name)));
+                    update();
+                    QOpenGLWidget::mouseReleaseEvent(event);
+                    return;
+                }
+            }
+        }
+
+        const double plSz = std::clamp(camDistance_ * 0.14, 18.0, 65.0) * 0.62;
+        const std::array<std::pair<CoordinateSystem, const char*>, 3> planes{{
+            {CoordinateSystem::worldXY(), "基准平面 XY"},
+            {CoordinateSystem::worldYZ(), "基准平面 YZ"},
+            {CoordinateSystem::worldZX(), "基准平面 ZX"},
+        }};
+        for (const auto& [pl, name] : planes) {
+            QPolygonF quad;
+            quad << worldToScreen(pl.origin)
+                 << worldToScreen(pl.origin + pl.xAxis * plSz)
+                 << worldToScreen(pl.origin + pl.xAxis * plSz + pl.yAxis * plSz)
+                 << worldToScreen(pl.origin + pl.yAxis * plSz);
+            if (quad.containsPoint(pos, Qt::OddEvenFill)) {
+                SafeTag dTag = kNullTag;
+                if (partDoc_ && !partDoc_->activeDatums().empty()) {
+                    dTag = partDoc_->activeDatums().front().featureTag;
+                }
+                emit datumPlanePicked(dTag, pl);
+                emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromUtf8(name)));
+                update();
+                QOpenGLWidget::mouseReleaseEvent(event);
+                return;
+            }
+        }
+    }
+
+    if (!ctrlOrShiftHeld) {
+        clearSelection();
+    }
+    update();
     QOpenGLWidget::mouseReleaseEvent(event);
 }
 
@@ -2872,6 +5383,7 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
     if (isInSketchTask() && activeSketch_) {
         // 1. Finish StudioSpline on double-click
         if (sketchTool_ == SketchInteractiveTool::StudioSpline && strokePointsUV_.size() >= 2) {
+            if (partDoc_) partDoc_->pushUndoMark("绘制艺术样条");
             activeSketch_->addSpline(strokePointsUV_);
             strokePointsUV_.clear();
             reSolveActiveSketch();
@@ -2879,31 +5391,12 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
         }
 
         // 2. Double-Click Sketch Driving Dimension to Edit Formula/Value Inline!
+        draggingSketchDimId_ = 0;
         const CoordinateSystem& pl = activeSketch_->plane();
         for (auto& dim : activeSketch_->dimensionsMut()) {
             Vec2 anchorA{0, 0}, anchorB{0, 0};
-            if (dim.kind == SketchDimensionKind::Radius || dim.kind == SketchDimensionKind::Diameter) {
-                const auto* cv = activeSketch_->findCurve(dim.entityA);
-                if (!cv) continue;
-                const auto* cp = activeSketch_->findPoint(cv->p1);
-                if (!cp) continue;
-                anchorA = cp->pos;
-                anchorB = cp->pos + Vec2{cv->radius * 0.7071, cv->radius * 0.7071};
-            } else if (dim.entityAIsPoint && dim.entityBIsPoint) {
-                const auto* pa = activeSketch_->findPoint(dim.entityA);
-                const auto* pb = activeSketch_->findPoint(dim.entityB);
-                if (!pa || !pb) continue;
-                anchorA = pa->pos;
-                anchorB = pb->pos;
-            } else if (!dim.entityAIsPoint) {
-                const auto* cv = activeSketch_->findCurve(dim.entityA);
-                if (!cv) continue;
-                const auto* pa = activeSketch_->findPoint(cv->p1);
-                const auto* pb = activeSketch_->findPoint(cv->p2);
-                if (!pa || !pb) continue;
-                anchorA = pa->pos;
-                anchorB = pb->pos;
-            } else {
+            bool hasTwo = false;
+            if (!computeDimensionAnchors(*activeSketch_, dim, anchorA, anchorB, hasTwo)) {
                 continue;
             }
 
@@ -2939,7 +5432,7 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
                     if (!parsed) {
                         newVal = clean.toDouble(&parsed);
                     }
-                    if (parsed && newVal > 1e-4) {
+                    if (parsed && (dim.kind == SketchDimensionKind::Angular || newVal > 1e-4)) {
                         dim.value = newVal;
                         dim.formulaText = clean.toStdString();
                         reSolveActiveSketch();
@@ -2981,8 +5474,21 @@ void Viewport3D::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (event->key() == Qt::Key_Escape) {
+        if (boxSelecting_) {
+            boxSelecting_ = false;
+            update();
+            return;
+        }
         if (!strokePointsUV_.empty()) {
             strokePointsUV_.clear();
+            if (dynInput1_) dynInput1_->hide();
+            if (dynInput2_) dynInput2_->hide();
+            update();
+            return;
+        }
+        if (!pickedSketchEntities_.empty()) {
+            pickedSketchEntities_.clear();
+            emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
             update();
             return;
         }
@@ -2993,6 +5499,7 @@ void Viewport3D::keyPressEvent(QKeyEvent* event) {
         isInSketchTask() && activeSketch_ &&
         sketchTool_ == SketchInteractiveTool::StudioSpline &&
         strokePointsUV_.size() >= 2) {
+        if (partDoc_) partDoc_->pushUndoMark("绘制艺术样条");
         activeSketch_->addSpline(strokePointsUV_);
         strokePointsUV_.clear();
         reSolveActiveSketch();
@@ -3030,19 +5537,14 @@ void Viewport3D::showQuickPickMenu(
             if (!multiToggle) {
                 selectedRefs_.clear();
             }
-            TopoRef ref;
-            ref.bodyFeatureTag = h.objectTag;
-            ref.kind = h.kind;
-            ref.transientIndex = h.subshapeIndex;
-
-            if (partDoc_) {
-                if (const SceneBodyObject* sb = partDoc_->findBody(h.objectTag)) {
-                    const SafeTag ownerTag = (sb->ownerFeatureTag != kNullTag) ? sb->ownerFeatureTag : sb->bodyTag;
-                    if (h.kind == SubshapeKind::Face) ref = sb->brep.makeFaceRef(h.subshapeIndex, ownerTag);
-                    else if (h.kind == SubshapeKind::Edge) ref = sb->brep.makeEdgeRef(h.subshapeIndex, ownerTag);
-                    else if (h.kind == SubshapeKind::Vertex) ref = sb->brep.makeVertexRef(h.subshapeIndex, ownerTag);
-                }
-            }
+            const SubshapeKind targetKind = (selectionFilter_ == SelectionFilterKind::SolidBody)
+                ? SubshapeKind::Solid
+                : h.kind;
+            const int targetIdx = (selectionFilter_ == SelectionFilterKind::SolidBody)
+                ? 1
+                : h.subshapeIndex;
+            const TopoRef ref = buildTopoRefFromPickHit(
+                partDoc_, assyDoc_, h, targetKind, targetIdx, pointSnapMode_);
             selectedRefs_.push_back(ref);
             emit entityPicked(ref, multiToggle);
             update();

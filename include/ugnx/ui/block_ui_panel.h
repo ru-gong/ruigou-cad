@@ -35,6 +35,8 @@ public:
     [[nodiscard]] bool isActiveSlot() const noexcept { return active_; }
 
     void setActiveSlot(bool active);
+    void setSlotColorIndex(int index); // 0 = NX Orange (#E87400), 1 = NX Cyan-Teal (#0284C7)
+    [[nodiscard]] int slotColorIndex() const noexcept { return slotColorIndex_; }
     void setSelectedRefs(const std::vector<TopoRef>& refs);
     void addOrToggleRef(const TopoRef& ref);
     void clearRefs();
@@ -43,6 +45,7 @@ public:
 signals:
     void activated(const QString& slotKey);
     void selectionModified();
+    void singlePickSatisfied(const QString& slotKey);
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -54,6 +57,7 @@ private:
     SubshapeKind expectedKind_;
     bool allowMultiple_ = true;
     bool active_ = false;
+    int slotColorIndex_ = 0;
     std::vector<TopoRef> refs_;
     QLabel* titleLbl_ = nullptr;
     QLabel* countBadge_ = nullptr;
@@ -104,25 +108,41 @@ public:
         const QString& label,
         bool defaultChecked = false);
 
+    QLabel* addReadOnlyInfoBox(
+        QVBoxLayout* group,
+        const QString& key,
+        const QString& initialHtmlOrText);
+    void setInfoBoxHtml(const QString& key, const QString& html);
+
+    QPushButton* addActionButton(
+        QVBoxLayout* group,
+        const QString& label,
+        std::function<void()> onClick);
+
     // Parameter value accessors
     [[nodiscard]] QString textValue(const QString& key) const;
     void setTextValue(const QString& key, const QString& val);
     [[nodiscard]] double evalDouble(const QString& key, const ExpressionTable& exprs, double fallback = 0.0) const;
     [[nodiscard]] int enumIndex(const QString& key) const;
+    void setEnumIndex(const QString& key, int index);
     [[nodiscard]] bool boolValue(const QString& key) const;
     [[nodiscard]] std::vector<TopoRef> collectorRefs(const QString& key) const;
+    [[nodiscard]] std::vector<TopoRef> slotRefsByIndex(int zeroBasedCollectorIndex) const;
     [[nodiscard]] SelectionCollectorWidget* activeCollector() const noexcept { return activeCollector_; }
     void activateCollector(const QString& key);
+    void advanceToNextUnfilledCollector();
 
     void setStatusBanner(const QString& message, bool isError = false);
 
 signals:
     void parametersChanged(); // Fires live for SIMPL 3D translucent preview + 3D Manipulator sync!
+    void collectorSlotsUpdated(const std::vector<TopoRef>& slot1OrangeRefs, const std::vector<TopoRef>& slot2CyanRefs);
     void okRequested();
     void applyRequested();
     void cancelRequested();
 
 private:
+    void emitDualSlotState();
     QString activeCommandId_;
     SafeTag editingFeatureTag_ = kNullTag;
     QLabel* headerTitle_ = nullptr;
@@ -130,10 +150,12 @@ private:
     QVBoxLayout* groupsContainerLayout_ = nullptr;
     SelectionCollectorWidget* activeCollector_ = nullptr;
 
+    std::vector<SelectionCollectorWidget*> collectorOrder_;
     std::map<QString, SelectionCollectorWidget*> collectors_;
     std::map<QString, QLineEdit*> lineEdits_;
     std::map<QString, QComboBox*> combos_;
     std::map<QString, QCheckBox*> checks_;
+    std::map<QString, QLabel*> infoBoxes_;
 };
 
 } // namespace ugnx::ui

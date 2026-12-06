@@ -22,6 +22,8 @@ enum class DraftingInteractiveMode {
     AddSurfaceRoughness,
     AddLeaderNote,
     AddBalloon,
+    AddSymmetryCenterline,
+    AddBoltCircleCenterline,
 };
 
 // Dedicated Interactive 2D Paper-Space Engineering Drawing Workbench Canvas
@@ -88,6 +90,9 @@ private:
     Vec2 currentCursorPaperMm_{150.0, 140.0};
     std::optional<SnapLineHit> hoverGeometry_;
     std::optional<SnapLineHit> firstDimAnchor_;
+    std::vector<Vec2> pendingCutLinePtsSheetMm_;
+    SafeTag pendingParentViewId_ = kNullTag;
+    std::vector<Vec2> pendingBoltHoleCentersLocalMm_;
 };
 
 } // namespace ugnx::ui

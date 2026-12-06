@@ -100,6 +100,20 @@ public:
 
     // Generates exact 1:1 unfolded Flat Pattern with bend centerlines, tangent lines & laser-cut blank dimensions
     static Result<FlatPatternResult> generateFlatPattern(const SheetMetalPartModel& model);
+
+    // Direct 3D Edge Picking: maps any picked straight thickness/plate edge on currentBody to a Flange or Hem!
+    static Result<int> addFlangeOnPickedEdge(
+        SheetMetalPartModel& model,
+        const BrepBody& currentBody,
+        int pickedEdgeIndex,
+        double lengthMm,
+        double bendAngleDeg,
+        double widthRatio = 1.0,
+        FlangeInsetMode inset = FlangeInsetMode::MaterialInside,
+        bool addHem = false,
+        double hemLengthMm = 6.0);
+
+    static Vec2 projectWorldPickToSheetUV(const SheetMetalPartModel& model, const Vec3& worldPt);
 };
 
 } // namespace ugnx

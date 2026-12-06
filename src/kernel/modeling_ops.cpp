@@ -1757,12 +1757,12 @@ Result<BrepBody> ModelingOps::booleanOp(
         args.Append(targetBody.shape());
         tools.Append(toolBody.shape());
 
-        auto runBoolean = [&](BRepAlgoAPI_BooleanOperation& op) -> Result<BrepBody> {
+        auto runBoolean = [&](BRepAlgoAPI_BooleanOperation& op, double fuzzyTol) -> Result<BrepBody> {
             op.SetArguments(args);
             op.SetTools(tools);
             op.SetRunParallel(true);
             op.SetNonDestructive(true);
-            op.SetFuzzyValue(1e-5);
+            op.SetFuzzyValue(fuzzyTol);
             op.Build();
             if (!op.IsDone() || op.Shape().IsNull()) {
                 return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "OCCT Boolean operation failed");
@@ -1774,19 +1774,23 @@ Result<BrepBody> ModelingOps::booleanOp(
             return Result<BrepBody>::success(BrepBody(op.Shape()));
         };
 
+        auto execWithFuzzyFallback = [&](auto makeOp) -> Result<BrepBody> {
+            {
+                auto op = makeOp();
+                auto r = runBoolean(op, 1e-5);
+                if (r.ok()) return r;
+            }
+            auto opRetry = makeOp();
+            return runBoolean(opRetry, 1e-3);
+        };
+
         switch (mode) {
-            case BooleanMode::Unite: {
-                BRepAlgoAPI_Fuse op;
-                return runBoolean(op);
-            }
-            case BooleanMode::Subtract: {
-                BRepAlgoAPI_Cut op;
-                return runBoolean(op);
-            }
-            case BooleanMode::Intersect: {
-                BRepAlgoAPI_Common op;
-                return runBoolean(op);
-            }
+            case BooleanMode::Unite:
+                return execWithFuzzyFallback([] { return BRepAlgoAPI_Fuse(); });
+            case BooleanMode::Subtract:
+                return execWithFuzzyFallback([] { return BRepAlgoAPI_Cut(); });
+            case BooleanMode::Intersect:
+                return execWithFuzzyFallback([] { return BRepAlgoAPI_Common(); });
             case BooleanMode::None:
                 return Result<BrepBody>::success(targetBody);
         }
@@ -1837,42 +1841,66 @@ Result<std::vector<BrepBody>> ModelingOps::splitBodyByPlane(
         splitter.SetNonDestructive(true);
         splitter.SetFuzzyValue(1e-5);
         splitter.Build();
-        if (!splitter.IsDone() || splitter.Shape().IsNull()) {
-            return Result<std::vector<BrepBody>>::failure(ErrorCode::BooleanFailed, "BRepAlgoAPI_Splitter failed");
-        }
-
         std::vector<BrepBody> pieces;
-        const TopoDS_Shape& splitResult = splitter.Shape();
-        if (targetBody.solidCount() > 0) {
-            ShapeIndexedMap solids;
-            TopExp::MapShapes(splitResult, TopAbs_SOLID, solids);
-            for (int i = 1; i <= solids.Extent(); ++i) {
-                pieces.emplace_back(unifySameDomainSafe(solids.FindKey(i)));
-            }
-        } else if (targetBody.faceCount() > 0) {
-            ShapeIndexedMap shells;
-            TopExp::MapShapes(splitResult, TopAbs_SHELL, shells);
-            if (shells.Extent() > 0) {
-                for (int i = 1; i <= shells.Extent(); ++i) {
-                    pieces.emplace_back(shells.FindKey(i));
+        if (splitter.IsDone() && !splitter.Shape().IsNull()) {
+            const TopoDS_Shape& splitResult = splitter.Shape();
+            if (targetBody.solidCount() > 0) {
+                ShapeIndexedMap solids;
+                TopExp::MapShapes(splitResult, TopAbs_SOLID, solids);
+                for (int i = 1; i <= solids.Extent(); ++i) {
+                    const TopoDS_Shape& sol = solids.FindKey(i);
+                    if (shapeVolume(sol) > 1e-6) {
+                        pieces.emplace_back(unifySameDomainSafe(sol));
+                    }
+                }
+            } else if (targetBody.faceCount() > 0) {
+                ShapeIndexedMap shells;
+                TopExp::MapShapes(splitResult, TopAbs_SHELL, shells);
+                if (shells.Extent() > 0) {
+                    for (int i = 1; i <= shells.Extent(); ++i) {
+                        pieces.emplace_back(shells.FindKey(i));
+                    }
+                } else {
+                    ShapeIndexedMap faces;
+                    TopExp::MapShapes(splitResult, TopAbs_FACE, faces);
+                    for (int i = 1; i <= faces.Extent(); ++i) {
+                        pieces.emplace_back(faces.FindKey(i));
+                    }
                 }
             } else {
-                ShapeIndexedMap faces;
-                TopExp::MapShapes(splitResult, TopAbs_FACE, faces);
-                for (int i = 1; i <= faces.Extent(); ++i) {
-                    pieces.emplace_back(faces.FindKey(i));
+                ShapeIndexedMap edges;
+                TopExp::MapShapes(splitResult, TopAbs_EDGE, edges);
+                for (int i = 1; i <= edges.Extent(); ++i) {
+                    pieces.emplace_back(edges.FindKey(i));
                 }
             }
-        } else {
-            ShapeIndexedMap edges;
-            TopExp::MapShapes(splitResult, TopAbs_EDGE, edges);
-            for (int i = 1; i <= edges.Extent(); ++i) {
-                pieces.emplace_back(edges.FindKey(i));
+        }
+
+        // Half-space box boolean fallback if BRepAlgoAPI_Splitter failed on a solid
+        if (pieces.empty() && targetBody.solidCount() > 0) {
+            const Vec3 zNorm = splitPlane.zAxis.normalized();
+            const Vec3 xNorm = (splitPlane.xAxis - zNorm * splitPlane.xAxis.dot(zNorm)).normalized();
+            for (double sideSign : {-1.0, 1.0}) {
+                const double zStart = (sideSign < 0.0) ? -halfSpan : 0.0;
+                const Vec3 corner = splitPlane.toWorld({centerUV.x - halfSpan, centerUV.y - halfSpan}, zStart);
+                BRepPrimAPI_MakeBox halfBox(gp_Ax2(toGpPnt(corner), toGpDir(zNorm), toGpDir(xNorm)),
+                                            2.0 * halfSpan, 2.0 * halfSpan, halfSpan);
+                BRepAlgoAPI_Common comOp(targetBody.shape(), halfBox.Shape());
+                if (comOp.IsDone() && !comOp.Shape().IsNull()) {
+                    ShapeIndexedMap solids;
+                    TopExp::MapShapes(comOp.Shape(), TopAbs_SOLID, solids);
+                    for (int i = 1; i <= solids.Extent(); ++i) {
+                        const TopoDS_Shape& sol = solids.FindKey(i);
+                        if (shapeVolume(sol) > 1e-6) {
+                            pieces.emplace_back(unifySameDomainSafe(sol));
+                        }
+                    }
+                }
             }
         }
 
         if (pieces.empty()) {
-            pieces.emplace_back(splitResult);
+            return Result<std::vector<BrepBody>>::failure(ErrorCode::BooleanFailed, "Split plane produced no valid pieces");
         }
         return Result<std::vector<BrepBody>>::success(std::move(pieces));
     } catch (const Standard_Failure& e) {

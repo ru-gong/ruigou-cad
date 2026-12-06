@@ -32,6 +32,7 @@
 #include <QColor>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontMetricsF>
 #include <QMarginsF>
 #include <QPageLayout>
 #include <QPageSize>
@@ -229,17 +230,20 @@ std::optional<std::pair<Vec2, Vec2>> clipSegmentToCircle(
     return std::make_pair(a + d * tLo, a + d * tHi);
 }
 
-// Generate 45-degree (or +/-45 alternating) hatch segments clipped inside 2D closed section boundary edges
-void generateSectionHatchFromSectionShape(
+// Generate GB/T 4457.4 multi-material hatch segments clipped inside 2D closed section boundary edges
+void generateMaterialSectionHatch(
     const TopoDS_Shape& sectionShape,
     const HLRAlgo_Projector& projector,
     double viewScale,
-    double hatchAngleDeg,
-    double paperPitchMm,
+    HatchPatternKind pattern,
+    double configuredPitchMm,
+    int bodyIndex,
     std::vector<ProjectedLine2D>& outHatchLines) {
-    if (sectionShape.IsNull()) {
+    if (sectionShape.IsNull() || pattern == HatchPatternKind::None) {
         return;
     }
+
+    const double safeScale = std::max(0.02, viewScale);
 
     struct Seg2D {
         Vec2 a;
@@ -260,8 +264,8 @@ void generateSectionHatchFromSectionShape(
         for (int i = 0; i <= steps; ++i) {
             const double u = u1 + (u2 - u1) * (static_cast<double>(i) / static_cast<double>(steps));
             const gp_Pnt p3 = curve.Value(u);
-            const Vec2 p2 = projectPointWithProjector(projector, Vec3{p3.X(), p3.Y(), p3.Z()});
-            if (i > 0 && (p2 - prevPt).lengthSq() > 1e-10) {
+            const Vec2 p2 = projectPointWithProjector(projector, Vec3{p3.X(), p3.Y(), p3.Z()}) * safeScale;
+            if (i > 0 && (p2 - prevPt).lengthSq() > 1e-8) {
                 boundarySegs.push_back({prevPt, p2});
             }
             prevPt = p2;
@@ -272,33 +276,11 @@ void generateSectionHatchFromSectionShape(
         return;
     }
 
-    const double angRad = hatchAngleDeg * (kPi / 180.0);
-    const Vec2 dirAlong{std::cos(angRad), std::sin(angRad)};
-    const Vec2 dirPerp{-std::sin(angRad), std::cos(angRad)};
-
-    double sMin = 1e30;
-    double sMax = -1e30;
-    for (const Seg2D& seg : boundarySegs) {
-        sMin = std::min({sMin, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
-        sMax = std::max({sMax, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
-    }
-    if (sMax <= sMin + 1e-5) {
-        return;
-    }
-
-    const double modelPitch = std::max(0.25, paperPitchMm / std::max(0.05, viewScale));
-    const int maxLines = std::min(600, static_cast<int>(std::ceil((sMax - sMin) / modelPitch)) + 2);
-
-    for (int k = 0; k < maxLines; ++k) {
-        const double s = sMin + (static_cast<double>(k) + 0.53125) * modelPitch;
-        if (s >= sMax) {
-            break;
-        }
-
+    auto emitScanlineAtOffset = [&](double sPaperMm, const Vec2& dirAlong, const Vec2& dirPerp, bool dashedSubsegments) {
         std::vector<double> tHits;
         for (const Seg2D& seg : boundarySegs) {
-            const double sA = seg.a.dot(dirPerp) - s;
-            const double sB = seg.b.dot(dirPerp) - s;
+            const double sA = seg.a.dot(dirPerp) - sPaperMm;
+            const double sB = seg.b.dot(dirPerp) - sPaperMm;
             if ((sA < 0.0 && sB < 0.0) || (sA > 0.0 && sB > 0.0)) {
                 continue;
             }
@@ -314,15 +296,14 @@ void generateSectionHatchFromSectionShape(
         }
 
         if (tHits.size() < 2) {
-            continue;
+            return;
         }
         std::sort(tHits.begin(), tHits.end());
 
-        // Deduplicate near-identical vertex hits
         std::vector<double> cleanHits;
         cleanHits.reserve(tHits.size());
         for (double t : tHits) {
-            if (cleanHits.empty() || std::abs(t - cleanHits.back()) > 1e-4) {
+            if (cleanHits.empty() || std::abs(t - cleanHits.back()) > 1e-3) {
                 cleanHits.push_back(t);
             }
         }
@@ -330,16 +311,132 @@ void generateSectionHatchFromSectionShape(
         for (std::size_t idx = 0; idx + 1 < cleanHits.size(); idx += 2) {
             const double t0 = cleanHits[idx];
             const double t1 = cleanHits[idx + 1];
-            if (t1 - t0 < 0.08) {
+            const double span = t1 - t0;
+            if (span < 0.12) {
                 continue;
             }
-            const Vec2 p0 = (dirPerp * s + dirAlong * t0) * viewScale;
-            const Vec2 p1 = (dirPerp * s + dirAlong * t1) * viewScale;
-            ProjectedLine2D hatch;
-            hatch.role = ProjectedLine2D::LayerRole::SectionHatch;
-            hatch.polylinePaperMm = {p0, p1};
-            outHatchLines.push_back(std::move(hatch));
+
+            if (!dashedSubsegments) {
+                ProjectedLine2D hatch;
+                hatch.role = ProjectedLine2D::LayerRole::SectionHatch;
+                hatch.polylinePaperMm = {
+                    dirPerp * sPaperMm + dirAlong * t0,
+                    dirPerp * sPaperMm + dirAlong * t1,
+                };
+                outHatchLines.push_back(std::move(hatch));
+            } else {
+                // GB/T 4457.4 Copper alloy dashed hatch: short sub-segments along 45-deg scanline
+                constexpr double kDashLenMm = 2.6;
+                constexpr double kGapLenMm = 1.3;
+                if (span <= kDashLenMm) {
+                    const double mid = 0.5 * (t0 + t1);
+                    const double halfSub = 0.32 * span;
+                    if (halfSub >= 0.08) {
+                        ProjectedLine2D sub;
+                        sub.role = ProjectedLine2D::LayerRole::SectionHatch;
+                        sub.polylinePaperMm = {
+                            dirPerp * sPaperMm + dirAlong * (mid - halfSub),
+                            dirPerp * sPaperMm + dirAlong * (mid + halfSub),
+                        };
+                        outHatchLines.push_back(std::move(sub));
+                    }
+                } else {
+                    for (double cur = t0; cur < t1 - 0.15; cur += (kDashLenMm + kGapLenMm)) {
+                        const double segEnd = std::min(t1, cur + kDashLenMm);
+                        if (segEnd - cur >= 0.20) {
+                            ProjectedLine2D sub;
+                            sub.role = ProjectedLine2D::LayerRole::SectionHatch;
+                            sub.polylinePaperMm = {
+                                dirPerp * sPaperMm + dirAlong * cur,
+                                dirPerp * sPaperMm + dirAlong * segEnd,
+                            };
+                            outHatchLines.push_back(std::move(sub));
+                        }
+                    }
+                }
+            }
         }
+    };
+
+    auto sweepFamily = [&](double angleDeg, double pitchMm, bool alternateDashed) {
+        const double angRad = angleDeg * (kPi / 180.0);
+        const Vec2 dirAlong{std::cos(angRad), std::sin(angRad)};
+        const Vec2 dirPerp{-std::sin(angRad), std::cos(angRad)};
+
+        double sMin = 1e30;
+        double sMax = -1e30;
+        for (const Seg2D& seg : boundarySegs) {
+            sMin = std::min({sMin, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
+            sMax = std::max({sMax, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
+        }
+        if (sMax <= sMin + 0.05) {
+            return;
+        }
+
+        const double safePitch = std::max(0.4, pitchMm);
+        const int maxLines = std::min(800, static_cast<int>(std::ceil((sMax - sMin) / safePitch)) + 2);
+        for (int k = 0; k < maxLines; ++k) {
+            const double s = sMin + (static_cast<double>(k) + 0.53125) * safePitch;
+            if (s >= sMax) {
+                break;
+            }
+            emitScanlineAtOffset(s, dirAlong, dirPerp, alternateDashed && ((k % 2) == 1));
+        }
+    };
+
+    const double baseAngle = (bodyIndex % 2 == 0) ? 45.0 : 135.0;
+    const double basePitch = std::clamp(configuredPitchMm > 0.1 ? configuredPitchMm : 3.0, 0.6, 25.0);
+
+    switch (pattern) {
+    case HatchPatternKind::Metal45:
+        sweepFamily(baseAngle, basePitch, false);
+        break;
+    case HatchPatternKind::CastIron: {
+        const double castPitch = (std::abs(configuredPitchMm - 3.0) < 1e-3 || configuredPitchMm <= 0.1)
+                                     ? 2.2
+                                     : std::min(basePitch, 2.2);
+        sweepFamily(baseAngle, castPitch, false);
+        break;
+    }
+    case HatchPatternKind::CopperAlloy: {
+        const double copperPitch = (std::abs(configuredPitchMm - 3.0) < 1e-3) ? 2.5 : basePitch;
+        sweepFamily(baseAngle, copperPitch, true);
+        break;
+    }
+    case HatchPatternKind::PolymerCross45:
+        sweepFamily(45.0, basePitch, false);
+        sweepFamily(135.0, basePitch, false);
+        break;
+    case HatchPatternKind::AluminumLight: {
+        const double angRad = baseAngle * (kPi / 180.0);
+        const Vec2 dirAlong{std::cos(angRad), std::sin(angRad)};
+        const Vec2 dirPerp{-std::sin(angRad), std::cos(angRad)};
+        double sMin = 1e30;
+        double sMax = -1e30;
+        for (const Seg2D& seg : boundarySegs) {
+            sMin = std::min({sMin, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
+            sMax = std::max({sMax, seg.a.dot(dirPerp), seg.b.dot(dirPerp)});
+        }
+        if (sMax > sMin + 0.05) {
+            constexpr double kPairGapMm = 0.8;
+            constexpr double kPairPeriodMm = 4.2;
+            const int maxPeriods = std::min(500, static_cast<int>(std::ceil((sMax - sMin) / kPairPeriodMm)) + 2);
+            for (int k = 0; k < maxPeriods; ++k) {
+                const double s1 = sMin + (static_cast<double>(k) + 0.35) * kPairPeriodMm;
+                if (s1 >= sMax) {
+                    break;
+                }
+                emitScanlineAtOffset(s1, dirAlong, dirPerp, false);
+                const double s2 = s1 + kPairGapMm;
+                if (s2 < sMax) {
+                    emitScanlineAtOffset(s2, dirAlong, dirPerp, false);
+                }
+            }
+        }
+        break;
+    }
+    case HatchPatternKind::None:
+        break;
     }
 }
 
@@ -907,21 +1004,115 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
             painter.drawText(toRect(nx - 25.0, ny + 1.0, 50.0, 4.5), Qt::AlignCenter, QString::fromUtf8(noteText.c_str()));
         }
 
-        // Section / Detail / Scaled view caption below view
-        if (view.orientation == StandardViewOrientation::SectionAA ||
-            view.orientation == StandardViewOrientation::DetailMagnified ||
-            view.orientation == StandardViewOrientation::SheetMetalFlatPattern) {
-            std::string cap;
-            if (view.orientation == StandardViewOrientation::SectionAA) {
-                cap = view.sectionLabel + "-" + view.sectionLabel + " (" + formatScaleRatio(view.scale) + ")";
-            } else if (view.orientation == StandardViewOrientation::DetailMagnified) {
-                cap = view.detailLabel + " (" + formatScaleRatio(view.scale) + ")";
-            } else {
-                cap = view.name + " (" + formatScaleRatio(view.scale) + ")";
+        // Section / Detail / Scaled view header & caption
+        if (view.orientation == StandardViewOrientation::SectionAA) {
+            const std::string lbl = view.sectionLabel.empty() ? "A" : view.sectionLabel;
+            std::string cap = lbl + "-" + lbl;
+            if (std::abs(view.scale - 1.0) > 1e-3) {
+                cap += " (" + formatScaleRatio(view.scale) + ")";
             }
-            const double bottomY = view.sheetPositionMm.y + view.localBounds2D.minPt.y - 7.5;
+            const double topY = view.sheetPositionMm.y + view.localBounds2D.maxPt.y + 2.5;
+            painter.setPen(QColor(10, 14, 18));
+            painter.setFont(makeFontMm(3.5, true));
+            painter.drawText(toRect(view.sheetPositionMm.x - 36.0, topY, 72.0, 5.5), Qt::AlignCenter, QString::fromUtf8(cap.c_str()));
+        } else if (view.orientation == StandardViewOrientation::DetailMagnified) {
+            const std::string lbl = view.detailLabel.empty() ? "B" : view.detailLabel;
+            const std::string cap = "局部放大 " + lbl + " (" + formatScaleRatio(view.scale) + ")";
+            const double topY = view.sheetPositionMm.y + view.localBounds2D.maxPt.y + 2.5;
+            painter.setPen(QColor(10, 14, 18));
             painter.setFont(makeFontMm(3.4, true));
+            painter.drawText(toRect(view.sheetPositionMm.x - 42.0, topY, 84.0, 5.5), Qt::AlignCenter, QString::fromUtf8(cap.c_str()));
+        } else if (view.orientation == StandardViewOrientation::SheetMetalFlatPattern) {
+            const std::string cap = view.name + " (" + formatScaleRatio(view.scale) + ")";
+            const double bottomY = view.sheetPositionMm.y + view.localBounds2D.minPt.y - 7.5;
+            painter.setPen(QColor(10, 14, 18));
+            painter.setFont(makeFontMm(3.3, true));
             painter.drawText(toRect(view.sheetPositionMm.x - 35.0, bottomY, 70.0, 5.5), Qt::AlignCenter, QString::fromUtf8(cap.c_str()));
+        }
+
+        // Parent-view indicators for Section A-A cutting line & Detail B capture circle
+        auto drawIsoCutArrow = [&](const Vec2& tipMm, const Vec2& intoShaftDirMm) {
+            const Vec2 u = intoShaftDirMm.normalized();
+            const Vec2 n{-u.y, u.x};
+            QPolygonF tri;
+            tri << toPt(tipMm.x, tipMm.y)
+                << toPt(tipMm.x + u.x * 3.2 + n.x * 0.54, tipMm.y + u.y * 3.2 + n.y * 0.54)
+                << toPt(tipMm.x + u.x * 3.2 - n.x * 0.54, tipMm.y + u.y * 3.2 - n.y * 0.54);
+            painter.save();
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(10, 12, 16));
+            painter.drawPolygon(tri);
+            painter.restore();
+        };
+
+        if (view.orientation == StandardViewOrientation::SectionAA) {
+            Vec2 cutA{0.0, 0.0};
+            Vec2 cutB{0.0, 0.0};
+            bool hasCutLine = false;
+            if (view.sectionCutLineSheetMm.size() >= 2) {
+                cutA = view.sectionCutLineSheetMm.front();
+                cutB = view.sectionCutLineSheetMm.back();
+                hasCutLine = ((cutB - cutA).lengthSq() > 1e-4);
+            } else if (view.parentViewId != kNullTag) {
+                for (const DraftingView& pv : sheet.views) {
+                    if (pv.viewId == view.parentViewId) {
+                        const double halfSpan = std::max(18.0, pv.localBounds2D.size().x * 0.58);
+                        cutA = {pv.sheetPositionMm.x + halfSpan, pv.sheetPositionMm.y};
+                        cutB = {pv.sheetPositionMm.x - halfSpan, pv.sheetPositionMm.y};
+                        hasCutLine = true;
+                        break;
+                    }
+                }
+            }
+            if (hasCutLine) {
+                const Vec2 u = (cutB - cutA).normalized();
+                const Vec2 sightDir{-u.y, u.x};
+                const QString qSecLbl = QString::fromUtf8((view.sectionLabel.empty() ? "A" : view.sectionLabel).c_str());
+
+                painter.setPen(makeMmPen(QColor(180, 28, 36), 0.18, Qt::DashDotLine));
+                painter.drawLine(toPt(cutA.x, cutA.y), toPt(cutB.x, cutB.y));
+
+                // GB/T 4458.1 thick cutting-plane end-bars (0.70 mm)
+                painter.setPen(makeMmPen(QColor(8, 10, 12), 0.70, Qt::SolidLine));
+                painter.drawLine(toPt(cutA.x - u.x * 1.5, cutA.y - u.y * 1.5), toPt(cutA.x + u.x * 5.5, cutA.y + u.y * 5.5));
+                painter.drawLine(toPt(cutB.x - u.x * 5.5, cutB.y - u.y * 5.5), toPt(cutB.x + u.x * 1.5, cutB.y + u.y * 1.5));
+
+                // Perpendicular projection direction arrows + "A" / "A" letters
+                const Vec2 tailA = cutA - sightDir * 6.5;
+                const Vec2 tailB = cutB - sightDir * 6.5;
+                painter.setPen(makeMmPen(QColor(8, 10, 12), 0.25, Qt::SolidLine));
+                painter.drawLine(toPt(tailA.x, tailA.y), toPt(cutA.x, cutA.y));
+                painter.drawLine(toPt(tailB.x, tailB.y), toPt(cutB.x, cutB.y));
+                drawIsoCutArrow(cutA, -sightDir);
+                drawIsoCutArrow(cutB, -sightDir);
+
+                painter.setPen(QColor(8, 10, 12));
+                painter.setFont(makeFontMm(3.4, true));
+                const Vec2 lblPosA = tailA - u * 3.6;
+                const Vec2 lblPosB = tailB + u * 3.6;
+                painter.drawText(toRect(lblPosA.x - 3.0, lblPosA.y - 2.5, 6.0, 5.0), Qt::AlignCenter, qSecLbl);
+                painter.drawText(toRect(lblPosB.x - 3.0, lblPosB.y - 2.5, 6.0, 5.0), Qt::AlignCenter, qSecLbl);
+            }
+        } else if (view.orientation == StandardViewOrientation::DetailMagnified && view.parentViewId != kNullTag) {
+            for (const DraftingView& pv : sheet.views) {
+                if (pv.viewId == view.parentViewId) {
+                    const Vec2 capCenter = pv.sheetPositionMm + view.detailCenterInParentMm;
+                    const double capR = std::max(2.0, view.detailCaptureRadiusMm);
+                    painter.setPen(makeMmPen(QColor(15, 20, 26), 0.18, Qt::SolidLine));
+                    painter.drawEllipse(toPt(capCenter.x, capCenter.y), capR * sx, capR * sy);
+                    const Vec2 rim = capCenter + Vec2{0.70710678 * capR, 0.70710678 * capR};
+                    const Vec2 elbow = rim + Vec2{4.2, 4.2};
+                    painter.drawLine(toPt(rim.x, rim.y), toPt(elbow.x, elbow.y));
+                    painter.drawLine(toPt(elbow.x, elbow.y), toPt(elbow.x + 5.5, elbow.y));
+                    painter.setFont(makeFontMm(3.1, true));
+                    painter.setPen(QColor(10, 14, 18));
+                    painter.drawText(
+                        toRect(elbow.x, elbow.y + 0.4, 6.5, 4.5),
+                        Qt::AlignCenter,
+                        QString::fromUtf8((view.detailLabel.empty() ? "B" : view.detailLabel).c_str()));
+                    break;
+                }
+            }
         }
     }
 
@@ -945,19 +1136,42 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
     for (const DraftingDimension2D& dim : sheet.dimensions) {
         painter.setPen(makeMmPen(QColor(10, 14, 18), 0.25));
         const std::string mainTxt = formatDimensionLabel(dim);
+        const QString qMainTxt = QString::fromUtf8(mainTxt.c_str());
+        const QString qUpper = QString::fromUtf8(dim.upperTol.c_str());
+        const QString qLower = QString::fromUtf8(dim.lowerTol.c_str());
+        const bool hasTol = !dim.upperTol.empty() || !dim.lowerTol.empty();
+
+        const QFont mainFont = makeFontMm(3.2, false);
+        const QFont tolFont = makeFontMm(2.0, false);
+        const QFontMetricsF fmMain(mainFont);
+        const QFontMetricsF fmTol(tolFont);
+        const double mainWidthPx = fmMain.horizontalAdvance(qMainTxt);
+        const double tolWidthPx = hasTol
+                                      ? (std::max(fmTol.horizontalAdvance(qUpper), fmTol.horizontalAdvance(qLower)) + 1.4 * pxPerMm)
+                                      : 0.0;
+        const double totalWidthPx = mainWidthPx + (hasTol ? (1.1 * pxPerMm + tolWidthPx) : 0.0);
+        const double totalWidthMm = totalWidthPx / std::max(1e-4, sx);
 
         if (dim.kind == Dimension2DKind::Diameter || dim.kind == Dimension2DKind::Radius ||
-            dim.kind == Dimension2DKind::HoleThreadCallout) {
+            dim.kind == Dimension2DKind::HoleThreadCallout || dim.kind == Dimension2DKind::ChamferC) {
             painter.drawLine(toPt(dim.p1SheetMm.x, dim.p1SheetMm.y), toPt(dim.textSheetMm.x, dim.textSheetMm.y));
             const double shelfDir = (dim.textSheetMm.x >= dim.p1SheetMm.x) ? 1.0 : -1.0;
+            const double shelfLen = std::max(14.0, totalWidthMm + 3.2);
             painter.drawLine(
                 toPt(dim.textSheetMm.x, dim.textSheetMm.y),
-                toPt(dim.textSheetMm.x + shelfDir * 14.0, dim.textSheetMm.y));
+                toPt(dim.textSheetMm.x + shelfDir * shelfLen, dim.textSheetMm.y));
             drawIsoArrow(dim.p1SheetMm, (dim.textSheetMm - dim.p1SheetMm).normalized());
 
-            painter.setFont(makeFontMm(3.2, false));
-            const double tx = (shelfDir > 0.0) ? dim.textSheetMm.x + 1.0 : dim.textSheetMm.x - 22.0;
-            painter.drawText(toRect(tx, dim.textSheetMm.y + 0.6, 22.0, 4.8), Qt::AlignCenter, QString::fromUtf8(mainTxt.c_str()));
+            const double startXMm = (shelfDir > 0.0) ? (dim.textSheetMm.x + 1.2) : (dim.textSheetMm.x - shelfLen + 1.2);
+            const QPointF startPx = toPt(startXMm, dim.textSheetMm.y);
+            painter.setFont(mainFont);
+            painter.drawText(QPointF(startPx.x(), startPx.y() - 0.9 * pxPerMm), qMainTxt);
+            if (hasTol) {
+                painter.setFont(tolFont);
+                const double tolX = startPx.x() + mainWidthPx + 1.1 * pxPerMm;
+                painter.drawText(QPointF(tolX, startPx.y() - 2.6 * pxPerMm), qUpper);
+                painter.drawText(QPointF(tolX, startPx.y() - 0.5 * pxPerMm), qLower);
+            }
         } else {
             Vec2 measureDir = dim.p2SheetMm - dim.p1SheetMm;
             if (dim.kind == Dimension2DKind::Horizontal) {
@@ -988,17 +1202,28 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
             const Vec2 span = d2 - d1;
             if (span.length() > 6.5) {
                 drawIsoArrow(d1, span.normalized());
-                drawIsoArrow(d2, (-span.x > 0 || -span.y != 0) ? (d1 - d2).normalized() : Vec2{-1.0, 0.0});
+                drawIsoArrow(d2, (d1 - d2).normalized());
             }
 
             const Vec2 mid = (d1 + d2) * 0.5 + extDir * 2.4;
-            painter.setFont(makeFontMm(3.2, false));
-            painter.drawText(toRect(mid.x - 16.0, mid.y - 2.0, 32.0, 4.5), Qt::AlignCenter, QString::fromUtf8(mainTxt.c_str()));
-            if (!dim.upperTol.empty() || !dim.lowerTol.empty()) {
-                painter.setFont(makeFontMm(2.0, false));
-                painter.drawText(toRect(mid.x + 7.5, mid.y + 0.3, 14.0, 2.5), Qt::AlignLeft | Qt::AlignVCenter, QString::fromUtf8(dim.upperTol.c_str()));
-                painter.drawText(toRect(mid.x + 7.5, mid.y - 2.1, 14.0, 2.5), Qt::AlignLeft | Qt::AlignVCenter, QString::fromUtf8(dim.lowerTol.c_str()));
+            const QPointF midPx = toPt(mid.x, mid.y);
+            double deg = std::atan2(measureDir.y, measureDir.x) * (180.0 / kPi);
+            if (deg > 90.0) deg -= 180.0;
+            if (deg <= -90.0) deg += 180.0;
+
+            painter.save();
+            painter.translate(midPx);
+            painter.rotate(-deg);
+            const double startX = -0.5 * totalWidthPx;
+            painter.setFont(mainFont);
+            painter.drawText(QPointF(startX, fmMain.ascent() * 0.35), qMainTxt);
+            if (hasTol) {
+                painter.setFont(tolFont);
+                const double tolX = startX + mainWidthPx + 1.1 * pxPerMm;
+                painter.drawText(QPointF(tolX, -0.35 * pxPerMm), qUpper);
+                painter.drawText(QPointF(tolX, 2.15 * pxPerMm), qLower);
             }
+            painter.restore();
         }
     }
 
@@ -1055,19 +1280,27 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
         }
         case DraftingSymbolKind::SurfaceRoughness: {
             const Vec2 tip = sym.attachSheetMm;
-            const double h1 = 3.5;
-            const double h2 = 7.2;
-            const double tan30 = 0.577350269;
+            const double h1 = 3.6;
+            const double h2 = 7.4;
+            const double tan30 = 0.57735026919;
             QPolygonF check;
             check << toPt(tip.x - h1 * tan30, tip.y + h1)
                   << toPt(tip.x, tip.y)
                   << toPt(tip.x + h2 * tan30, tip.y + h2)
-                  << toPt(tip.x + h2 * tan30 + 8.5, tip.y + h2);
+                  << toPt(tip.x + h2 * tan30 + 10.5, tip.y + h2);
             painter.drawPolyline(check);
-            painter.drawLine(toPt(tip.x - h1 * tan30, tip.y + h1), toPt(tip.x + h1 * tan30, tip.y + h1));
+            if (sym.balloonNumber == 2) {
+                // GB/T 131 Material removal prohibited: inscribed circle inside 60-deg V
+                const double rIn = h1 / 3.0;
+                const double cy = tip.y + 2.0 * rIn;
+                painter.drawEllipse(toPt(tip.x, cy), rIn * sx, rIn * sy);
+            } else if (sym.balloonNumber != 0) {
+                // GB/T 131 Material removal required: closed horizontal top bar
+                painter.drawLine(toPt(tip.x - h1 * tan30, tip.y + h1), toPt(tip.x + h1 * tan30, tip.y + h1));
+            }
             painter.setFont(makeFontMm(2.7, false));
             painter.drawText(
-                toRect(tip.x + h1 * tan30 + 0.5, tip.y + h2 + 0.3, 14.0, 3.8),
+                toRect(tip.x + h1 * tan30 + 0.5, tip.y + h2 + 0.3, 16.0, 3.8),
                 Qt::AlignLeft | Qt::AlignVCenter,
                 QString::fromUtf8(sym.text.c_str()));
             break;
@@ -1315,13 +1548,13 @@ ErrorCode DraftingEngine::computeViewProjection(
             secAlgo.SetNonDestructive(true);
             secAlgo.Build();
             if (secAlgo.IsDone() && !secAlgo.Shape().IsNull()) {
-                const double hatchAngle = (bodyHatchIdx % 2 == 0) ? 45.0 : 135.0;
-                generateSectionHatchFromSectionShape(
+                generateMaterialSectionHatch(
                     secAlgo.Shape(),
                     projector,
                     viewScale,
-                    hatchAngle,
-                    2.4,
+                    viewInOut.hatchPattern,
+                    viewInOut.hatchPitchMm,
+                    bodyHatchIdx,
                     viewInOut.lines);
             }
             ++bodyHatchIdx;
@@ -1524,8 +1757,13 @@ void DraftingEngine::updateSheetFromPart(DrawingSheet& sheet, const PartDocument
         sheet.titleBlock.scaleText = formatScaleRatio(sheet.views.front().scale);
     }
 
+    const HatchPatternKind matHatch = hatchPatternForMaterial(mat);
+
     // Pass 1: Non-detail views
     for (DraftingView& view : sheet.views) {
+        if (view.hatchPattern != HatchPatternKind::None) {
+            view.hatchPattern = matHatch;
+        }
         if (view.orientation == StandardViewOrientation::DetailMagnified) {
             continue;
         }
@@ -1769,12 +2007,15 @@ void DraftingEngine::createStandardThreeViewsAndIso(
     const double isoX = W * 0.78;
     const double isoY = H * 0.72;
 
+    const HatchPatternKind matHatch = hatchPatternForMaterial(part.material());
+
     DraftingView vFront;
     vFront.viewId = 1;
     vFront.name = "主视图";
     vFront.orientation = StandardViewOrientation::Front;
     vFront.sheetPositionMm = {frontX, frontY};
     vFront.scale = effectiveScale;
+    vFront.hatchPattern = matHatch;
     sheet.views.push_back(vFront);
 
     DraftingView vTop;
@@ -1784,6 +2025,7 @@ void DraftingEngine::createStandardThreeViewsAndIso(
     vTop.parentViewId = 1;
     vTop.sheetPositionMm = {frontX, topY};
     vTop.scale = effectiveScale;
+    vTop.hatchPattern = matHatch;
     sheet.views.push_back(vTop);
 
     DraftingView vLeft;
@@ -1793,6 +2035,7 @@ void DraftingEngine::createStandardThreeViewsAndIso(
     vLeft.parentViewId = 1;
     vLeft.sheetPositionMm = {leftX, frontY};
     vLeft.scale = effectiveScale;
+    vLeft.hatchPattern = matHatch;
     sheet.views.push_back(vLeft);
 
     DraftingView vIso;
@@ -1803,6 +2046,7 @@ void DraftingEngine::createStandardThreeViewsAndIso(
     vIso.scale = effectiveScale;
     vIso.showHiddenLines = false;
     vIso.showAutoCenterlines = false;
+    vIso.hatchPattern = matHatch;
     sheet.views.push_back(vIso);
 
     if (includeSectionAA) {
@@ -1816,8 +2060,12 @@ void DraftingEngine::createStandardThreeViewsAndIso(
         vSec.viewId = 5;
         vSec.name = "全剖视图 A-A";
         vSec.orientation = StandardViewOrientation::SectionAA;
-        vSec.parentViewId = 1;
+        vSec.parentViewId = 2;
         vSec.sectionLabel = "A";
+        vSec.hatchPattern = matHatch;
+        if (matHatch == HatchPatternKind::CastIron) {
+            vSec.hatchPitchMm = 2.2;
+        }
         vSec.sectionPlane = CoordinateSystem::worldZX();
         if (pbox.valid()) {
             vSec.sectionPlane.origin = pbox.center();
@@ -1832,6 +2080,303 @@ void DraftingEngine::createStandardThreeViewsAndIso(
     }
 
     updateSheetFromPart(sheet, part);
+
+    if (includeSectionAA) {
+        const DraftingView* topRef = nullptr;
+        for (const DraftingView& v : sheet.views) {
+            if (v.viewId == 2) {
+                topRef = &v;
+                break;
+            }
+        }
+        for (DraftingView& v : sheet.views) {
+            if (v.viewId == 5 && topRef && v.sectionCutLineSheetMm.empty()) {
+                const double halfSpan = std::max(18.0, topRef->localBounds2D.size().x * 0.58);
+                // On Top view (+X right, +Y up), sight direction +Y (up) requires cutA -> cutB going left -> right
+                v.sectionCutLineSheetMm = {
+                    {topRef->sheetPositionMm.x - halfSpan, topRef->sheetPositionMm.y},
+                    {topRef->sheetPositionMm.x + halfSpan, topRef->sheetPositionMm.y},
+                };
+            }
+        }
+    }
+}
+
+HatchPatternKind DraftingEngine::hatchPatternForMaterial(const EngineeringMaterial& mat) {
+    auto toLowerAscii = [](const std::string& s) {
+        std::string out = s;
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return out;
+    };
+
+    const std::string& cat = mat.category;
+    const std::string& zh = mat.nameZh;
+    const std::string idLow = toLowerAscii(mat.id + " " + mat.nameEn);
+
+    if (cat.find("铸铁") != std::string::npos || zh.find("铸铁") != std::string::npos ||
+        zh.find("HT") != std::string::npos || zh.find("QT") != std::string::npos ||
+        idLow.find("cast_iron") != std::string::npos || idLow.find("cast iron") != std::string::npos ||
+        idLow.find("ductile") != std::string::npos || idLow.find("ht250") != std::string::npos ||
+        idLow.find("qt450") != std::string::npos) {
+        return HatchPatternKind::CastIron;
+    }
+    if (cat.find("铜合金") != std::string::npos || cat.find("铜") != std::string::npos ||
+        zh.find("铜") != std::string::npos ||
+        idLow.find("copper") != std::string::npos || idLow.find("brass") != std::string::npos ||
+        idLow.find("bronze") != std::string::npos || idLow.find("h62") != std::string::npos) {
+        return HatchPatternKind::CopperAlloy;
+    }
+    if (cat.find("工程塑料") != std::string::npos || cat.find("塑料") != std::string::npos ||
+        cat.find("非金属") != std::string::npos || cat.find("橡胶") != std::string::npos ||
+        zh.find("塑料") != std::string::npos || zh.find("尼龙") != std::string::npos ||
+        zh.find("聚") != std::string::npos ||
+        idLow.find("polymer") != std::string::npos || idLow.find("plastic") != std::string::npos ||
+        idLow.find("abs") != std::string::npos || idLow.find("nylon") != std::string::npos ||
+        idLow.find("pa6") != std::string::npos || idLow.find("peek") != std::string::npos ||
+        idLow.find("pom") != std::string::npos || idLow.find("ptfe") != std::string::npos) {
+        return HatchPatternKind::PolymerCross45;
+    }
+    if (cat.find("铝合金") != std::string::npos || cat.find("钛合金") != std::string::npos ||
+        cat.find("轻合金") != std::string::npos ||
+        zh.find("铝") != std::string::npos || zh.find("钛") != std::string::npos ||
+        idLow.find("aluminum") != std::string::npos || idLow.find("aluminium") != std::string::npos ||
+        idLow.find("titanium") != std::string::npos || idLow.find("6061") != std::string::npos ||
+        idLow.find("7075") != std::string::npos || idLow.find("tc4") != std::string::npos ||
+        idLow.find("ti6al4v") != std::string::npos || idLow.find("al_") != std::string::npos ||
+        idLow.find("ti_") != std::string::npos) {
+        return HatchPatternKind::AluminumLight;
+    }
+    return HatchPatternKind::Metal45;
+}
+
+void DraftingEngine::addSymmetryCenterlineBetweenParallelLines(
+    DrawingSheet& sheet,
+    SafeTag viewId,
+    const Vec2& a1LocalMm,
+    const Vec2& a2LocalMm,
+    const Vec2& b1LocalMm,
+    const Vec2& b2LocalMm) {
+    DraftingView* targetView = nullptr;
+    for (DraftingView& v : sheet.views) {
+        if (v.viewId == viewId) {
+            targetView = &v;
+            break;
+        }
+    }
+    if (!targetView) {
+        return;
+    }
+
+    const Vec2 dirA = a2LocalMm - a1LocalMm;
+    const Vec2 dirB = b2LocalMm - b1LocalMm;
+    if (dirA.lengthSq() < 1e-10 && dirB.lengthSq() < 1e-10) {
+        return;
+    }
+
+    const Vec2 refDir = (dirA.lengthSq() >= dirB.lengthSq()) ? dirA.normalized() : dirB.normalized();
+    Vec2 aStart = a1LocalMm;
+    Vec2 aEnd = a2LocalMm;
+    if ((aEnd - aStart).dot(refDir) < 0.0) {
+        std::swap(aStart, aEnd);
+    }
+
+    Vec2 bStart = b1LocalMm;
+    Vec2 bEnd = b2LocalMm;
+    if ((bEnd - bStart).dot(refDir) < 0.0) {
+        std::swap(bStart, bEnd);
+    }
+
+    const Vec2 uA = (aEnd - aStart).lengthSq() > 1e-10 ? (aEnd - aStart).normalized() : refDir;
+    const Vec2 uB = (bEnd - bStart).lengthSq() > 1e-10 ? (bEnd - bStart).normalized() : refDir;
+    Vec2 axisDir = uA + uB;
+    axisDir = (axisDir.lengthSq() > 1e-10) ? axisDir.normalized() : refDir;
+
+    const Vec2 midA = (aStart + aEnd) * 0.5;
+    const Vec2 midB = (bStart + bEnd) * 0.5;
+    const Vec2 midOrigin = (midA + midB) * 0.5;
+
+    const double t1 = (aStart - midOrigin).dot(axisDir);
+    const double t2 = (aEnd - midOrigin).dot(axisDir);
+    const double t3 = (bStart - midOrigin).dot(axisDir);
+    const double t4 = (bEnd - midOrigin).dot(axisDir);
+    const double tMin = std::min({t1, t2, t3, t4});
+    const double tMax = std::max({t1, t2, t3, t4});
+
+    constexpr double kOvershootMm = 3.0;
+    ProjectedLine2D centerline;
+    centerline.role = ProjectedLine2D::LayerRole::Centerline;
+    centerline.polylinePaperMm = {
+        midOrigin + axisDir * (tMin - kOvershootMm),
+        midOrigin + axisDir * (tMax + kOvershootMm),
+    };
+    targetView->lines.push_back(std::move(centerline));
+    updateViewLocalBounds(*targetView);
+}
+
+void DraftingEngine::addBoltCircleCenterline(
+    DrawingSheet& sheet,
+    SafeTag viewId,
+    const std::vector<Vec2>& holeCentersLocalMm) {
+    DraftingView* targetView = nullptr;
+    for (DraftingView& v : sheet.views) {
+        if (v.viewId == viewId) {
+            targetView = &v;
+            break;
+        }
+    }
+    if (!targetView || holeCentersLocalMm.size() < 2) {
+        return;
+    }
+
+    std::vector<Vec2> pts;
+    pts.reserve(holeCentersLocalMm.size());
+    for (const Vec2& p : holeCentersLocalMm) {
+        bool dup = false;
+        for (const Vec2& ex : pts) {
+            if ((ex - p).lengthSq() < 1e-2) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            pts.push_back(p);
+        }
+    }
+    if (pts.size() < 2) {
+        return;
+    }
+
+    Vec2 center{0.0, 0.0};
+    double radiusPaperMm = 0.0;
+    bool fitted = false;
+
+    if (pts.size() >= 3) {
+        Vec2 mean{0.0, 0.0};
+        for (const Vec2& p : pts) {
+            mean = mean + p;
+        }
+        mean = mean / static_cast<double>(pts.size());
+
+        double sxx = 0.0;
+        double syy = 0.0;
+        double sxy = 0.0;
+        double suuu = 0.0;
+        double svvv = 0.0;
+        for (const Vec2& p : pts) {
+            const double u = p.x - mean.x;
+            const double v = p.y - mean.y;
+            const double r2 = u * u + v * v;
+            sxx += u * u;
+            syy += v * v;
+            sxy += u * v;
+            suuu += 0.5 * u * r2;
+            svvv += 0.5 * v * r2;
+        }
+        const double det = sxx * syy - sxy * sxy;
+        if (std::abs(det) > 1e-8) {
+            const double dx = (suuu * syy - svvv * sxy) / det;
+            const double dy = (sxx * svvv - sxy * suuu) / det;
+            center = mean + Vec2{dx, dy};
+            double rSum = 0.0;
+            for (const Vec2& p : pts) {
+                rSum += (p - center).length();
+            }
+            radiusPaperMm = rSum / static_cast<double>(pts.size());
+            fitted = (radiusPaperMm > 0.5 && radiusPaperMm < 5000.0);
+        }
+    }
+
+    if (!fitted) {
+        // 2 diametrically opposite hole centers or 2 holes equidistant from view origin
+        const Vec2& p0 = pts[0];
+        const Vec2& p1 = pts[1];
+        if (std::abs(p0.length() - p1.length()) < 0.35 && p0.length() > 1.0 &&
+            (p0 + p1).length() > 0.5) {
+            center = {0.0, 0.0};
+            radiusPaperMm = 0.5 * (p0.length() + p1.length());
+        } else {
+            center = (p0 + p1) * 0.5;
+            radiusPaperMm = 0.5 * (p1 - p0).length();
+        }
+    }
+
+    if (radiusPaperMm < 0.5) {
+        return;
+    }
+
+    const double safeScale = std::max(0.02, targetView->scale);
+
+    // Discover any coaxial peer holes on the same bolt circle in this view for radial cross ticks
+    std::vector<Vec2> allTickCenters = pts;
+    for (const ProjectedLine2D& line : targetView->lines) {
+        if (!line.isCircleOrArc || line.role == ProjectedLine2D::LayerRole::Centerline ||
+            line.role == ProjectedLine2D::LayerRole::SectionHatch) {
+            continue;
+        }
+        const double distToPitch = std::abs((line.arcCenterLocalMm - center).length() - radiusPaperMm);
+        if (distToPitch < 0.35 && line.arcRadiusModelMm * safeScale < radiusPaperMm * 0.75) {
+            bool exists = false;
+            for (const Vec2& ex : allTickCenters) {
+                if ((ex - line.arcCenterLocalMm).lengthSq() < 0.09) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                allTickCenters.push_back(line.arcCenterLocalMm);
+            }
+        }
+    }
+
+    // 1. Circular Bolt-Circle Centerline (LayerRole::Centerline, isCircleOrArc = true)
+    ProjectedLine2D pitchCircle;
+    pitchCircle.role = ProjectedLine2D::LayerRole::Centerline;
+    pitchCircle.isCircleOrArc = true;
+    pitchCircle.arcCenterLocalMm = center;
+    pitchCircle.arcRadiusModelMm = radiusPaperMm / safeScale;
+    pitchCircle.startAngleRad = 0.0;
+    pitchCircle.endAngleRad = 2.0 * kPi;
+    constexpr int kBoltCircleSegs = 72;
+    pitchCircle.polylinePaperMm.reserve(kBoltCircleSegs + 1);
+    for (int i = 0; i <= kBoltCircleSegs; ++i) {
+        const double ang = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(kBoltCircleSegs);
+        pitchCircle.polylinePaperMm.emplace_back(
+            center.x + radiusPaperMm * std::cos(ang),
+            center.y + radiusPaperMm * std::sin(ang));
+    }
+    targetView->lines.push_back(std::move(pitchCircle));
+
+    // 2. Radial Cross Ticks at each hole center
+    const double tickHalf = std::clamp(radiusPaperMm * 0.15, 2.5, 6.0);
+    for (const Vec2& hc : allTickCenters) {
+        const Vec2 rVec = hc - center;
+        if (rVec.lengthSq() < 1e-6) {
+            continue;
+        }
+        const Vec2 rDir = rVec.normalized();
+        ProjectedLine2D radialTick;
+        radialTick.role = ProjectedLine2D::LayerRole::Centerline;
+        radialTick.polylinePaperMm = {hc - rDir * tickHalf, hc + rDir * tickHalf};
+        targetView->lines.push_back(std::move(radialTick));
+    }
+
+    // 3. Center Crosshair at Bolt-Circle Origin
+    const double originCrossHalf = std::clamp(radiusPaperMm * 0.12, 2.2, 4.5);
+    ProjectedLine2D cxH;
+    cxH.role = ProjectedLine2D::LayerRole::Centerline;
+    cxH.polylinePaperMm = {{center.x - originCrossHalf, center.y}, {center.x + originCrossHalf, center.y}};
+    targetView->lines.push_back(std::move(cxH));
+
+    ProjectedLine2D cxV;
+    cxV.role = ProjectedLine2D::LayerRole::Centerline;
+    cxV.polylinePaperMm = {{center.x, center.y - originCrossHalf}, {center.x, center.y + originCrossHalf}};
+    targetView->lines.push_back(std::move(cxV));
+
+    updateViewLocalBounds(*targetView);
 }
 
 // ============================================================================
@@ -2068,9 +2613,14 @@ ErrorCode DraftingEngine::exportSheetToDxf(
             break;
         case DraftingSymbolKind::SurfaceRoughness: {
             const Vec2 p = sym.attachSheetMm;
-            writeLine("DIMENSIONS", p.x - 2.0, p.y + 3.5, p.x, p.y);
-            writeLine("DIMENSIONS", p.x, p.y, p.x + 4.2, p.y + 7.2);
-            writeLine("DIMENSIONS", p.x + 4.2, p.y + 7.2, p.x + 12.0, p.y + 7.2);
+            writeLine("DIMENSIONS", p.x - 2.08, p.y + 3.6, p.x, p.y);
+            writeLine("DIMENSIONS", p.x, p.y, p.x + 4.27, p.y + 7.4);
+            writeLine("DIMENSIONS", p.x + 4.27, p.y + 7.4, p.x + 13.5, p.y + 7.4);
+            if (sym.balloonNumber == 2) {
+                writeCircle("DIMENSIONS", p.x, p.y + 2.4, 1.2);
+            } else if (sym.balloonNumber != 0) {
+                writeLine("DIMENSIONS", p.x - 2.08, p.y + 3.6, p.x + 2.08, p.y + 3.6);
+            }
             writeText("TEXT", p.x + 2.5, p.y + 8.0, 2.6, sym.text);
             break;
         }

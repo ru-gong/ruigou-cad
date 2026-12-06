@@ -1,6 +1,7 @@
 #include "ugnx/assembly/assembly_doc.h"
 
 #include "ugnx/core/material.h"
+#include "ugnx/core/standards_db.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/modeling_ops.h"
@@ -16,6 +17,8 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
+#include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -37,6 +40,7 @@
 #include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include <algorithm>
@@ -109,11 +113,26 @@ Vec3 perpendicularUnit(const Vec3& n) noexcept {
     return u.cross(seed).normalized();
 }
 
-const BrepBody* findComponentBrep(const AssemblyComponent& comp, SafeTag preferredBodyOrFeatTag = kNullTag) {
+const BrepBody* findComponentBrep(
+    const AssemblyComponent& comp,
+    SafeTag preferredBodyOrFeatTag = kNullTag,
+    SafeTag preferredSceneBodyTag = kNullTag) {
     if (!comp.part) {
         return nullptr;
     }
+    if (preferredSceneBodyTag != kNullTag) {
+        if (const SceneBodyObject* sb = comp.part->findBody(preferredSceneBodyTag)) {
+            if (!sb->brep.isNull()) {
+                return &sb->brep;
+            }
+        }
+    }
     if (preferredBodyOrFeatTag != kNullTag) {
+        if (const SceneBodyObject* sb = comp.part->findBody(preferredBodyOrFeatTag)) {
+            if (!sb->brep.isNull()) {
+                return &sb->brep;
+            }
+        }
         for (const auto& sb : comp.part->activeBodies()) {
             if ((sb.ownerFeatureTag == preferredBodyOrFeatTag || sb.bodyTag == preferredBodyOrFeatTag) &&
                 !sb.brep.isNull()) {
@@ -138,6 +157,9 @@ struct ResolvedMateAnchor {
     Vec3 localPoint{0.0, 0.0, 0.0};
     Vec3 localDir{0.0, 0.0, 1.0};
     bool isAxisGeometry = false;
+    bool isCylindricalFace = false;
+    bool isPlanarFace = false;
+    bool isVertex = false;
     double radius = 0.0;
 };
 
@@ -150,9 +172,12 @@ ResolvedMateAnchor resolveLocalAnchor(const AssemblyComponent& comp, const TopoR
                              ref.surfKind == AnalyticSurfaceKind::Revolution ||
                              ref.curveKind == AnalyticCurveKind::Circle ||
                              ref.curveKind == AnalyticCurveKind::Ellipse);
+    anchor.isCylindricalFace = (ref.kind == SubshapeKind::Face && ref.surfKind == AnalyticSurfaceKind::Cylinder);
+    anchor.isPlanarFace = (ref.kind == SubshapeKind::Face && ref.surfKind == AnalyticSurfaceKind::Plane);
+    anchor.isVertex = (ref.kind == SubshapeKind::Vertex);
     anchor.radius = ref.radius;
 
-    const BrepBody* brep = findComponentBrep(comp, ref.bodyFeatureTag);
+    const BrepBody* brep = findComponentBrep(comp, ref.bodyFeatureTag, ref.sceneBodyTag);
     if (!brep || brep->isNull()) {
         return anchor;
     }
@@ -167,6 +192,8 @@ ResolvedMateAnchor resolveLocalAnchor(const AssemblyComponent& comp, const TopoR
         if (fIdx >= 1 && fIdx <= brep->faceCount()) {
             const FaceInspectionInfo fi = brep->inspectFace(fIdx);
             anchor.radius = fi.radius;
+            anchor.isCylindricalFace = (fi.kind == AnalyticSurfaceKind::Cylinder);
+            anchor.isPlanarFace = (fi.kind == AnalyticSurfaceKind::Plane);
             if (fi.kind == AnalyticSurfaceKind::Cylinder ||
                 fi.kind == AnalyticSurfaceKind::Cone ||
                 fi.kind == AnalyticSurfaceKind::Revolution) {
@@ -212,6 +239,11 @@ ResolvedMateAnchor resolveLocalAnchor(const AssemblyComponent& comp, const TopoR
         }
     } else if (ref.kind == SubshapeKind::Vertex && brep->vertexCount() > 0) {
         int vIdx = brep->resolveVertexRef(ref);
+        if (vIdx < 1 || vIdx > brep->vertexCount()) {
+            if (ref.transientIndex >= 1 && ref.transientIndex <= brep->vertexCount()) {
+                vIdx = ref.transientIndex;
+            }
+        }
         if (vIdx >= 1 && vIdx <= brep->vertexCount()) {
             anchor.localPoint = brep->vertexPoint(vIdx);
         }
@@ -230,14 +262,14 @@ struct PreparedMate {
 int residualDimensionForMate(const AssemblyMate& m) noexcept {
     switch (m.kind) {
     case AssemblyMateKind::Fix: return 0;
-    case AssemblyMateKind::Touch: return 4;        // 3 normal + 1 coplanar
+    case AssemblyMateKind::Touch: return 4;        // 3 normal/axis + 1 coplanar/tangent
     case AssemblyMateKind::Align: return 6;        // 3 normal/axis + up to 3 collinear/coplanar
     case AssemblyMateKind::Concentric: return 6;   // 3 axis + 3 perpendicular offset
     case AssemblyMateKind::Distance: return 4;     // 3 normal + 1 signed distance
     case AssemblyMateKind::Parallel: return 3;     // 3 normal/axis alignment
     case AssemblyMateKind::Perpendicular: return 1;// nA . nB = 0
     case AssemblyMateKind::Angle: return 1;        // nA . nB - cos(theta) = 0
-    case AssemblyMateKind::Center: return 3;       // pB - pA = 0
+    case AssemblyMateKind::Center: return 6;       // 3 normal/axis + 3 center coincidence
     }
     return 0;
 }
@@ -248,10 +280,7 @@ double appendMateResiduals(
     const PreparedMate& pm,
     const std::vector<RigidTransform>& xfs,
     std::vector<double>* outResiduals) {
-    if (mate.kind == AssemblyMateKind::Fix || pm.compAIdx < 0) {
-        return 0.0;
-    }
-    if (pm.compBIdx < 0) {
+    if (mate.kind == AssemblyMateKind::Fix || pm.compAIdx < 0 || pm.compBIdx < 0) {
         return 0.0;
     }
 
@@ -271,7 +300,45 @@ double appendMateResiduals(
         return 0.0;
 
     case AssemblyMateKind::Touch: {
-        // Opposing normals nA + nB = 0 (or codirectional if flipAlignment) & coplanar (pB - pA).nA = 0
+        // Cylinder-to-Cylinder tangent touch
+        if (pm.anchorA.isCylindricalFace && pm.anchorB.isCylindricalFace &&
+            pm.anchorA.radius > 1e-6 && pm.anchorB.radius > 1e-6) {
+            const double s = mate.flipAlignment ? -1.0 : 1.0;
+            const Vec3 axisDiff = nB - nA * s;
+            const Vec3 perp = dp - nA * dp.dot(nA);
+            const double targetDist = mate.flipAlignment
+                                          ? std::abs(pm.anchorA.radius - pm.anchorB.radius)
+                                          : (pm.anchorA.radius + pm.anchorB.radius);
+            const double tangErr = perp.length() - targetDist;
+            if (outResiduals) {
+                outResiduals->push_back(kAngWeight * axisDiff.x);
+                outResiduals->push_back(kAngWeight * axisDiff.y);
+                outResiduals->push_back(kAngWeight * axisDiff.z);
+                outResiduals->push_back(tangErr);
+            }
+            return std::max(axisDiff.length(), std::abs(tangErr));
+        }
+        // Cylinder-to-Plane tangent touch
+        if ((pm.anchorA.isCylindricalFace && pm.anchorA.radius > 1e-6 && pm.anchorB.isPlanarFace) ||
+            (pm.anchorB.isCylindricalFace && pm.anchorB.radius > 1e-6 && pm.anchorA.isPlanarFace)) {
+            const bool aIsCyl = pm.anchorA.isCylindricalFace;
+            const Vec3& axis = aIsCyl ? nA : nB;
+            const Vec3& pCyl = aIsCyl ? pA : pB;
+            const Vec3& nPln = aIsCyl ? nB : nA;
+            const Vec3& pPln = aIsCyl ? pB : pA;
+            const double rCyl = aIsCyl ? pm.anchorA.radius : pm.anchorB.radius;
+            const double perpDot = axis.dot(nPln);
+            const double signedTarget = mate.flipAlignment ? -rCyl : rCyl;
+            const double tangErr = (pCyl - pPln).dot(nPln) - signedTarget;
+            if (outResiduals) {
+                outResiduals->push_back(kAngWeight * perpDot);
+                outResiduals->push_back(0.0);
+                outResiduals->push_back(0.0);
+                outResiduals->push_back(tangErr);
+            }
+            return std::max(std::abs(perpDot), std::abs(tangErr));
+        }
+        // Planar faces opposing normals nA + nB = 0 (or codirectional if flipAlignment) & coplanar
         const Vec3 nSum = mate.flipAlignment ? (nB - nA) : (nA + nB);
         const double planeErr = dp.dot(nA);
         if (outResiduals) {
@@ -288,7 +355,7 @@ double appendMateResiduals(
         const double s = mate.flipAlignment ? -1.0 : 1.0;
         const Vec3 nDiff = nB - nA * s;
         if (pm.anchorA.isAxisGeometry && pm.anchorB.isAxisGeometry) {
-            const Vec3 perp = dp.cross(nA);
+            const Vec3 perp = dp - nA * dp.dot(nA);
             if (outResiduals) {
                 outResiduals->push_back(kAngWeight * nDiff.x);
                 outResiduals->push_back(kAngWeight * nDiff.y);
@@ -313,10 +380,9 @@ double appendMateResiduals(
     }
 
     case AssemblyMateKind::Concentric: {
-        // Axis cross product = 0 (enforced smoothly via nearest axis sense) & perpendicular center offset = 0
-        const double s = mate.flipAlignment ? -1.0 : (nA.dot(nB) >= 0.0 ? 1.0 : -1.0);
+        // Deterministic axis sense honoring flipAlignment + zero perpendicular center offset
+        const double s = mate.flipAlignment ? -1.0 : 1.0;
         const Vec3 axisDiff = nB - nA * s;
-        const Vec3 axisCross = nA.cross(nB);
         const Vec3 perpOffset = dp - nA * dp.dot(nA);
         if (outResiduals) {
             outResiduals->push_back(kAngWeight * axisDiff.x);
@@ -326,10 +392,20 @@ double appendMateResiduals(
             outResiduals->push_back(perpOffset.y);
             outResiduals->push_back(perpOffset.z);
         }
-        return std::max(axisCross.length(), perpOffset.length());
+        return std::max(axisDiff.length(), perpOffset.length());
     }
 
     case AssemblyMateKind::Distance: {
+        if (pm.anchorA.isVertex && pm.anchorB.isVertex) {
+            const double distErr = dp.length() - std::abs(mate.valueMmOrDeg);
+            if (outResiduals) {
+                outResiduals->push_back(0.0);
+                outResiduals->push_back(0.0);
+                outResiduals->push_back(0.0);
+                outResiduals->push_back(distErr);
+            }
+            return std::abs(distErr);
+        }
         // Opposing planar normals (unless flipAlignment) + signed distance (pB - pA).nA - dist = 0
         const Vec3 nTarget = mate.flipAlignment ? nA : -nA;
         const Vec3 nDiff = nB - nTarget;
@@ -345,14 +421,14 @@ double appendMateResiduals(
     }
 
     case AssemblyMateKind::Parallel: {
-        const double s = mate.flipAlignment ? -1.0 : (nA.dot(nB) >= 0.0 ? 1.0 : -1.0);
+        const double s = mate.flipAlignment ? -1.0 : 1.0;
         const Vec3 nDiff = nB - nA * s;
         if (outResiduals) {
             outResiduals->push_back(kAngWeight * nDiff.x);
             outResiduals->push_back(kAngWeight * nDiff.y);
             outResiduals->push_back(kAngWeight * nDiff.z);
         }
-        return nA.cross(nB).length();
+        return nDiff.length();
     }
 
     case AssemblyMateKind::Perpendicular: {
@@ -374,7 +450,23 @@ double appendMateResiduals(
     }
 
     case AssemblyMateKind::Center: {
+        if (!pm.anchorA.isVertex && !pm.anchorB.isVertex) {
+            const Vec3 nTarget = mate.flipAlignment ? nA : -nA;
+            const Vec3 nDiff = nB - nTarget;
+            if (outResiduals) {
+                outResiduals->push_back(kAngWeight * nDiff.x);
+                outResiduals->push_back(kAngWeight * nDiff.y);
+                outResiduals->push_back(kAngWeight * nDiff.z);
+                outResiduals->push_back(dp.x);
+                outResiduals->push_back(dp.y);
+                outResiduals->push_back(dp.z);
+            }
+            return std::max(nDiff.length(), dp.length());
+        }
         if (outResiduals) {
+            outResiduals->push_back(0.0);
+            outResiduals->push_back(0.0);
+            outResiduals->push_back(0.0);
             outResiduals->push_back(dp.x);
             outResiduals->push_back(dp.y);
             outResiduals->push_back(dp.z);
@@ -388,6 +480,8 @@ double appendMateResiduals(
 nlohmann::json topoRefToJson(const TopoRef& r) {
     return {
         {"bodyFeatureTag", r.bodyFeatureTag},
+        {"sceneBodyTag", r.sceneBodyTag},
+        {"componentInstanceTag", r.componentInstanceTag},
         {"kind", static_cast<int>(r.kind)},
         {"transientIndex", r.transientIndex},
         {"surfKind", static_cast<int>(r.surfKind)},
@@ -396,6 +490,8 @@ nlohmann::json topoRefToJson(const TopoRef& r) {
         {"direction", {r.direction.x, r.direction.y, r.direction.z}},
         {"characteristicSize", r.characteristicSize},
         {"radius", r.radius},
+        {"normalizedBBoxUVW", {r.normalizedBBoxUVW.x, r.normalizedBBoxUVW.y, r.normalizedBBoxUVW.z}},
+        {"adjacentCount", r.adjacentCount},
     };
 }
 
@@ -405,6 +501,8 @@ TopoRef topoRefFromJson(const nlohmann::json& j) {
         return r;
     }
     r.bodyFeatureTag = j.value("bodyFeatureTag", kNullTag);
+    r.sceneBodyTag = j.value("sceneBodyTag", kNullTag);
+    r.componentInstanceTag = j.value("componentInstanceTag", kNullTag);
     r.kind = static_cast<SubshapeKind>(j.value("kind", static_cast<int>(SubshapeKind::Face)));
     r.transientIndex = j.value("transientIndex", 1);
     r.surfKind = static_cast<AnalyticSurfaceKind>(j.value("surfKind", static_cast<int>(AnalyticSurfaceKind::Other)));
@@ -419,8 +517,16 @@ TopoRef topoRefFromJson(const nlohmann::json& j) {
             j["direction"][2].get<double>(),
         };
     }
+    if (j.contains("normalizedBBoxUVW") && j["normalizedBBoxUVW"].is_array() && j["normalizedBBoxUVW"].size() == 3) {
+        r.normalizedBBoxUVW = {
+            j["normalizedBBoxUVW"][0].get<double>(),
+            j["normalizedBBoxUVW"][1].get<double>(),
+            j["normalizedBBoxUVW"][2].get<double>(),
+        };
+    }
     r.characteristicSize = j.value("characteristicSize", 0.0);
     r.radius = j.value("radius", 0.0);
+    r.adjacentCount = j.value("adjacentCount", 0);
     return r;
 }
 
@@ -465,9 +571,10 @@ TopoDS_Shape unwrapSingleSolidIfPossible(const TopoDS_Shape& s) {
 }
 
 bool containsFastenerKeyword(const std::string& text) {
-    static const std::array<const char*, 14> kKeys = {
-        "GB5783", "GB70", "GB6170", "GB97", "GB119", "GB276",
-        "Bolt", "Screw", "Nut", "Washer", "Pin", "螺栓", "螺钉", "销",
+    static const std::array<const char*, 21> kKeys = {
+        "GB5783", "GB70", "GB6170", "GB97", "GB93", "GB119", "GB276", "GB1096", "GB894",
+        "Bolt", "Screw", "Nut", "Washer", "Pin", "Key", "Circlip",
+        "螺栓", "螺钉", "销", "平键", "卡簧",
     };
     for (const char* k : kKeys) {
         if (text.find(k) != std::string::npos) {
@@ -475,6 +582,55 @@ bool containsFastenerKeyword(const std::string& text) {
         }
     }
     return false;
+}
+
+MetricThreadSpec resolveFastenerThreadSpec(const StandardPartParams& params) {
+    if (!params.standardCode.empty()) {
+        const char c0 = params.standardCode.front();
+        if (c0 == 'M' || c0 == 'm' || c0 == 'G' || c0 == 'g') {
+            return StandardsDb::findThread(params.standardCode);
+        }
+    }
+    const double dReq = std::max(1.6, params.nominalDiaMm);
+    MetricThreadSpec spec = StandardsDb::findClosestMetricCoarse(dReq);
+    if (std::abs(spec.nominalDiaMm - dReq) > 0.35) {
+        // Scale proportionally for non-table custom nominal diameters
+        const double scale = dReq / std::max(1.0, spec.nominalDiaMm);
+        spec.designation = "M" + formatDoubleCompact(dReq);
+        spec.nominalDiaMm = dReq;
+        spec.pitchMm *= scale;
+        spec.tapDrillDiaMm *= scale;
+        spec.minorDiaMm *= scale;
+        spec.pitchDiaMm *= scale;
+        spec.clearanceCloseMm = 1.05 * dReq;
+        spec.clearanceMediumMm = 1.12 * dReq;
+        spec.cboreDiaSocketMm = 1.8 * dReq;
+        spec.cboreDepthSocketMm = 1.05 * dReq;
+        spec.csinkDia90Mm = 2.0 * dReq;
+        spec.hexAcrossFlatsMm = 1.6 * dReq;
+        spec.hexHeadHeightMm = 0.65 * dReq;
+        spec.nutThicknessMm = 0.84 * dReq;
+        spec.socketHeadDiaMm = 1.5 * dReq;
+        spec.socketKeyAcrossFlatsMm = 0.75 * dReq;
+        spec.washerOuterDiaMm = 2.0 * dReq;
+        spec.washerThicknessMm = std::max(0.3, 0.2 * dReq);
+    }
+    return spec;
+}
+
+std::string sanitizeAsciiPartToken(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.') {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch == '[') {
+            out += "C";
+        } else if (ch == '*') {
+            out += "x";
+        }
+    }
+    return out.empty() ? "Profile" : out;
 }
 
 } // namespace
@@ -603,6 +759,34 @@ void AssemblyDocument::clearExplosion() {
     explodedActive_ = false;
 }
 
+std::vector<ExplosionTraceSegment> AssemblyDocument::computeExplosionTraceLines() const {
+    std::vector<ExplosionTraceSegment> traces;
+    traces.reserve(components_.size());
+
+    for (const auto& comp : components_) {
+        if (!comp.visible) {
+            continue;
+        }
+        Vec3 cog{0.0, 0.0, 0.0};
+        if (const BrepBody* b = findComponentBrep(comp)) {
+            const BoundingBox3D box = b->boundingBox();
+            if (box.valid()) {
+                cog = box.center();
+            }
+        }
+        const Vec3 startWorld = comp.transform.applyPoint(cog);
+        const Vec3 endWorld = effectiveTransform(comp).applyPoint(cog);
+        if ((endWorld - startWorld).lengthSq() > 1e-6) {
+            ExplosionTraceSegment seg;
+            seg.startWorld = startWorld;
+            seg.endWorld = endWorld;
+            seg.compTag = comp.instanceTag;
+            traces.push_back(seg);
+        }
+    }
+    return traces;
+}
+
 AssemblySolveReport AssemblyDocument::solveMates() {
     AssemblySolveReport report;
     if (components_.empty() || mates_.empty()) {
@@ -635,6 +819,12 @@ AssemblySolveReport AssemblyDocument::solveMates() {
             if (itA != tagToCompIdx.end()) {
                 compFixed[static_cast<std::size_t>(itA->second)] = true;
                 anyExplicitlyFixed = true;
+            } else {
+                const auto itB = tagToCompIdx.find(mate.compBTag);
+                if (itB != tagToCompIdx.end()) {
+                    compFixed[static_cast<std::size_t>(itB->second)] = true;
+                    anyExplicitlyFixed = true;
+                }
             }
             mate.satisfied = true;
             mate.residualError = 0.0;
@@ -1207,22 +1397,23 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
 
     nlohmann::json metaJson;
     metaJson["kind"] = static_cast<int>(params.kind);
+    if (!params.standardCode.empty()) {
+        metaJson["standardCode"] = params.standardCode;
+    }
 
     switch (params.kind) {
     case StandardPartKind::HexBolt_GB5783: {
-        // GB/T 5783 Full-Thread Hex Head Bolt:
-        // Hex head across-flats s = 1.6*d, head height k = 0.65*d with 30-deg top conical chamfer
-        // + cylindrical shank of nominalDiaMm & lengthMm + 45-deg tip chamfer.
-        const double d = std::max(2.0, params.nominalDiaMm);
+        // GB/T 5783 Full-Thread Hex Head Bolt using StandardsDb exact dimensions
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
         const double L = std::max(d * 1.2, params.lengthMm);
-        const double s = 1.6 * d;
-        const double k = 0.65 * d;
+        const double s = spec.hexAcrossFlatsMm;
+        const double k = spec.hexHeadHeightMm;
         const double rCircum = s / std::sqrt(3.0);
         const double rFlat = 0.5 * s;
-        const double chamferDrop = (rCircum - rFlat) * std::tan(30.0 * kPi / 180.0);
         const double tipChamfer = std::min(0.12 * d, 0.25 * L);
 
-        partName = "GB5783_M" + formatDoubleCompact(d) + "x" + formatDoubleCompact(L);
+        partName = "GB5783_" + spec.designation + "x" + formatDoubleCompact(L);
         featureTitle = "国标外六角螺栓 GB/T 5783";
         matId = "steel_40cr";
 
@@ -1240,9 +1431,8 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         BRepAlgoAPI_Common headCommon(rawHex, headTurnEnv);
         headCommon.Build();
         TopoDS_Shape headSolid = headCommon.IsDone() ? headCommon.Shape() : rawHex;
-        (void)chamferDrop;
 
-        // Cylindrical shank [-L, 0.1*k] with 45-deg end chamfer revolved cleanly
+        // Cylindrical shank [-L, 0.15*k] with 45-deg end chamfer revolved cleanly
         const double rShank = 0.5 * d;
         const double rTip = std::max(0.2 * rShank, rShank - tipChamfer);
         TopoDS_Shape shankSolid = makeRevolvedPolygonZ({
@@ -1257,24 +1447,27 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         fuse.Build();
         finalShape = fuse.IsDone() ? unwrapSingleSolidIfPossible(fuse.Shape()) : headSolid;
 
+        metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         metaJson["lengthMm"] = L;
+        metaJson["acrossFlatsMm"] = s;
+        metaJson["headHeightMm"] = k;
         break;
     }
 
     case StandardPartKind::SocketCapScrew_GB70: {
-        // GB/T 70.1 Hexagon Socket Head Cap Screw:
-        // Cylindrical head dk = 1.5*d, k = d, recessed hex Allen socket s = 0.75*d, + shank
-        const double d = std::max(2.0, params.nominalDiaMm);
+        // GB/T 70.1 Hexagon Socket Head Cap Screw using StandardsDb exact dk & hex socket s
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
         const double L = std::max(d * 1.2, params.lengthMm);
-        const double dk = 1.5 * d;
+        const double dk = spec.socketHeadDiaMm;
         const double k = d;
-        const double sSocket = 0.75 * d;
-        const double tSocket = 0.52 * d;
+        const double sSocket = std::min(spec.socketKeyAcrossFlatsMm, 0.80 * dk);
+        const double tSocket = 0.52 * k;
         const double headChamfer = 0.07 * d;
         const double tipChamfer = std::min(0.11 * d, 0.25 * L);
 
-        partName = "GB70_M" + formatDoubleCompact(d) + "x" + formatDoubleCompact(L);
+        partName = "GB70_" + spec.designation + "x" + formatDoubleCompact(L);
         featureTitle = "内六角圆柱头螺钉 GB/T 70.1";
         matId = "steel_40cr";
 
@@ -1282,7 +1475,6 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         const double rShank = 0.5 * d;
         const double rTip = std::max(0.2 * rShank, rShank - tipChamfer);
 
-        // Revolved body combining shank + cylindrical head with outer top & tip chamfers
         TopoDS_Shape bodyRev = makeRevolvedPolygonZ({
             {0.0, -L},
             {rTip, -L},
@@ -1294,33 +1486,32 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
             {0.0, k},
         });
 
-        // Subtract recessed hexagonal Allen socket at top of head
         TopoDS_Shape hexSocketTool = makeHexPrismZ(sSocket, k - tSocket, tSocket + 0.5);
         BRepAlgoAPI_Cut cutSocket(bodyRev, hexSocketTool);
         cutSocket.Build();
         finalShape = cutSocket.IsDone() ? unwrapSingleSolidIfPossible(cutSocket.Shape()) : bodyRev;
 
+        metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         metaJson["lengthMm"] = L;
         break;
     }
 
     case StandardPartKind::HexNut_GB6170: {
-        // GB/T 6170 Style-1 Hex Nut:
-        // s = 1.6*d, m = 0.8*d, dual 30-deg washer-face chamfers + central bore & entry countersinks
-        const double d = std::max(2.0, params.nominalDiaMm);
-        const double s = 1.6 * d;
-        const double m = 0.8 * d;
+        // GB/T 6170 Style-1 Hex Nut using StandardsDb exact s, m, and tapDrillDiaMm
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double s = spec.hexAcrossFlatsMm;
+        const double m = spec.nutThicknessMm;
         const double rCircum = s / std::sqrt(3.0);
         const double rFlat = 0.5 * s;
 
-        partName = "GB6170_M" + formatDoubleCompact(d);
+        partName = "GB6170_" + spec.designation;
         featureTitle = "I型六角螺母 GB/T 6170";
         matId = "steel_40cr";
 
         TopoDS_Shape rawHex = makeHexPrismZ(s, 0.0, m);
 
-        // Dual 30-deg conical chamfer lathe envelope
         const double rEnv = rCircum * 1.08;
         const double zDrop = std::min(0.32 * m, (rEnv - rFlat) * std::tan(30.0 * kPi / 180.0));
         TopoDS_Shape dualChamferEnv = makeRevolvedPolygonZ({
@@ -1336,26 +1527,27 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         nutOuter.Build();
         TopoDS_Shape outerSolid = nutOuter.IsDone() ? nutOuter.Shape() : rawHex;
 
-        // Cut central bore (tap minor diameter 0.85*d, pure cylinder so Concentric mate resolves cleanly)
-        const double boreDia = 0.86 * d;
+        const double boreDia = std::clamp(spec.tapDrillDiaMm, 0.5 * d, 0.92 * s);
         const gp_Ax2 boreAx(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0.0, 0.0, 1.0));
         TopoDS_Shape boreCyl = BRepPrimAPI_MakeCylinder(boreAx, 0.5 * boreDia, m + 2.0).Shape();
         BRepAlgoAPI_Cut cutBore(outerSolid, boreCyl);
         cutBore.Build();
         finalShape = cutBore.IsDone() ? unwrapSingleSolidIfPossible(cutBore.Shape()) : outerSolid;
 
+        metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         break;
     }
 
     case StandardPartKind::FlatWasher_GB97: {
-        // GB/T 97.1 Flat Washer: d_in = 1.05*d, d_out = 2.0*d, h = 0.2*d
-        const double d = std::max(2.0, params.nominalDiaMm);
-        const double dIn = 1.05 * d;
-        const double dOut = 2.0 * d;
-        const double h = std::max(0.4, 0.2 * d);
+        // GB/T 97.1 Flat Washer using StandardsDb exact clearanceCloseMm, washerOuterDiaMm, washerThicknessMm
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double dIn = std::max(d + 0.1, spec.clearanceCloseMm);
+        const double dOut = std::max(dIn + 1.5, spec.washerOuterDiaMm);
+        const double h = std::max(0.3, spec.washerThicknessMm);
 
-        partName = "GB97_M" + formatDoubleCompact(d);
+        partName = "GB97_" + spec.designation;
         featureTitle = "平垫圈 GB/T 97.1";
         matId = "stainless_304";
 
@@ -1368,6 +1560,7 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         cutRing.Build();
         finalShape = cutRing.IsDone() ? unwrapSingleSolidIfPossible(cutRing.Shape()) : outerCyl;
 
+        metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         break;
     }
@@ -1398,14 +1591,31 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
     }
 
     case StandardPartKind::DeepGrooveBearing_GB276: {
-        // GB/T 276 Deep-Groove Ball Bearing:
-        // Outer ring + inner ring with toroidal raceway grooves + N spherical balls
-        const double dIn = std::max(4.0, params.innerBoreMm);
-        const double dOut = std::max(dIn + 8.0, params.outerDiaMm);
-        const double B = std::max(4.0, params.widthMm);
+        // GB/T 276 Deep-Groove Ball Bearing: use StandardsDb lookup when standardCode is provided
+        double dIn = std::max(4.0, params.innerBoreMm);
+        double dOut = std::max(dIn + 8.0, params.outerDiaMm);
+        double B = std::max(4.0, params.widthMm);
+        std::string codeTag;
 
-        partName = "GB276_" + formatDoubleCompact(dIn) + "x" + formatDoubleCompact(dOut) + "x" +
-                   formatDoubleCompact(B);
+        if (!params.standardCode.empty()) {
+            const BearingSpec bs = StandardsDb::findBearing(params.standardCode);
+            dIn = bs.innerBoreMm;
+            dOut = bs.outerDiaMm;
+            B = bs.widthMm;
+            codeTag = bs.code;
+        } else if (params.outerDiaMm <= params.innerBoreMm + 2.0) {
+            const BearingSpec bs = StandardsDb::findClosestBearingByBore(params.innerBoreMm);
+            dIn = bs.innerBoreMm;
+            dOut = bs.outerDiaMm;
+            B = bs.widthMm;
+            codeTag = bs.code;
+        }
+
+        partName = codeTag.empty()
+                       ? ("GB276_" + formatDoubleCompact(dIn) + "x" + formatDoubleCompact(dOut) + "x" +
+                          formatDoubleCompact(B))
+                       : ("GB276_" + codeTag + "_" + formatDoubleCompact(dIn) + "x" +
+                          formatDoubleCompact(dOut) + "x" + formatDoubleCompact(B));
         featureTitle = "深沟球轴承 GB/T 276";
         matId = "steel_40cr";
 
@@ -1414,7 +1624,7 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         const double rPitch = 0.5 * (rIn + rOut);
         const double radialSpan = rOut - rIn;
         const double rBall = std::min(0.28 * radialSpan, 0.36 * B);
-        const double gapHalf = 0.32 * rBall;
+        const double gapHalf = 0.30 * rBall;
 
         // Inner ring [-B/2, +B/2], r in [rIn, rPitch - gapHalf]
         const gp_Ax2 ringAx(gp_Pnt(0.0, 0.0, -0.5 * B), gp_Dir(0.0, 0.0, 1.0));
@@ -1432,9 +1642,9 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         outerRingCut.Build();
         TopoDS_Shape outerRing = outerRingCut.IsDone() ? outerRingCut.Shape() : outerBlank;
 
-        // Cut deep-groove toroidal raceway on both rings
+        // Cut deep-groove toroidal raceway on both rings (slightly shallower than rBall so balls fuse cleanly)
         const gp_Ax2 racewayAx(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0));
-        TopoDS_Shape racewayTorus = BRepPrimAPI_MakeTorus(racewayAx, rPitch, rBall * 0.96).Shape();
+        TopoDS_Shape racewayTorus = BRepPrimAPI_MakeTorus(racewayAx, rPitch, rBall * 0.92).Shape();
         BRepAlgoAPI_Cut innerWithGroove(innerRing, racewayTorus);
         innerWithGroove.Build();
         if (innerWithGroove.IsDone()) {
@@ -1465,6 +1675,7 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         BRepAlgoAPI_Fuse bearingFuse;
         bearingFuse.SetArguments(fuseArgs);
         bearingFuse.SetTools(fuseTools);
+        bearingFuse.SetFuzzyValue(1e-4);
         bearingFuse.Build();
         if (bearingFuse.IsDone() && !bearingFuse.Shape().IsNull()) {
             finalShape = unwrapSingleSolidIfPossible(bearingFuse.Shape());
@@ -1480,6 +1691,7 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
             finalShape = comp;
         }
 
+        metaJson["bearingCode"] = codeTag;
         metaJson["innerBoreMm"] = dIn;
         metaJson["outerDiaMm"] = dOut;
         metaJson["widthMm"] = B;
@@ -1488,23 +1700,25 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
     }
 
     case StandardPartKind::InvoluteSpurGear: {
-        // True Involute Spur Gear:
-        // rb = 0.5*m*z*cos(alpha), rf = m*(0.5*z - 1.25), ra = m*(0.5*z + 1.0)
-        // Exact involute curve inv(phi) = tan(phi) - phi mirrored for tooth thickness pi*m/2
+        // True Involute Spur / Helical Cylindrical Gear with optional GB/T 1096 Hub Keyway
         const double m = std::max(0.5, params.gearModuleMm);
         const int z = std::max(6, params.gearTeeth);
         const double alphaRad = std::clamp(params.pressureAngleDeg, 14.5, 30.0) * (kPi / 180.0);
         const double faceWidth = std::max(1.0, params.gearFaceWidthMm);
+        const double helixDeg = std::clamp(params.helixAngleDeg, -45.0, 45.0);
+        const bool isHelical = std::abs(helixDeg) > 0.1;
 
-        const double rp = 0.5 * m * static_cast<double>(z);
+        const double mt = isHelical ? (m / std::cos(helixDeg * kPi / 180.0)) : m;
+        const double rp = 0.5 * mt * static_cast<double>(z);
         const double rb = rp * std::cos(alphaRad);
-        const double rf = std::max(0.8 * m, m * (0.5 * static_cast<double>(z) - 1.25));
-        const double ra = m * (0.5 * static_cast<double>(z) + 1.0);
+        const double rf = std::max(0.8 * m, rp - 1.25 * m);
+        const double ra = rp + 1.0 * m;
         const double invAlpha = std::tan(alphaRad) - alphaRad;
         const double halfPitchToothAng = kPi / (2.0 * static_cast<double>(z));
 
-        partName = "SpurGear_m" + formatDoubleCompact(m) + "_z" + std::to_string(z);
-        featureTitle = "标准渐开线直齿圆柱齿轮";
+        partName = (isHelical ? "HelicalGear_m" : "SpurGear_m") + formatDoubleCompact(m) + "_z" +
+                   std::to_string(z);
+        featureTitle = isHelical ? "标准渐开线斜齿圆柱齿轮" : "标准渐开线直齿圆柱齿轮";
         matId = "steel_40cr";
 
         auto halfToothAngleAtRadius = [&](double r) noexcept -> double {
@@ -1519,7 +1733,6 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         constexpr int kInvoluteSteps = 8;
         const double rInvStart = std::max(rf, rb);
 
-        // Sample closed 2D points around all z teeth
         std::vector<gp_Pnt> gearRingPts;
         gearRingPts.reserve(static_cast<std::size_t>(z * (2 * kInvoluteSteps + 6)));
 
@@ -1527,13 +1740,11 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
             const double thetaCenter = (2.0 * kPi * static_cast<double>(k)) / static_cast<double>(z);
             const double betaRoot = halfToothAngleAtRadius(rInvStart);
 
-            // Dedendum radial foot if rf < rb
             if (rf < rb - 1e-4) {
                 const double angFootRight = thetaCenter - betaRoot;
                 gearRingPts.emplace_back(rf * std::cos(angFootRight), rf * std::sin(angFootRight), 0.0);
             }
 
-            // Right involute flank (rInvStart -> ra)
             for (int sIdx = 0; sIdx <= kInvoluteSteps; ++sIdx) {
                 const double t = static_cast<double>(sIdx) / static_cast<double>(kInvoluteSteps);
                 const double r = rInvStart + t * (ra - rInvStart);
@@ -1542,13 +1753,11 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
                 gearRingPts.emplace_back(r * std::cos(ang), r * std::sin(ang), 0.0);
             }
 
-            // Addendum tip midpoint
             const double betaTip = halfToothAngleAtRadius(ra);
             if (betaTip > 0.004) {
                 gearRingPts.emplace_back(ra * std::cos(thetaCenter), ra * std::sin(thetaCenter), 0.0);
             }
 
-            // Left involute flank mirrored (ra -> rInvStart)
             for (int sIdx = kInvoluteSteps; sIdx >= 0; --sIdx) {
                 const double t = static_cast<double>(sIdx) / static_cast<double>(kInvoluteSteps);
                 const double r = rInvStart + t * (ra - rInvStart);
@@ -1562,12 +1771,10 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
                 gearRingPts.emplace_back(rf * std::cos(angFootLeft), rf * std::sin(angFootLeft), 0.0);
             }
 
-            // Root arc midpoint to next tooth
             const double thetaValley = thetaCenter + kPi / static_cast<double>(z);
             gearRingPts.emplace_back(rf * std::cos(thetaValley), rf * std::sin(thetaValley), 0.0);
         }
 
-        // Deduplicate any near-coincident vertices and build closed wire + extruded gear blank
         BRepBuilderAPI_MakePolygon gearPoly;
         gp_Pnt prevPt(1e30, 1e30, 1e30);
         for (const gp_Pnt& pt : gearRingPts) {
@@ -1577,30 +1784,61 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
             }
         }
         gearPoly.Close();
+        const TopoDS_Wire baseWire = gearPoly.Wire();
 
-        TopoDS_Face gearFace = BRepBuilderAPI_MakeFace(gearPoly.Wire(), true);
-        BRepPrimAPI_MakePrism gearPrism(gearFace, gp_Vec(0.0, 0.0, faceWidth), true);
-        gearPrism.Build();
-        TopoDS_Shape gearSolid = gearPrism.Shape();
+        TopoDS_Shape gearSolid;
+        if (isHelical) {
+            const double totalTwistRad = (faceWidth * std::tan(helixDeg * kPi / 180.0)) / std::max(1.0, rp);
+            const int numSlices = std::clamp(
+                static_cast<int>(std::ceil(std::abs(totalTwistRad * 180.0 / kPi) / 3.5)) + 2,
+                4,
+                16);
+            BRepOffsetAPI_ThruSections helicalLoft(true /*isSolid*/, true /*ruled*/);
+            const gp_Ax1 zAx(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0));
+            for (int i = 0; i <= numSlices; ++i) {
+                const double frac = static_cast<double>(i) / static_cast<double>(numSlices);
+                gp_Trsf rotTrsf;
+                rotTrsf.SetRotation(zAx, frac * totalTwistRad);
+                gp_Trsf zTrsf;
+                zTrsf.SetTranslation(gp_Vec(0.0, 0.0, frac * faceWidth));
+                const gp_Trsf combined = zTrsf * rotTrsf;
+                BRepBuilderAPI_Transform wireXf(baseWire, combined, true);
+                helicalLoft.AddWire(TopoDS::Wire(wireXf.Shape()));
+            }
+            helicalLoft.Build();
+            if (helicalLoft.IsDone() && !helicalLoft.Shape().IsNull()) {
+                gearSolid = helicalLoft.Shape();
+            }
+        }
+        if (gearSolid.IsNull()) {
+            TopoDS_Face gearFace = BRepBuilderAPI_MakeFace(baseWire, true);
+            BRepPrimAPI_MakePrism gearPrism(gearFace, gp_Vec(0.0, 0.0, faceWidth), true);
+            gearPrism.Build();
+            gearSolid = gearPrism.Shape();
+        }
 
-        // Cut central shaft bore + GB/T 1095 rectangular keyway slot
+        // Cut central shaft bore + optional exact GB/T 1096 rectangular hub keyway slot
         const double maxSafeBore = std::max(2.0, 2.0 * rf - 2.4 * m);
         const double boreDia = std::clamp(params.gearShaftBoreMm, 2.0, maxSafeBore);
         if (boreDia > 1.5 && boreDia < 2.0 * rf - 0.5 * m) {
             const double rBore = 0.5 * boreDia;
             const gp_Ax2 boreAx(gp_Pnt(0.0, 0.0, -1.0), gp_Dir(0.0, 0.0, 1.0));
-            TopoDS_Shape boreCyl = BRepPrimAPI_MakeCylinder(boreAx, rBore, faceWidth + 2.0).Shape();
+            TopoDS_Shape cutTool = BRepPrimAPI_MakeCylinder(boreAx, rBore, faceWidth + 2.0).Shape();
 
-            const double keyWidth = std::clamp(0.28 * boreDia, 1.5, 0.75 * boreDia);
-            const double keyHubDepth = std::min(0.14 * boreDia, std::max(0.5, (rf - rBore) * 0.45));
-            TopoDS_Shape keyBox = BRepPrimAPI_MakeBox(
-                                      gp_Pnt(-0.5 * keyWidth, 0.0, -1.0),
-                                      gp_Pnt(0.5 * keyWidth, rBore + keyHubDepth, faceWidth + 1.0))
-                                      .Shape();
-
-            BRepAlgoAPI_Fuse boreAndKey(boreCyl, keyBox);
-            boreAndKey.Build();
-            const TopoDS_Shape cutTool = boreAndKey.IsDone() ? boreAndKey.Shape() : boreCyl;
+            if (params.includeKeyway) {
+                const KeywaySpec kw = StandardsDb::findFlatKeyGB1096(boreDia);
+                const double keyWidth = std::min(kw.keyWidthBMm, 0.75 * boreDia);
+                const double keyHubDepth = std::min(kw.hubGrooveDepthT2Mm, std::max(0.5, (rf - rBore) * 0.55));
+                TopoDS_Shape keyBox = BRepPrimAPI_MakeBox(
+                                          gp_Pnt(-0.5 * keyWidth, 0.0, -1.0),
+                                          gp_Pnt(0.5 * keyWidth, rBore + keyHubDepth, faceWidth + 1.0))
+                                          .Shape();
+                BRepAlgoAPI_Fuse boreAndKey(cutTool, keyBox);
+                boreAndKey.Build();
+                if (boreAndKey.IsDone() && !boreAndKey.Shape().IsNull()) {
+                    cutTool = boreAndKey.Shape();
+                }
+            }
 
             BRepAlgoAPI_Cut cutGearBore(gearSolid, cutTool);
             cutGearBore.Build();
@@ -1616,6 +1854,282 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         metaJson["pressureAngleDeg"] = params.pressureAngleDeg;
         metaJson["gearFaceWidthMm"] = faceWidth;
         metaJson["gearShaftBoreMm"] = boreDia;
+        metaJson["helixAngleDeg"] = helixDeg;
+        metaJson["includeKeyway"] = params.includeKeyway;
+        break;
+    }
+
+    case StandardPartKind::CountersunkScrew_GB70_3: {
+        // GB/T 70.3 Hexagon Socket 90-deg Countersunk Flat-Head Screw
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double dk = std::max(1.6 * d, spec.csinkDia90Mm);
+        const double rHead = 0.5 * dk;
+        const double rShank = 0.5 * d;
+        const double rimH = 0.08 * d;
+        const double kHead = rimH + (rHead - rShank); // Exact 90-deg included cone angle (45-deg half-angle)
+        const double L = std::max(kHead + 0.9 * d, params.lengthMm);
+        const double tipChamfer = std::min(0.11 * d, 0.25 * (L - kHead));
+        const double rTip = std::max(0.2 * rShank, rShank - tipChamfer);
+
+        partName = "GB70_3_" + spec.designation + "x" + formatDoubleCompact(L);
+        featureTitle = "内六角沉头螺钉 GB/T 70.3";
+        matId = "steel_40cr";
+
+        // Flush top face at Z = 0, conical countersunk head + cylindrical shank down to Z = -L
+        TopoDS_Shape bodyRev = makeRevolvedPolygonZ({
+            {0.0, -L},
+            {rTip, -L},
+            {rShank, -L + tipChamfer},
+            {rShank, -kHead},
+            {rHead, -rimH},
+            {rHead, 0.0},
+            {0.0, 0.0},
+        });
+
+        // GB/T 70.3 recessed hex socket sized to preserve generous conical wall margin
+        const double sSocket = std::min(0.62 * d, spec.socketKeyAcrossFlatsMm * 0.85);
+        const double tSocket = std::min(0.45 * kHead, 0.42 * d);
+        TopoDS_Shape hexSocketTool = makeHexPrismZ(sSocket, -tSocket, tSocket + 0.5);
+        BRepAlgoAPI_Cut cutSocket(bodyRev, hexSocketTool);
+        cutSocket.Build();
+        finalShape = cutSocket.IsDone() ? unwrapSingleSolidIfPossible(cutSocket.Shape()) : bodyRev;
+
+        metaJson["designation"] = spec.designation;
+        metaJson["nominalDiaMm"] = d;
+        metaJson["lengthMm"] = L;
+        break;
+    }
+
+    case StandardPartKind::SpringWasher_GB93: {
+        // GB/T 93 Single-Coil Helical Split Spring Lock Washer
+        const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
+        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double rIn = 0.5 * std::max(d + 0.2, spec.clearanceCloseMm);
+        const double bWidth = std::max(0.6, 0.33 * d);
+        const double rOut = rIn + bWidth;
+        const double sThick = std::max(0.5, 0.25 * d);
+        const double helicalRise = 0.95 * sThick;
+
+        partName = "GB93_" + spec.designation;
+        featureTitle = "标准型弹簧垫圈 GB/T 93";
+        matId = "steel_40cr";
+
+        constexpr int kHelixSteps = 28;
+        const double angStart = 8.0 * (kPi / 180.0);
+        const double angEnd = 352.0 * (kPi / 180.0);
+
+        BRepOffsetAPI_ThruSections springLoft(true /*isSolid*/, true /*ruled*/);
+        for (int i = 0; i <= kHelixSteps; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kHelixSteps);
+            const double ang = angStart + t * (angEnd - angStart);
+            const double z0 = t * helicalRise;
+            const double ca = std::cos(ang);
+            const double sa = std::sin(ang);
+
+            BRepBuilderAPI_MakePolygon quad;
+            quad.Add(gp_Pnt(rIn * ca, rIn * sa, z0));
+            quad.Add(gp_Pnt(rOut * ca, rOut * sa, z0));
+            quad.Add(gp_Pnt(rOut * ca, rOut * sa, z0 + sThick));
+            quad.Add(gp_Pnt(rIn * ca, rIn * sa, z0 + sThick));
+            quad.Close();
+            springLoft.AddWire(quad.Wire());
+        }
+        springLoft.Build();
+        if (springLoft.IsDone() && !springLoft.Shape().IsNull()) {
+            finalShape = unwrapSingleSolidIfPossible(springLoft.Shape());
+        } else {
+            const gp_Ax2 ax(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0));
+            TopoDS_Shape cylOut = BRepPrimAPI_MakeCylinder(ax, rOut, sThick).Shape();
+            const gp_Ax2 cutAx(gp_Pnt(0.0, 0.0, -0.5), gp_Dir(0.0, 0.0, 1.0));
+            TopoDS_Shape cylIn = BRepPrimAPI_MakeCylinder(cutAx, rIn, sThick + 1.0).Shape();
+            BRepAlgoAPI_Cut ringCut(cylOut, cylIn);
+            ringCut.Build();
+            finalShape = ringCut.IsDone() ? unwrapSingleSolidIfPossible(ringCut.Shape()) : cylOut;
+        }
+
+        metaJson["designation"] = spec.designation;
+        metaJson["nominalDiaMm"] = d;
+        break;
+    }
+
+    case StandardPartKind::FlatKey_GB1096: {
+        // GB/T 1096 Type-A Round-Ended Parallel Flat Key
+        const double shaftDia = std::max(6.0, params.nominalDiaMm);
+        const KeywaySpec kw = StandardsDb::findFlatKeyGB1096(shaftDia);
+        const double b = kw.keyWidthBMm;
+        const double h = kw.keyHeightHMm;
+        const double L = std::max(b * 1.5, params.lengthMm);
+        const double halfB = 0.5 * b;
+        const double halfStraight = std::max(0.1, 0.5 * (L - b));
+
+        partName = "GB1096_" + formatDoubleCompact(b) + "x" + formatDoubleCompact(h) + "x" +
+                   formatDoubleCompact(L);
+        featureTitle = "A型圆头普通平键 GB/T 1096";
+        matId = "steel_45";
+
+        const gp_Pnt pBR(halfStraight, -halfB, 0.0);
+        const gp_Pnt pMidR(halfStraight + halfB, 0.0, 0.0);
+        const gp_Pnt pTR(halfStraight, halfB, 0.0);
+        const gp_Pnt pTL(-halfStraight, halfB, 0.0);
+        const gp_Pnt pMidL(-halfStraight - halfB, 0.0, 0.0);
+        const gp_Pnt pBL(-halfStraight, -halfB, 0.0);
+
+        BRepBuilderAPI_MakeWire mw;
+        mw.Add(BRepBuilderAPI_MakeEdge(pBL, pBR).Edge());
+        GC_MakeArcOfCircle arcRight(pBR, pMidR, pTR);
+        if (arcRight.IsDone()) {
+            mw.Add(BRepBuilderAPI_MakeEdge(arcRight.Value()).Edge());
+        } else {
+            mw.Add(BRepBuilderAPI_MakeEdge(pBR, pTR).Edge());
+        }
+        mw.Add(BRepBuilderAPI_MakeEdge(pTR, pTL).Edge());
+        GC_MakeArcOfCircle arcLeft(pTL, pMidL, pBL);
+        if (arcLeft.IsDone()) {
+            mw.Add(BRepBuilderAPI_MakeEdge(arcLeft.Value()).Edge());
+        } else {
+            mw.Add(BRepBuilderAPI_MakeEdge(pTL, pBL).Edge());
+        }
+
+        TopoDS_Face keyFace = BRepBuilderAPI_MakeFace(mw.Wire(), true);
+        BRepPrimAPI_MakePrism keyPrism(keyFace, gp_Vec(0.0, 0.0, h), true);
+        keyPrism.Build();
+        finalShape = unwrapSingleSolidIfPossible(keyPrism.Shape());
+
+        metaJson["shaftDiaMm"] = shaftDia;
+        metaJson["keyWidthBMm"] = b;
+        metaJson["keyHeightHMm"] = h;
+        metaJson["lengthMm"] = L;
+        break;
+    }
+
+    case StandardPartKind::RetainingRing_GB894: {
+        // GB/T 894 External Shaft Circlip / Retaining Ring (C-Clip with dual plier lug holes)
+        const double d = std::max(4.0, params.nominalDiaMm);
+        const double rIn = 0.5 * (0.93 * d);
+        const double sThick = std::clamp(0.08 * d, 0.6, 4.0);
+        const double wTip = std::max(0.9, 0.11 * d);
+        const double wSpine = std::max(1.4, 0.19 * d);
+        const double rLug = rIn + std::max(2.0, 0.34 * d);
+
+        partName = "GB894_d" + formatDoubleCompact(d);
+        featureTitle = "轴用弹性挡圈(卡簧) GB/T 894";
+        matId = "steel_40cr";
+
+        // Gap centered at -Y (270 deg = -90 deg): inner arc runs CCW from -72 deg up to +252 deg
+        const double angRightMouth = -72.0 * (kPi / 180.0);
+        const double angRightLugEnd = -48.0 * (kPi / 180.0);
+        const double angLeftLugStart = 228.0 * (kPi / 180.0);
+        const double angLeftMouth = 252.0 * (kPi / 180.0);
+
+        std::vector<Vec2> cClipLoop;
+        cClipLoop.reserve(80);
+
+        // 1. Inner bore circular arc (CW from angLeftMouth down to angRightMouth so full loop is CCW)
+        constexpr int kInnerSegs = 36;
+        for (int i = 0; i <= kInnerSegs; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kInnerSegs);
+            const double ang = angLeftMouth - t * (angLeftMouth - angRightMouth);
+            cClipLoop.push_back({rIn * std::cos(ang), rIn * std::sin(ang)});
+        }
+
+        // 2. Right lug outer ear (angRightMouth -> angRightLugEnd at rLug)
+        for (int i = 0; i <= 4; ++i) {
+            const double t = static_cast<double>(i) / 4.0;
+            const double ang = angRightMouth + t * (angRightLugEnd - angRightMouth);
+            cClipLoop.push_back({rLug * std::cos(ang), rLug * std::sin(ang)});
+        }
+
+        // 3. Eccentric tapered outer spine (angRightLugEnd -> angLeftLugStart CCW through +X, +Y, -X)
+        constexpr int kOuterSegs = 32;
+        for (int i = 0; i <= kOuterSegs; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(kOuterSegs);
+            const double ang = angRightLugEnd + t * (angLeftLugStart - angRightLugEnd);
+            const double rOut = rIn + wTip + (wSpine - wTip) * (0.5 * (1.0 + std::sin(ang)));
+            cClipLoop.push_back({rOut * std::cos(ang), rOut * std::sin(ang)});
+        }
+
+        // 4. Left lug outer ear (angLeftLugStart -> angLeftMouth at rLug)
+        for (int i = 0; i <= 4; ++i) {
+            const double t = static_cast<double>(i) / 4.0;
+            const double ang = angLeftLugStart + t * (angLeftMouth - angLeftLugStart);
+            cClipLoop.push_back({rLug * std::cos(ang), rLug * std::sin(ang)});
+        }
+
+        auto faceRes = ModelingOps::makePlanarProfileFace(CoordinateSystem::worldXY(), {cClipLoop});
+        TopoDS_Shape ringBlank;
+        if (faceRes.ok()) {
+            BRepPrimAPI_MakePrism prism(faceRes.value->shape(), gp_Vec(0.0, 0.0, sThick), true);
+            prism.Build();
+            ringBlank = prism.Shape();
+        }
+
+        if (!ringBlank.IsNull()) {
+            // Punch two cylindrical plier lug holes centered in the right and left lug ears
+            const double rLugCenter = 0.5 * (rIn + rLug);
+            const double rHole = std::min(0.26 * (rLug - rIn), std::max(0.45, 0.085 * d));
+            const double angRightHole = 0.5 * (angRightMouth + angRightLugEnd);
+            const double angLeftHole = 0.5 * (angLeftLugStart + angLeftMouth);
+
+            const gp_Ax2 holeAxR(
+                gp_Pnt(rLugCenter * std::cos(angRightHole), rLugCenter * std::sin(angRightHole), -0.5),
+                gp_Dir(0.0, 0.0, 1.0));
+            const gp_Ax2 holeAxL(
+                gp_Pnt(rLugCenter * std::cos(angLeftHole), rLugCenter * std::sin(angLeftHole), -0.5),
+                gp_Dir(0.0, 0.0, 1.0));
+
+            NCollection_List<TopoDS_Shape> args;
+            NCollection_List<TopoDS_Shape> tools;
+            args.Append(ringBlank);
+            tools.Append(BRepPrimAPI_MakeCylinder(holeAxR, rHole, sThick + 1.0).Shape());
+            tools.Append(BRepPrimAPI_MakeCylinder(holeAxL, rHole, sThick + 1.0).Shape());
+
+            BRepAlgoAPI_Cut punchHoles;
+            punchHoles.SetArguments(args);
+            punchHoles.SetTools(tools);
+            punchHoles.Build();
+            finalShape = punchHoles.IsDone() ? unwrapSingleSolidIfPossible(punchHoles.Shape())
+                                             : unwrapSingleSolidIfPossible(ringBlank);
+        }
+
+        metaJson["nominalDiaMm"] = d;
+        metaJson["thicknessMm"] = sThick;
+        break;
+    }
+
+    case StandardPartKind::StructuralProfileBeam: {
+        // GB/T 706 Structural Steel & Industrial T-Slot Aluminum Profile Extrusion
+        const StructuralProfileSpec spec = StandardsDb::findStructuralProfile(params.standardCode);
+        const double L = std::max(10.0, params.lengthMm);
+        const std::vector<std::vector<Vec2>> loops = StandardsDb::buildStructuralProfileLoopsUV(spec);
+
+        partName = "Profile_" + sanitizeAsciiPartToken(spec.code) + "_L" + formatDoubleCompact(L);
+        featureTitle = "标准型材构件 " + spec.code;
+        matId = (spec.kind == StructuralProfileKind::TSlotAluminum) ? "al_6061" : "q235b";
+
+        auto faceRes = ModelingOps::makePlanarProfileFace(CoordinateSystem::worldXY(), loops);
+        if (faceRes.ok()) {
+            ExtrudeParams ep;
+            ep.limitType = ExtrudeLimitType::Value;
+            ep.startDistanceMm = 0.0;
+            ep.endDistanceMm = L;
+            ep.direction = {0.0, 0.0, 1.0};
+            auto extRes = ModelingOps::extrude(*faceRes.value, ep, nullptr);
+            if (extRes.ok()) {
+                finalShape = unwrapSingleSolidIfPossible(extRes.value->shape());
+            } else {
+                BRepPrimAPI_MakePrism prism(faceRes.value->shape(), gp_Vec(0.0, 0.0, L), true);
+                prism.Build();
+                if (prism.IsDone()) {
+                    finalShape = unwrapSingleSolidIfPossible(prism.Shape());
+                }
+            }
+        }
+
+        metaJson["profileCode"] = spec.code;
+        metaJson["heightMm"] = spec.heightMm;
+        metaJson["widthMm"] = spec.widthMm;
+        metaJson["lengthMm"] = L;
         break;
     }
     }
@@ -1630,12 +2144,23 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         doc->expressions().setExpression("alpha", formatDoubleCompact(params.pressureAngleDeg), ExpressionUnit::AngleDeg, "压力角");
         doc->expressions().setExpression("b", formatDoubleCompact(params.gearFaceWidthMm), ExpressionUnit::LengthMm, "齿宽");
         doc->expressions().setExpression("d_bore", formatDoubleCompact(params.gearShaftBoreMm), ExpressionUnit::LengthMm, "轴孔直径");
+        if (std::abs(params.helixAngleDeg) > 0.1) {
+            doc->expressions().setExpression("beta", formatDoubleCompact(params.helixAngleDeg), ExpressionUnit::AngleDeg, "螺旋角");
+        }
     } else if (params.kind == StandardPartKind::DeepGrooveBearing_GB276) {
-        doc->expressions().setExpression("d", formatDoubleCompact(params.innerBoreMm), ExpressionUnit::LengthMm, "轴承内径");
-        doc->expressions().setExpression("D", formatDoubleCompact(params.outerDiaMm), ExpressionUnit::LengthMm, "轴承外径");
-        doc->expressions().setExpression("B", formatDoubleCompact(params.widthMm), ExpressionUnit::LengthMm, "轴承宽度");
+        doc->expressions().setExpression("d", formatDoubleCompact(metaJson.value("innerBoreMm", params.innerBoreMm)), ExpressionUnit::LengthMm, "轴承内径");
+        doc->expressions().setExpression("D", formatDoubleCompact(metaJson.value("outerDiaMm", params.outerDiaMm)), ExpressionUnit::LengthMm, "轴承外径");
+        doc->expressions().setExpression("B", formatDoubleCompact(metaJson.value("widthMm", params.widthMm)), ExpressionUnit::LengthMm, "轴承宽度");
+    } else if (params.kind == StandardPartKind::StructuralProfileBeam) {
+        doc->expressions().setExpression("H", formatDoubleCompact(metaJson.value("heightMm", 40.0)), ExpressionUnit::LengthMm, "截面高度");
+        doc->expressions().setExpression("W", formatDoubleCompact(metaJson.value("widthMm", 40.0)), ExpressionUnit::LengthMm, "截面宽度");
+        doc->expressions().setExpression("L", formatDoubleCompact(metaJson.value("lengthMm", params.lengthMm)), ExpressionUnit::LengthMm, "型材长度");
+    } else if (params.kind == StandardPartKind::FlatKey_GB1096) {
+        doc->expressions().setExpression("b", formatDoubleCompact(metaJson.value("keyWidthBMm", 6.0)), ExpressionUnit::LengthMm, "键宽");
+        doc->expressions().setExpression("h", formatDoubleCompact(metaJson.value("keyHeightHMm", 6.0)), ExpressionUnit::LengthMm, "键高");
+        doc->expressions().setExpression("L", formatDoubleCompact(metaJson.value("lengthMm", params.lengthMm)), ExpressionUnit::LengthMm, "键长");
     } else {
-        doc->expressions().setExpression("d", formatDoubleCompact(params.nominalDiaMm), ExpressionUnit::LengthMm, "公称直径");
+        doc->expressions().setExpression("d", formatDoubleCompact(metaJson.value("nominalDiaMm", params.nominalDiaMm)), ExpressionUnit::LengthMm, "公称直径");
         doc->expressions().setExpression("L", formatDoubleCompact(params.lengthMm), ExpressionUnit::LengthMm, "公称长度");
     }
 

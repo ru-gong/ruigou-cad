@@ -442,6 +442,519 @@ Result<DistanceMeasurement> AnalysisOps::measureDistance(
     }
 }
 
+namespace {
+
+std::string fmtDouble(double val, int decimals = 2) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(decimals) << val;
+    return oss.str();
+}
+
+int resolveSubshapeIndexForRef(const BrepBody& rawBody, const TopoRef& ref) {
+    if (rawBody.isNull()) {
+        return ref.transientIndex;
+    }
+    const bool hasSignature =
+        (ref.adjacentCount > 0) ||
+        (ref.characteristicSize > 1e-9) ||
+        (ref.radius > 1e-9) ||
+        (ref.centroid.lengthSq() > 1e-12);
+
+    switch (ref.kind) {
+        case SubshapeKind::Face: {
+            const int n = rawBody.faceCount();
+            if (n <= 0) return 0;
+            if (!hasSignature && ref.transientIndex >= 1 && ref.transientIndex <= n) {
+                return ref.transientIndex;
+            }
+            const int resolved = rawBody.resolveFaceRef(ref);
+            return (resolved >= 1 && resolved <= n) ? resolved : std::clamp(ref.transientIndex, 1, n);
+        }
+        case SubshapeKind::Edge: {
+            const int n = rawBody.edgeCount();
+            if (n <= 0) return 0;
+            if (!hasSignature && ref.transientIndex >= 1 && ref.transientIndex <= n) {
+                return ref.transientIndex;
+            }
+            const int resolved = rawBody.resolveEdgeRef(ref);
+            return (resolved >= 1 && resolved <= n) ? resolved : std::clamp(ref.transientIndex, 1, n);
+        }
+        case SubshapeKind::Vertex: {
+            const int n = rawBody.vertexCount();
+            if (n <= 0) return 0;
+            if (!hasSignature && ref.transientIndex >= 1 && ref.transientIndex <= n) {
+                return ref.transientIndex;
+            }
+            const int resolved = rawBody.resolveVertexRef(ref);
+            return (resolved >= 1 && resolved <= n) ? resolved : std::clamp(ref.transientIndex, 1, n);
+        }
+        case SubshapeKind::Solid:
+        case SubshapeKind::Shell:
+            return ref.transientIndex;
+    }
+    return ref.transientIndex;
+}
+
+struct DualGeomDescriptor {
+    bool hasDirection = false;
+    Vec3 direction{0.0, 0.0, 1.0};
+    bool isPlaneNormal = false;
+    bool isAxisOrTangent = false;
+
+    bool hasInfiniteAxis = false;
+    bool hasCenterPoint = false;
+    Vec3 centerOrAxisPt{0.0, 0.0, 0.0};
+    Vec3 axisDir{0.0, 0.0, 1.0};
+    double radius = 0.0;
+};
+
+DualGeomDescriptor describeEntityGeometry(
+    const BrepBody& placedBody,
+    SubshapeKind kind,
+    int resolvedIdx,
+    const BRepExtrema_DistShapeShape& distSS,
+    bool isFirstShape) {
+    DualGeomDescriptor desc;
+    if (placedBody.isNull()) {
+        return desc;
+    }
+
+    if (kind == SubshapeKind::Face && resolvedIdx >= 1 && resolvedIdx <= placedBody.faceCount()) {
+        const FaceInspectionInfo fi = placedBody.inspectFace(resolvedIdx);
+        switch (fi.kind) {
+            case AnalyticSurfaceKind::Plane:
+                desc.hasDirection = true;
+                desc.direction = fi.outwardNormal.normalized();
+                desc.isPlaneNormal = true;
+                desc.centerOrAxisPt = fi.centroid;
+                break;
+            case AnalyticSurfaceKind::Cylinder:
+            case AnalyticSurfaceKind::Cone:
+                desc.hasDirection = true;
+                desc.direction = fi.localFrame.zAxis.normalized();
+                desc.isAxisOrTangent = true;
+                desc.hasInfiniteAxis = true;
+                desc.centerOrAxisPt = fi.localFrame.origin;
+                desc.axisDir = fi.localFrame.zAxis.normalized();
+                desc.radius = fi.radius;
+                break;
+            case AnalyticSurfaceKind::Sphere:
+                desc.hasCenterPoint = true;
+                desc.centerOrAxisPt = fi.localFrame.origin;
+                desc.radius = fi.radius;
+                break;
+            case AnalyticSurfaceKind::Torus:
+                desc.hasDirection = true;
+                desc.direction = fi.localFrame.zAxis.normalized();
+                desc.isAxisOrTangent = true;
+                desc.hasInfiniteAxis = true;
+                desc.hasCenterPoint = true;
+                desc.centerOrAxisPt = fi.localFrame.origin;
+                desc.axisDir = fi.localFrame.zAxis.normalized();
+                desc.radius = fi.radius;
+                break;
+            default: {
+                const auto extDir = extractDirectionForExtrema(placedBody, kind, resolvedIdx, distSS, isFirstShape);
+                if (extDir) {
+                    desc.hasDirection = true;
+                    desc.direction = extDir->normalized();
+                } else {
+                    desc.hasDirection = true;
+                    desc.direction = fi.outwardNormal.normalized();
+                }
+                desc.centerOrAxisPt = fi.centroid;
+                break;
+            }
+        }
+        return desc;
+    }
+
+    if (kind == SubshapeKind::Edge && resolvedIdx >= 1 && resolvedIdx <= placedBody.edgeCount()) {
+        const EdgeInspectionInfo ei = placedBody.inspectEdge(resolvedIdx);
+        if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+            desc.hasDirection = true;
+            desc.direction = ei.axisDir.normalized();
+            desc.isAxisOrTangent = true;
+            desc.hasInfiniteAxis = true;
+            desc.hasCenterPoint = true;
+            desc.centerOrAxisPt = ei.centerPt;
+            desc.axisDir = ei.axisDir.normalized();
+            desc.radius = ei.radius;
+        } else if (ei.kind == AnalyticCurveKind::Line) {
+            desc.hasDirection = true;
+            desc.direction = ei.midTangent.normalized();
+            desc.isAxisOrTangent = true;
+            desc.centerOrAxisPt = ei.midPt;
+        } else {
+            const auto extDir = extractDirectionForExtrema(placedBody, kind, resolvedIdx, distSS, isFirstShape);
+            desc.hasDirection = true;
+            desc.direction = extDir ? extDir->normalized() : ei.midTangent.normalized();
+            desc.isAxisOrTangent = true;
+            desc.centerOrAxisPt = ei.midPt;
+        }
+        return desc;
+    }
+
+    if (kind == SubshapeKind::Vertex && resolvedIdx >= 1 && resolvedIdx <= placedBody.vertexCount()) {
+        desc.hasCenterPoint = true;
+        desc.centerOrAxisPt = placedBody.vertexPoint(resolvedIdx);
+        return desc;
+    }
+
+    const auto extDir = extractDirectionForExtrema(placedBody, kind, resolvedIdx, distSS, isFirstShape);
+    if (extDir) {
+        desc.hasDirection = true;
+        desc.direction = extDir->normalized();
+    }
+    return desc;
+}
+
+void closestPointsBetweenInfiniteLines(
+    const Vec3& origA,
+    const Vec3& unitDirA,
+    const Vec3& origB,
+    const Vec3& unitDirB,
+    Vec3& outPtA,
+    Vec3& outPtB,
+    double& outDist) noexcept {
+    const double b = unitDirA.dot(unitDirB);
+    const double denom = 1.0 - b * b;
+    if (denom < 1e-10) {
+        // Parallel lines: place both points at the shared axial mid-elevation so (outPtB - outPtA) is perpendicular to axis!
+        const Vec3 mid = (origA + origB) * 0.5;
+        outPtA = origA + unitDirA * (mid - origA).dot(unitDirA);
+        const Vec3 delta = origB - outPtA;
+        const Vec3 perp = delta - unitDirA * delta.dot(unitDirA);
+        outPtB = outPtA + perp;
+        outDist = perp.length();
+        return;
+    }
+
+    const Vec3 w0 = origA - origB;
+    const double d = unitDirA.dot(w0);
+    const double e = unitDirB.dot(w0);
+    const double s = (b * e - d) / denom;
+    const double t = (e - b * d) / denom;
+    outPtA = origA + unitDirA * s;
+    outPtB = origB + unitDirB * t;
+    outDist = (outPtB - outPtA).length();
+}
+
+} // namespace
+
+SingleEntityMeasurement AnalysisOps::inspectSingleEntity(
+    const BrepBody& body,
+    const TopoRef& ref,
+    const EngineeringMaterial& material,
+    const RigidTransform& worldXf) {
+    SingleEntityMeasurement m;
+    m.kind = ref.kind;
+
+    if (body.isNull()) {
+        if (ref.kind == SubshapeKind::Vertex && ref.hasExactPickPoint) {
+            m.summaryTitleZh = "空间点";
+            m.keyPoint = ref.exactPickPoint;
+        }
+        return m;
+    }
+
+    switch (ref.kind) {
+        case SubshapeKind::Vertex: {
+            const int vIdx = resolveSubshapeIndexForRef(body, ref);
+            m.summaryTitleZh = "顶点 #" + std::to_string(std::max(1, vIdx));
+            if (vIdx >= 1 && vIdx <= body.vertexCount()) {
+                m.keyPoint = worldXf.applyPoint(body.vertexPoint(vIdx));
+            } else if (ref.hasExactPickPoint) {
+                m.keyPoint = ref.exactPickPoint;
+            } else {
+                m.keyPoint = worldXf.applyPoint(ref.centroid);
+            }
+            break;
+        }
+
+        case SubshapeKind::Edge: {
+            const int eIdx = resolveSubshapeIndexForRef(body, ref);
+            if (eIdx < 1 || eIdx > body.edgeCount()) {
+                break;
+            }
+            const EdgeInspectionInfo ei = body.inspectEdge(eIdx);
+            m.lengthOrPerimeterMm = ei.lengthMm;
+            if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+                m.radiusMm = ei.radius;
+                m.diameterMm = 2.0 * ei.radius;
+                m.hasDiameter = (ei.kind == AnalyticCurveKind::Circle && ei.radius > 1e-6);
+                m.keyPoint = worldXf.applyPoint(ei.centerPt);
+                m.directionOrNormal = worldXf.applyVector(ei.axisDir).normalized();
+                if (ei.kind == AnalyticCurveKind::Circle) {
+                    m.summaryTitleZh = (ei.closed ? "整圆边 #" : "圆弧边 #") + std::to_string(eIdx) +
+                                       " (Φ" + fmtDouble(m.diameterMm, 2) + " mm)";
+                } else {
+                    m.summaryTitleZh = "椭圆边 #" + std::to_string(eIdx);
+                }
+            } else {
+                m.keyPoint = worldXf.applyPoint(ei.midPt);
+                m.directionOrNormal = worldXf.applyVector(ei.midTangent).normalized();
+                m.summaryTitleZh = (ei.kind == AnalyticCurveKind::Line ? "直线边 #" : "空间曲线边 #") +
+                                   std::to_string(eIdx);
+            }
+            break;
+        }
+
+        case SubshapeKind::Face: {
+            const int fIdx = resolveSubshapeIndexForRef(body, ref);
+            if (fIdx < 1 || fIdx > body.faceCount()) {
+                break;
+            }
+            const FaceInspectionInfo fi = body.inspectFace(fIdx);
+            m.areaMm2 = fi.areaMm2;
+
+            double perim = 0.0;
+            for (int bEdgeIdx : body.faceBoundaryEdges(fIdx)) {
+                perim += body.inspectEdge(bEdgeIdx).lengthMm;
+            }
+            m.lengthOrPerimeterMm = perim;
+
+            if (fi.kind == AnalyticSurfaceKind::Cylinder ||
+                fi.kind == AnalyticSurfaceKind::Cone ||
+                fi.kind == AnalyticSurfaceKind::Sphere ||
+                fi.kind == AnalyticSurfaceKind::Torus) {
+                m.radiusMm = fi.radius;
+                m.diameterMm = 2.0 * fi.radius;
+                m.hasDiameter = (fi.radius > 1e-6);
+                m.keyPoint = worldXf.applyPoint(fi.localFrame.origin);
+                m.directionOrNormal = worldXf.applyVector(fi.localFrame.zAxis).normalized();
+
+                const char* kindLabel = "回转面 #";
+                if (fi.kind == AnalyticSurfaceKind::Cylinder) kindLabel = "圆柱面 #";
+                else if (fi.kind == AnalyticSurfaceKind::Cone) kindLabel = "圆锥面 #";
+                else if (fi.kind == AnalyticSurfaceKind::Sphere) kindLabel = "球面 #";
+                else if (fi.kind == AnalyticSurfaceKind::Torus) kindLabel = "圆环面 #";
+
+                m.summaryTitleZh = std::string(kindLabel) + std::to_string(fIdx) +
+                                   (m.hasDiameter ? (" (Φ" + fmtDouble(m.diameterMm, 2) + " mm)") : "");
+            } else {
+                m.keyPoint = worldXf.applyPoint(fi.centroid);
+                m.directionOrNormal = worldXf.applyVector(fi.outwardNormal).normalized();
+                m.summaryTitleZh = (fi.kind == AnalyticSurfaceKind::Plane ? "平面 #" : "自由曲面 #") +
+                                   std::to_string(fIdx);
+            }
+            break;
+        }
+
+        case SubshapeKind::Solid:
+        case SubshapeKind::Shell: {
+            const BrepBody placed = isRigidIdentity(worldXf) ? body : body.transformed(worldXf);
+            m.fullMassProps = computeMassProperties(placed, material);
+            m.areaMm2 = m.fullMassProps.surfaceAreaMm2;
+            m.volumeMm3 = m.fullMassProps.volumeMm3;
+            m.massKg = m.fullMassProps.massKg;
+            m.keyPoint = m.fullMassProps.centerOfGravity;
+            m.directionOrNormal = {0.0, 0.0, 1.0};
+            try {
+                GProp_GProps lProps;
+                BRepGProp::LinearProperties(placed.shape(), lProps);
+                m.lengthOrPerimeterMm = std::max(0.0, lProps.Mass());
+            } catch (const Standard_Failure&) {
+            }
+            m.summaryTitleZh = placed.isSheetBody()
+                                   ? "片体几何测量"
+                                   : ("实体质量属性 (" + material.nameZh + ")");
+            break;
+        }
+    }
+
+    return m;
+}
+
+Result<DistanceMeasurement> AnalysisOps::measureBetweenRefs(
+    const BrepBody& bodyA,
+    const TopoRef& refA,
+    const BrepBody& bodyB,
+    const TopoRef& refB,
+    const RigidTransform& xfA,
+    const RigidTransform& xfB) {
+    const BrepBody placedA = (!bodyA.isNull() && !isRigidIdentity(xfA)) ? bodyA.transformed(xfA) : bodyA;
+    const BrepBody placedB = (!bodyB.isNull() && !isRigidIdentity(xfB)) ? bodyB.transformed(xfB) : bodyB;
+
+    const int idxA = resolveSubshapeIndexForRef(bodyA, refA);
+    const int idxB = resolveSubshapeIndexForRef(bodyB, refB);
+
+    auto buildTargetShape = [](const BrepBody& placed, const TopoRef& ref, int idx) -> Result<TopoDS_Shape> {
+        if (ref.kind == SubshapeKind::Vertex && ref.hasExactPickPoint &&
+            (placed.isNull() || idx < 1 || idx > placed.vertexCount())) {
+            const TopoDS_Vertex v = BRepBuilderAPI_MakeVertex(
+                gp_Pnt(ref.exactPickPoint.x, ref.exactPickPoint.y, ref.exactPickPoint.z));
+            return Result<TopoDS_Shape>::success(v);
+        }
+        return extractTargetSubshape(placed, ref.kind, idx);
+    };
+
+    const auto shARes = buildTargetShape(placedA, refA, idxA);
+    if (!shARes.ok()) {
+        return Result<DistanceMeasurement>::failure(shARes.code, shARes.message);
+    }
+    const auto shBRes = buildTargetShape(placedB, refB, idxB);
+    if (!shBRes.ok()) {
+        return Result<DistanceMeasurement>::failure(shBRes.code, shBRes.message);
+    }
+
+    try {
+        BRepExtrema_DistShapeShape distSS(*shARes.value, *shBRes.value);
+        if (!distSS.IsDone() || distSS.NbSolution() < 1) {
+            return Result<DistanceMeasurement>::failure(ErrorCode::InvalidOutput, "双对象极值距离计算失败");
+        }
+
+        DistanceMeasurement dm;
+        dm.minDistanceMm = distSS.InnerSolution() ? 0.0 : std::max(0.0, distSS.Value());
+        dm.pointOnA = fromGpPnt(distSS.PointOnShape1(1));
+        dm.pointOnB = fromGpPnt(distSS.PointOnShape2(1));
+        dm.deltaXYZ = dm.pointOnB - dm.pointOnA;
+
+        DualGeomDescriptor descA = describeEntityGeometry(placedA, refA.kind, idxA, distSS, true);
+        DualGeomDescriptor descB = describeEntityGeometry(placedB, refB.kind, idxB, distSS, false);
+        if (refA.kind == SubshapeKind::Vertex && refA.hasExactPickPoint && !descA.hasCenterPoint) {
+            descA.hasCenterPoint = true;
+            descA.centerOrAxisPt = dm.pointOnA;
+        }
+        if (refB.kind == SubshapeKind::Vertex && refB.hasExactPickPoint && !descB.hasCenterPoint) {
+            descB.hasCenterPoint = true;
+            descB.centerOrAxisPt = dm.pointOnB;
+        }
+
+        // 1. Angle & Parallelism between face normals / cylinder axes / edge tangents
+        if (descA.hasDirection && descB.hasDirection) {
+            const Vec3 uA = descA.direction.normalized();
+            const Vec3 uB = descB.direction.normalized();
+            const double rawDot = std::clamp(uA.dot(uB), -1.0, 1.0);
+            const double absDot = std::abs(rawDot);
+
+            if (descA.isAxisOrTangent || descB.isAxisOrTangent) {
+                dm.angleBetweenNormalsOrAxesDeg = std::acos(std::clamp(absDot, 0.0, 1.0)) * kRadToDeg;
+            } else {
+                dm.angleBetweenNormalsOrAxesDeg = std::acos(rawDot) * kRadToDeg;
+            }
+
+            if (descA.isPlaneNormal != descB.isPlaneNormal && (descA.isAxisOrTangent || descB.isAxisOrTangent)) {
+                // Plane normal vs Axis/Line: axis is parallel to plane when perpendicular to plane normal!
+                dm.isParallel = (absDot < 1e-4);
+            } else {
+                dm.isParallel = (std::abs(absDot - 1.0) < 1e-4);
+            }
+        }
+
+        // 2. Dual Circular / Cylindrical / Conical / Spherical Center-to-Center & Axis-to-Axis Engineering Readout
+        const bool aCircularOrAxial = descA.hasInfiniteAxis || (descA.hasCenterPoint && descA.radius > 1e-6);
+        const bool bCircularOrAxial = descB.hasInfiniteAxis || (descB.hasCenterPoint && descB.radius > 1e-6);
+
+        if (aCircularOrAxial && bCircularOrAxial) {
+            dm.hasAxisOrCenterDistance = true;
+
+            if (descA.hasInfiniteAxis && descB.hasInfiniteAxis) {
+                closestPointsBetweenInfiniteLines(
+                    descA.centerOrAxisPt,
+                    descA.axisDir.normalized(),
+                    descB.centerOrAxisPt,
+                    descB.axisDir.normalized(),
+                    dm.centerPointA,
+                    dm.centerPointB,
+                    dm.centerOrAxisDistanceMm);
+
+                // For two non-coaxial circular edges that lie in different parallel planes, radial axis distance is
+                // exact hole pitch; if both are coplanar circular edges, centerPointA/B already equal circle centers!
+                if (dm.isParallel && dm.centerOrAxisDistanceMm < 1e-4) {
+                    dm.isConcentricOrCoaxial = true;
+                    dm.centerOrAxisDistanceMm = 0.0;
+                }
+            } else if (descA.hasInfiniteAxis && descB.hasCenterPoint) {
+                // Cylinder/Cone/Circle + Sphere
+                const Vec3 uA = descA.axisDir.normalized();
+                dm.centerPointB = descB.centerOrAxisPt;
+                dm.centerPointA = descA.centerOrAxisPt + uA * (dm.centerPointB - descA.centerOrAxisPt).dot(uA);
+                dm.centerOrAxisDistanceMm = (dm.centerPointB - dm.centerPointA).length();
+                dm.isConcentricOrCoaxial = (dm.centerOrAxisDistanceMm < 1e-4);
+            } else if (descA.hasCenterPoint && descB.hasInfiniteAxis) {
+                // Sphere + Cylinder/Cone/Circle
+                const Vec3 uB = descB.axisDir.normalized();
+                dm.centerPointA = descA.centerOrAxisPt;
+                dm.centerPointB = descB.centerOrAxisPt + uB * (dm.centerPointA - descB.centerOrAxisPt).dot(uB);
+                dm.centerOrAxisDistanceMm = (dm.centerPointB - dm.centerPointA).length();
+                dm.isConcentricOrCoaxial = (dm.centerOrAxisDistanceMm < 1e-4);
+            } else {
+                // Sphere + Sphere
+                dm.centerPointA = descA.centerOrAxisPt;
+                dm.centerPointB = descB.centerOrAxisPt;
+                dm.centerOrAxisDistanceMm = (dm.centerPointB - dm.centerPointA).length();
+                dm.isConcentricOrCoaxial = (dm.centerOrAxisDistanceMm < 1e-4);
+            }
+        } else if (aCircularOrAxial && descB.isPlaneNormal && dm.isParallel) {
+            // Hole/Boss axis parallel to planar datum wall -> report exact center-to-plane distance!
+            dm.hasAxisOrCenterDistance = true;
+            dm.centerPointA = descA.centerOrAxisPt;
+            const double signedD = (descA.centerOrAxisPt - descB.centerOrAxisPt).dot(descB.direction);
+            dm.centerPointB = descA.centerOrAxisPt - descB.direction * signedD;
+            dm.centerOrAxisDistanceMm = std::abs(signedD);
+        } else if (bCircularOrAxial && descA.isPlaneNormal && dm.isParallel) {
+            dm.hasAxisOrCenterDistance = true;
+            dm.centerPointB = descB.centerOrAxisPt;
+            const double signedD = (descB.centerOrAxisPt - descA.centerOrAxisPt).dot(descA.direction);
+            dm.centerPointA = descB.centerOrAxisPt - descA.direction * signedD;
+            dm.centerOrAxisDistanceMm = std::abs(signedD);
+        }
+
+        // 3. Clear Chinese Engineering Geometric Relation Summary
+        if (dm.isConcentricOrCoaxial) {
+            dm.relationSummaryZh = "同轴 / 同心特征 (轴心距 0.000 mm)";
+        } else if (aCircularOrAxial && bCircularOrAxial && dm.isParallel) {
+            dm.relationSummaryZh = "平行孔/轴特征 — 中心距 L = " + fmtDouble(dm.centerOrAxisDistanceMm, 3) +
+                                   " mm，最小壁间净距 = " + fmtDouble(dm.minDistanceMm, 3) + " mm";
+        } else if (aCircularOrAxial && bCircularOrAxial) {
+            if (dm.centerOrAxisDistanceMm < 1e-3) {
+                dm.relationSummaryZh = "相交轴线 (夹角 " + fmtDouble(dm.angleBetweenNormalsOrAxesDeg, 2) + "°)";
+            } else {
+                dm.relationSummaryZh = "异面轴线 — 公垂线距 = " + fmtDouble(dm.centerOrAxisDistanceMm, 3) +
+                                       " mm，夹角 = " + fmtDouble(dm.angleBetweenNormalsOrAxesDeg, 2) + "°";
+            }
+        } else if (dm.hasAxisOrCenterDistance && (descA.isPlaneNormal || descB.isPlaneNormal)) {
+            dm.relationSummaryZh = "孔轴平行于基准平面 — 孔心距面 = " + fmtDouble(dm.centerOrAxisDistanceMm, 3) +
+                                   " mm，最小边距 = " + fmtDouble(dm.minDistanceMm, 3) + " mm";
+        } else if (descA.isPlaneNormal && descB.isPlaneNormal) {
+            if (dm.isParallel) {
+                dm.relationSummaryZh = "平行平面 (法向间距 " + fmtDouble(dm.minDistanceMm, 3) + " mm)";
+            } else if (std::abs(dm.angleBetweenNormalsOrAxesDeg - 90.0) < 0.05) {
+                dm.relationSummaryZh = "正交垂直平面 (90.00°)";
+            } else {
+                dm.relationSummaryZh = "相交平面 (法向夹角 " + fmtDouble(dm.angleBetweenNormalsOrAxesDeg, 2) + "°)";
+            }
+        } else if ((descA.isPlaneNormal != descB.isPlaneNormal) && (descA.isAxisOrTangent || descB.isAxisOrTangent)) {
+            const double absDot = std::abs(descA.direction.normalized().dot(descB.direction.normalized()));
+            if (absDot > 0.9999) {
+                dm.relationSummaryZh = "轴线/边垂直于平面 (90.00°)";
+            } else if (absDot < 1e-4) {
+                dm.relationSummaryZh = "轴线/边平行于平面 (间距 " + fmtDouble(dm.minDistanceMm, 3) + " mm)";
+            } else {
+                const double linePlaneAng = std::asin(std::clamp(absDot, 0.0, 1.0)) * kRadToDeg;
+                dm.relationSummaryZh = "线面斜交 (线面夹角 " + fmtDouble(linePlaneAng, 2) + "°)";
+            }
+        } else if (descA.hasDirection && descB.hasDirection) {
+            if (dm.isParallel) {
+                dm.relationSummaryZh = "相互平行 (间距 " + fmtDouble(dm.minDistanceMm, 3) + " mm)";
+            } else if (std::abs(dm.angleBetweenNormalsOrAxesDeg - 90.0) < 0.05) {
+                dm.relationSummaryZh = "相互垂直 (90.00°)";
+            } else {
+                dm.relationSummaryZh = "空间夹角 " + fmtDouble(dm.angleBetweenNormalsOrAxesDeg, 2) + "°";
+            }
+        } else {
+            dm.relationSummaryZh = "空间两点/实体最小距离 " + fmtDouble(dm.minDistanceMm, 3) + " mm";
+        }
+
+        return Result<DistanceMeasurement>::success(std::move(dm));
+    } catch (const Standard_Failure& ex) {
+        return Result<DistanceMeasurement>::failure(
+            ErrorCode::InvalidOutput,
+            std::string("OCCT 双对象测量异常: ") + (ex.GetMessageString() ? ex.GetMessageString() : ""));
+    }
+}
+
 InterferencePair AnalysisOps::checkInterference(
     SafeTag tagA, const std::string& nameA, const BrepBody& bodyA,
     SafeTag tagB, const std::string& nameB, const BrepBody& bodyB) {
