@@ -1,3 +1,6 @@
+#include "ugnx/ui/about_dialog.h"
+#include "ugnx/ui/brand_art.h"
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/ui/measure_controller.h"
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
@@ -112,7 +115,7 @@ constexpr int kComponentPriority = 101;
 constexpr int kRoleFeatureTag = Qt::UserRole;
 constexpr int kRoleBodyTag    = Qt::UserRole + 1;
 constexpr int kRoleNodeKind   = Qt::UserRole + 2;
-constexpr auto kKernelStatusText = "内核: OpenCASCADE 8.0.2 B-Rep (精度 0.001 mm)";
+constexpr auto kKernelStatusText = "几何内核：OpenCASCADE Technology 8.0.2（LGPL-2.1）· 建模精度 0.001 mm";
 
 // Remember the glyph so shell buttons and menu actions can follow both themes.
 template<class Control>
@@ -865,11 +868,12 @@ void syncDynamicManipulator(
 // ============================================================================
 // MainWindow Lifecycle & Setup
 // ============================================================================
-MainWindow::MainWindow(QWidget* parent)
+MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
     : QMainWindow(parent),
       partDoc_(std::make_shared<PartDocument>("gearbox_housing", UnitSystem::MillimeterGramSecond)),
-      assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")) {
-    setWindowTitle(QStringLiteral("UG NX Studio 4.1 — 本地工业三维 CAD 设计制造一体化平台"));
+      assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")),
+      recentRegistryPath_(std::move(recentRegistryPath)) {
+    setWindowTitle(QStringLiteral("汝工三维 CAD 4.2 — 本地三维设计制造一体化平台 · 著作权人：汝工"));
     resize(1600, 960);
 
     openParts_.push_back(partDoc_);
@@ -1135,10 +1139,8 @@ void MainWindow::setupClassicMenuBar() {
     commands(help, {
         "UG_HELP_SHORTCUTS",
     });
-    help->addAction(QStringLiteral("关于 UG NX Studio 4.1"), this, [this] {
-        showTextReport(QStringLiteral("关于 UG NX Studio 4.1"),
-                       QStringLiteral("UG NX Studio 4.1 本地工业三维设计平台\nOpenCASCADE 参数化建模、装配与工程制图"));
-    });
+    help->addSeparator();
+    help->addAction(QStringLiteral("关于 汝工三维 CAD…"), this, [this] { AboutDialog(themeMode_, this).exec(); });
 }
 
 void MainWindow::setupDocumentTabBar() {
@@ -1277,7 +1279,7 @@ void MainWindow::finishWorkPart() {
     assyDoc_->setActiveWorkComponent(kNullTag);
     viewport3D_->clearContextAssemblyForWorkPart();
     if (assyDoc_->updateAllWaveLinks() != ErrorCode::Ok)
-        setStatusPrompt("返回总成时 WAVE 更新失败，请检查源几何");
+        setStatusPrompt("返回总成时 关联 更新失败，请检查源几何");
     partDoc_ = std::move(parentPartDoc_);
     viewport3D_->setPartDocument(partDoc_.get());
     draftingCanvas_->setSourceDocuments(partDoc_.get(), assyDoc_.get());
@@ -1489,7 +1491,7 @@ bool MainWindow::saveWorkspaceToFile(const std::string& path, std::string* error
                            static_cast<int>(currentWorkbench_)};
     if (!WorkspaceArchive::saveBundleToFile(path, bundle, error)) return false;
     currentWorkspacePath_ = path;
-    WorkspaceArchive::recordRecentFile(path);
+    WorkspaceArchive::recordRecentFile(path, QFileInfo(QString::fromStdString(path)).suffix().toUpper().toStdString(), recentRegistryPath_);
     std::fill(tabDirty_.begin(), tabDirty_.end(), false);
     refreshDocTabDecorations();
     return true;
@@ -1557,7 +1559,7 @@ bool MainWindow::loadWorkspaceFromFile(const std::string& path, std::string* err
     WorkspaceBundle bundle;
     if (!WorkspaceArchive::loadBundleFromFile(path, bundle, error) || !restoreWorkspace(std::move(bundle), error)) return false;
     currentWorkspacePath_ = path;
-    WorkspaceArchive::recordRecentFile(path);
+    WorkspaceArchive::recordRecentFile(path, QFileInfo(QString::fromStdString(path)).suffix().toUpper().toStdString(), recentRegistryPath_);
     std::fill(tabDirty_.begin(), tabDirty_.end(), false);
     refreshDocTabDecorations();
     return true;
@@ -1568,7 +1570,7 @@ void MainWindow::refreshGatewayFiles() {
     auto* allFiles = allRecentFilesButton_->menu();
     allFiles->clear();
     const auto pal = ds::palette(themeMode_);
-    auto entries = WorkspaceArchive::loadRecentFiles();
+    auto entries = WorkspaceArchive::loadRecentFiles(recentRegistryPath_);
     std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return a.lastOpenedUtc > b.lastOpenedUtc;
     });
@@ -1589,11 +1591,13 @@ void MainWindow::refreshGatewayFiles() {
         const auto name = QString::fromStdString(entry.displayName);
         auto* action = allFiles->addAction(VectorIcons::icon(glyph, pal.dark), name, this,
                                            [this, path] { openDocumentPath(path); });
-        action->setToolTip(path);
+        const QString displayKind = kind == "rgcad" ? QStringLiteral("汝工工程") :
+                                    kind == "ugnx" ? QStringLiteral("旧版工程") : kind.toUpper();
+        action->setToolTip(displayKind + "\n" + path);
         if (recentFiles_->count() == 4) continue;
         auto* item = new QListWidgetItem(recentFiles_);
         item->setData(Qt::UserRole, path);
-        item->setToolTip(path);
+        item->setToolTip(displayKind + "\n" + path);
         item->setSizeHint({272, 60});
         item->setData(Qt::AccessibleTextRole, name + " " + path);
         auto* card = new QFrame(recentFiles_);
@@ -1613,7 +1617,12 @@ void MainWindow::refreshGatewayFiles() {
         auto* location = new ElidedLabel(path, card, Qt::ElideMiddle);
         location->setObjectName("GatewayCaption");
         location->setFont(ds::uiFont(ds::type::caption));
-        labels->addWidget(title);
+        auto* nameRow = new QHBoxLayout;
+        nameRow->addWidget(title, 1);
+        auto* type = new QLabel(displayKind, card);
+        type->setFont(ds::uiFont(ds::type::caption));
+        nameRow->addWidget(type);
+        labels->addLayout(nameRow);
         labels->addWidget(location);
         row->addLayout(labels, 1);
         recentFiles_->setItemWidget(item, card);
@@ -1642,13 +1651,14 @@ void MainWindow::setupTopChromeAndRibbon() {
     auto* left = new QWidget(menuBar());
     left->setStyleSheet("QToolButton {padding:0;min-height:0;}");
     auto* quick = compactRow(left);
-    auto* brand = new QPushButton(QStringLiteral("NX STUDIO"), left);
+    auto* brand = new QPushButton(QString::fromUtf8(brand::kCapsuleZh), left);
     brand->setObjectName("NxBrand");
     brand->setProperty("primary", true);
     brand->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     brand->setFixedHeight(ds::size::compactH);
     brand->setFont(ds::uiFont(ds::type::body, QFont::Bold));
-    brand->setToolTip(QStringLiteral("开始门户与工业样板"));
+    brand->setIconSize({12, 12});
+    brand->setAccessibleName(QStringLiteral("汝工三维 CAD 开始门户"));
     connect(brand, &QPushButton::clicked, this, [this] { switchWorkbench(AppWorkbench::Gateway); });
     quick->addWidget(brand);
     for (auto id : {"UG_FILE_NEW", "UG_FILE_OPEN", "UG_FILE_SAVE", "UG_FILE_IMPORT_STEP", "UG_EDIT_UNDO", "UG_EDIT_REDO"}) {
@@ -1826,6 +1836,12 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         for (auto* button : topChromeWidget_->findChildren<QToolButton*>())
             button->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
     }
+    if (event->type() == QEvent::MouseButtonRelease &&
+        (watched->objectName() == "GatewayIpBadge" || watched->objectName() == "RgStatusMark") &&
+        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        AboutDialog(themeMode_, this).exec();
+        return true;
+    }
     if (watched == docTabBar_ && event->type() == QEvent::MouseButtonRelease) {
         auto* mouse = static_cast<QMouseEvent*>(event);
         if (mouse->button() == Qt::MiddleButton) {
@@ -1895,7 +1911,7 @@ void MainWindow::setupSelectionBar() {
     auto* snapLabel = new QLabel(QStringLiteral("点捕捉"), selectionBar_);
     h->addWidget(snapLabel);
     auto* snapCombo = new QComboBox(selectionBar_);
-    snapCombo->setToolTip("NX 三维点捕捉构造器：自动推理 / 端点 / 中点 / 圆心孔心 / 象限点 / 面上精确点");
+    snapCombo->setToolTip("三维点捕捉构造器：自动推理 / 端点 / 中点 / 圆心孔心 / 象限点 / 面上精确点");
     snapCombo->addItems({"自动推理", "端点", "中点", "圆心/孔心", "象限点", "面上精确点"});
     connect(snapCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (!viewport3D_) return;
@@ -1917,7 +1933,7 @@ void MainWindow::setupSelectionBar() {
     auto* vectorLabel = new QLabel(QStringLiteral("矢量"), selectionBar_);
     h->addWidget(vectorLabel);
     auto* vecCombo = new QComboBox(selectionBar_);
-    vecCombo->setToolTip("NX 矢量方向构造器：用于拉伸、拔模、阵列与剖切法向控制");
+    vecCombo->setToolTip("矢量方向构造器：用于拉伸、拔模、阵列与剖切法向控制");
     vecCombo->addItems({"+ZC", "-ZC", "+XC", "-XC", "+YC", "-YC", "所选面法向/边方向"});
     connect(vecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         switch (idx) {
@@ -2385,17 +2401,51 @@ void MainWindow::setupGatewayWelcomePage() {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(14);
 
+    auto image = [this](CadIconId glyph, int size, QWidget* parent) {
+        auto* label = new QLabel(parent);
+        label->setProperty("shellPixmap", static_cast<int>(glyph));
+        label->setProperty("glyphSize", size);
+        label->setPixmap(VectorIcons::pixmap(glyph, size, devicePixelRatioF(), themeMode_ == ThemeMode::HorizonDark));
+        return label;
+    };
     auto* hero = new QHBoxLayout();
+    hero->setSpacing(12);
+    auto* emblem = image(CadIconId::AppLogo, 44, page);
+    emblem->setObjectName("GatewayEmblem");
+    emblem->setFixedSize(44, 44);
+    hero->addWidget(emblem, 0, Qt::AlignVCenter);
     auto* headline = new QVBoxLayout();
     headline->setSpacing(ds::space::xs);
-    auto* title = new QLabel(QStringLiteral("欢迎使用 UG NX Studio 4.1"), page);
+    auto* title = new QLabel(QStringLiteral("欢迎使用 汝工三维 CAD 4.2"), page);
     title->setObjectName("GatewayHero");
     title->setFont(ds::uiFont(ds::type::display, QFont::Bold));
     headline->addWidget(title);
-    auto* sub = new QLabel(QStringLiteral("从零件、钣金或装配开始设计，也可打开已有工程继续工作。"), page);
+    auto* sub = new QLabel(QStringLiteral("精于毫厘，成于匠心 · 从零件、钣金或装配开始设计，也可打开已有工程继续工作。"), page);
     sub->setObjectName("GatewayCaption");
     headline->addWidget(sub);
     hero->addLayout(headline, 1);
+    auto* badge = new QFrame(page);
+    badge->setObjectName("GatewayIpBadge");
+    badge->setFixedHeight(44);
+    badge->setCursor(Qt::PointingHandCursor);
+    badge->setToolTip("软件著作权及知识产权归属：汝工。单击查看《关于与知识产权声明》。");
+    badge->installEventFilter(this);
+    const bool intact = brand::signatureIntact();
+    badge->setProperty("tampered", !intact);
+    auto* badgeRow = new QHBoxLayout(badge);
+    badgeRow->setContentsMargins(10, 4, 12, 4);
+    badgeRow->addWidget(image(intact ? CadIconId::UiStatusOk : CadIconId::UiStatusWarning, 14, badge));
+    auto* lines = new QVBoxLayout;
+    lines->setSpacing(2);
+    auto* owner = new QLabel(intact ? "自主研发 · 著作权人：汝工" : "⚠ 署名完整性校验失败", badge);
+    owner->setObjectName("GatewayIpTitle");
+    auto* meta = new QLabel(QStringLiteral("V%1 · 指纹 %2").arg(brand::version(), brand::buildId()), badge);
+    meta->setObjectName("GatewayIpMeta");
+    meta->setFont(ds::numericFont(8));
+    lines->addWidget(owner);
+    lines->addWidget(meta);
+    badgeRow->addLayout(lines);
+    hero->addWidget(badge);
     auto* open = new QPushButton(QStringLiteral("打开…  Ctrl+O"), page);
     open->setProperty("primary", true);
     connect(open, &QPushButton::clicked, this, [this] { executeCommand("UG_FILE_OPEN"); });
@@ -2405,13 +2455,6 @@ void MainWindow::setupGatewayWelcomePage() {
     hero->addWidget(import);
     layout->addLayout(hero);
 
-    auto image = [this](CadIconId glyph, int size, QWidget* parent) {
-        auto* label = new QLabel(parent);
-        label->setProperty("shellPixmap", static_cast<int>(glyph));
-        label->setProperty("glyphSize", size);
-        label->setPixmap(VectorIcons::pixmap(glyph, size, devicePixelRatioF(), themeMode_ == ThemeMode::HorizonDark));
-        return label;
-    };
     recoveryBanner_ = new QFrame(page);
     recoveryBanner_->setObjectName("GatewayRecovery");
     auto* banner = new QHBoxLayout(recoveryBanner_);
@@ -2506,7 +2549,16 @@ void MainWindow::setupGatewayWelcomePage() {
     empty->addWidget(new QLabel(QStringLiteral("尚无最近文件 · 从上方模板开始"), recentEmpty_), 1);
     layout->addWidget(recentEmpty_);
 
-    layout->addWidget(heading(QStringLiteral("30 秒上手")));
+    auto* guideTitle = new QHBoxLayout;
+    guideTitle->addWidget(heading(QStringLiteral("30 秒上手")));
+    guideTitle->addStretch();
+    auto* copyright = new QLabel(page);
+    copyright->setObjectName("GatewayCopyright");
+    copyright->setTextFormat(Qt::RichText);
+    copyright->setOpenExternalLinks(false);
+    connect(copyright, &QLabel::linkActivated, this, [this] { AboutDialog(themeMode_, this).exec(); });
+    guideTitle->addWidget(copyright);
+    layout->addLayout(guideTitle);
     auto* guide = new QFrame(page);
     guide->setObjectName("GatewayGuide");
     auto* keys = new QGridLayout(guide);
@@ -3030,6 +3082,21 @@ void MainWindow::setupStatusBar() {
     sb->addPermanentWidget(dofOrInfoStatusLabel_);
     divider();
     sb->addPermanentWidget(coordsStatusLabel_);
+    divider();
+    auto* mark = new QWidget(sb);
+    mark->setObjectName("RgStatusMark");
+    mark->setCursor(Qt::PointingHandCursor);
+    mark->installEventFilter(this);
+    mark->setToolTip(QStringLiteral("汝工三维 CAD %1 · 著作权人：汝工\n构建指纹：%2\n单击查看关于与知识产权声明")
+        .arg(brand::version(), brand::buildId()));
+    auto* row = new QHBoxLayout(mark);
+    row->setContentsMargins(6, 0, 8, 0);
+    row->setSpacing(4);
+    auto* glyph = new QLabel(mark);
+    glyph->setObjectName("RgStatusGlyph");
+    row->addWidget(glyph);
+    row->addWidget(new QLabel(brand::signatureIntact() ? "© 汝工" : "⚠ 署名异常", mark));
+    sb->addPermanentWidget(mark);
     setStatusPrompt(QStringLiteral("就绪 · 选择特征命令，或双击历史特征修改参数"));
 }
 
@@ -3064,9 +3131,14 @@ void MainWindow::applyShellTheme() {
     draftingCanvas_->setThemeMode(themeMode_);
 
     auto* brand = menuBar()->findChild<QPushButton*>("NxBrand");
-    brand->setStyleSheet(QStringLiteral("QPushButton {background:%1;color:%2;font:700 9pt;"
-        "border:0;padding:0 7px;border-radius:3px;min-height:0;} QPushButton:hover {background:%3;}")
-        .arg(p.accent.name(), p.textOnAccent.name(), p.accentHover.name()));
+    brand->setStyleSheet(QStringLiteral("QPushButton {background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 %3,stop:1 %1);"
+        "color:%2;font:700 9pt;border:0;padding:0 6px;border-radius:3px;min-height:0;}"
+        "QPushButton:hover {background:%3;} QPushButton:pressed {background:%4;}")
+        .arg(p.accent.name(), p.textOnAccent.name(), p.accentHover.name(), p.accentPressed.name()));
+    brand->setIcon(BrandArt::monoIcon(p.textOnAccent));
+    brand->ensurePolished();
+    if (brand->sizeHint().width() > 78) brand->setIcon(QIcon());
+    brand->setToolTip(BrandArt::capsuleToolTipHtml(p.dark));
     brand->setFixedWidth(std::max(78, brand->sizeHint().width()));
     topChromeWidget_->setStyleSheet(QStringLiteral("QToolButton {padding:0 4px;border:0;border-radius:3px;}"
         "QToolButton:checked {background:%1;color:%2;}").arg(p.accentSubtle.name(), p.accentText.name()));
@@ -3082,6 +3154,13 @@ void MainWindow::applyShellTheme() {
         QFrame#GatewayCard:hover, QFrame#GatewayCard:focus {background:%4; border-color:%5;}
         QLabel#ShowcaseArt {background:%4; border-radius:6px;}
         QLabel#ShowcaseTag {background:%4; color:%6; padding:1px 6px; border-radius:8px;}
+        QLabel#GatewayEmblem {background:transparent;}
+        QFrame#GatewayIpBadge {background:%4; border:1px solid %3; border-radius:8px;}
+        QFrame#GatewayIpBadge:hover {border-color:%5;}
+        QFrame#GatewayIpBadge[tampered="true"] {background:%10; border-color:%11;}
+        QLabel#GatewayIpTitle {color:%6; font-size:8pt; font-weight:600;}
+        QLabel#GatewayIpMeta {color:%7; font-size:8pt;}
+        QLabel#GatewayCopyright {color:%9; font-size:8pt;}
         QLabel#GatewayHero {font-size:20pt; font-weight:700;}
         QLabel#GatewaySection {font-size:12pt; font-weight:600;}
         QLabel#GatewayCardTitle {font-size:11pt; font-weight:600;}
@@ -3090,7 +3169,14 @@ void MainWindow::applyShellTheme() {
         QLabel#ShowcaseTag {font-size:8pt;}
         QFrame#GatewayRecovery {background:%8; border-radius:6px;}
     )").arg(p.window.name(), p.card.name(), p.borderSubtle.name(), p.accentSubtle.name(),
-            p.accent.name(), p.accentText.name(), p.textSecondary.name(), p.warningBg.name()));
+            p.accent.name(), p.accentText.name(), p.textSecondary.name(), p.warningBg.name(),
+            p.textTertiary.name(), p.errorBg.name(), p.error.name()));
+    findChild<QLabel*>("GatewayCopyright")->setText(QStringLiteral(
+        "© 2026 汝工 · 汝工三维 CAD 保留所有权利 · <a href='rg:about' style='color:%1;text-decoration:none'>"
+        "关于与知识产权声明 ›</a>").arg(p.accentText.name()));
+    const QColor markColor = brand::signatureIntact() ? p.textTertiary : p.error;
+    findChild<QWidget*>("RgStatusMark")->setStyleSheet(QStringLiteral("QLabel {font-size:8pt;color:%1;}").arg(markColor.name()));
+    findChild<QLabel*>("RgStatusGlyph")->setPixmap(BrandArt::monoIcon(markColor).pixmap({12,12}, devicePixelRatioF()));
 
     for (auto* button : findChildren<QAbstractButton*>()) {
         const auto glyph = button->property("shellIcon");
@@ -3800,10 +3886,10 @@ void MainWindow::updateMeasurePanelAndOverlay() {
 std::shared_ptr<PartDocument> MainWindow::chooseComponentFile() {
     if (suppressPromptsForTests_) return {};
     const auto path = QFileDialog::getOpenFileName(this, "选择组件零件", {},
-        "CAD 零件 (*.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj)");
+        "CAD 零件 (*.rgcad *.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj)");
     if (path.isEmpty()) return {};
     std::string error;
-    if (path.endsWith(".ugnx", Qt::CaseInsensitive)) {
+    if (brand::isNativeProjectPath(path.toStdString())) {
         WorkspaceBundle bundle;
         if (WorkspaceArchive::loadBundleFromFile(path.toStdString(), bundle, &error)) {
             QStringList names;
@@ -3925,7 +4011,7 @@ void MainWindow::configureAssemblyPanel(const QString& id, const std::vector<Top
         if (alternative >= 0) source->setCurrentIndex(alternative);
         const QStringList standards{"国标外六角螺栓", "国标内六角螺钉", "国标螺母", "平垫圈", "圆柱销", "深沟球轴承", "渐开线齿轮"};
         for (int i = 0; i < standards.size(); ++i) source->addItem(standards[i], -1 - i);
-        source->addItem("从文件选择 (.ugnx / STEP)...");
+        source->addItem("从文件选择 (.rgcad / .ugnx / STEP)...");
     } else if (id == "UG_ASSY_MOTION_PREVIEW") {
         auto teeth = [](const AssemblyComponent* c) {
             if (c && c->part) for (const auto& f : c->part->features()) {
@@ -4829,7 +4915,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
             if (openParts_[tab.partIndex] == partDoc_) activeSource = sources.size();
             sources << QString::fromStdString(openParts_[tab.partIndex]->partName());
         }
-        sources << "从外部文件导入 (.ugnx / STEP / IGES / BREP / STL / OBJ)";
+        sources << "从外部文件导入 (.rgcad / .ugnx / STEP / IGES / BREP / STL / OBJ)";
         auto* source = blockUiPanel_->addEnumCombo(g, "sourceKind", "组件来源", sources, activeSource);
         int row = 0;
         for (const auto& tab : docTabs_)
@@ -5860,7 +5946,7 @@ void MainWindow::configureModelingPanel(FeatureKind kind, const json& pj, const 
     if (kind == FeatureKind::TextEmboss) {
         combo("textMode", "文字模式", {"独立三维立体字", "平面阳刻凸字", "平面阴刻凹字", "圆柱外圆缠绕刻字"},
               pj.value("wrapOnCylinder", false) ? 3 : pj.value("booleanMode", 0));
-        panel->addTextField(g, "text", QStringLiteral("文字"), parameterText(pj, "text", "UG NX 4.0"));
+        panel->addTextField(g, "text", QStringLiteral("文字"), parameterText(pj, "text", "RUGONG"));
         field("fontHeightMm", "字体高度", "12");
         field("thicknessOrDepthMm", "厚度 / 深度", "2");
     } else if (kind == FeatureKind::MachinedSlot) {
@@ -8624,7 +8710,7 @@ void MainWindow::openLayerManagerDialog() {
     }
 
     QDialog dlg(this);
-    dlg.setWindowTitle("NX 图层设置与分类管理器 (Layer Settings — 1~256 层 · Ctrl+L)");
+    dlg.setWindowTitle("图层设置与分类管理器 (Layer Settings — 1~256 层 · Ctrl+L)");
     dlg.resize(760, 560);
     auto* root = new QVBoxLayout(&dlg);
 
@@ -8777,7 +8863,7 @@ void MainWindow::openJournalMacroDialog() {
     }
 
     QDialog dlg(this);
-    dlg.setWindowTitle("NX 自动化日志宏录制与回放器 (Journal Macro Recorder & Replay)");
+    dlg.setWindowTitle("自动化日志宏录制与回放器 (Journal Macro Recorder & Replay)");
     dlg.resize(740, 500);
     auto* root = new QVBoxLayout(&dlg);
 
@@ -8800,7 +8886,7 @@ void MainWindow::openJournalMacroDialog() {
     root->addLayout(btnRow);
 
     auto* table = new QTableWidget(0, 3, &dlg);
-    table->setHorizontalHeaderLabels({"步序", "NX 命令 ID", "参数载荷 JSON"});
+    table->setHorizontalHeaderLabels({"步序", "命令 ID", "参数载荷 JSON"});
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
@@ -9293,26 +9379,7 @@ void MainWindow::showHideByType() {
 
 void MainWindow::showTextReport(const QString& title, const QString& text) {
     if (suppressPromptsForTests_) { setStatusPrompt(text); return; }
-    QDialog dlg(this);
-    dlg.setWindowTitle(title);
-    dlg.resize(720, 510);
-    QVBoxLayout layout(&dlg);
-    QPlainTextEdit output(text);
-    output.setReadOnly(true);
-    layout.addWidget(&output);
-    QDialogButtonBox buttons(QDialogButtonBox::Close);
-    auto* save = buttons.addButton("导出文本…", QDialogButtonBox::ActionRole);
-    connect(save, &QPushButton::clicked, &dlg, [&] {
-        const auto path = QFileDialog::getSaveFileName(&dlg, "导出报告", title + ".txt", "文本 (*.txt)");
-        if (path.isEmpty()) return;
-        QSaveFile file(path);
-        const auto bytes = text.toUtf8();
-        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-            QMessageBox::warning(&dlg, "导出失败", file.errorString());
-    });
-    connect(&buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    layout.addWidget(&buttons);
-    dlg.exec();
+    showTextReportDialog(this, title, text);
 }
 
 void MainWindow::showObjectReport(bool historyOnly) {
@@ -9712,8 +9779,9 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
         state.stageText=state.detailError=QString::fromStdString(job->error);
         setStatusPrompt(state.stageText);
     } else {
-        auto recordRecent = [path=job->path.toStdString(),kind=QFileInfo(job->path).suffix().toUpper().toStdString()] {
-            WorkspaceArchive::recordRecentFile(path,kind);
+        auto recordRecent = [path=job->path.toStdString(), kind=QFileInfo(job->path).suffix().toUpper().toStdString(),
+                             registry=recentRegistryPath_] {
+            WorkspaceArchive::recordRecentFile(path, kind, registry);
         };
         // A contended recent-files registry may wait on a file lock. Keep async opens responsive.
         if (showProgress) recentFileWrites_.start(std::move(recordRecent));
@@ -9773,7 +9841,7 @@ void updateImportProgressBar(QProgressBar* bar, int value) {
 
 void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart) {
     if (path.isEmpty()) return;
-    if (QFileInfo(path).suffix().compare("ugnx",Qt::CaseInsensitive)==0) {
+    if (brand::isNativeProjectPath(path.toStdString())) {
         openDocumentPath(path,importIntoPart);
         return;
     }
@@ -9920,7 +9988,7 @@ bool MainWindow::waitForPendingImport(int timeoutMs) {
 void MainWindow::openDocumentPath(const QString& path, bool importIntoPart) {
     if (path.isEmpty()) return;
     cancelPendingImport();
-    if (QFileInfo(path).suffix().compare("ugnx", Qt::CaseInsensitive)==0) {
+    if (brand::isNativeProjectPath(path.toStdString())) {
         std::string error;
         if (!loadWorkspaceFromFile(path.toStdString(),&error)) setStatusPrompt(QString::fromStdString(error));
     } else if (!suppressPromptsForTests_) {
@@ -10155,7 +10223,8 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         const auto path = suppressPromptsForTests_ ? QDir::temp().filePath("ugnx_autotest_render.png") :
             QFileDialog::getSaveFileName(this, "导出高清渲染图", "render.png", "PNG (*.png)");
         if (!path.isEmpty()) {
-            const auto image = viewport3D_->captureHighResImage();
+            auto image = viewport3D_->captureHighResImage();
+            BrandArt::stampRenderSignature(image, themeMode_);
             setStatusPrompt(image.save(path, "PNG") ? "已保存高清渲染图 " + path : "无法保存高清渲染图 " + path);
         }
         return true;
@@ -10191,7 +10260,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
     }
     if (commandId == "UG_FILE_OPEN" || commandId == "UG_FILE_IMPORT_STEP" || commandId == "UG_FILE_IMPORT_STL") {
         if (!suppressPromptsForTests_) {
-            const QString filter = commandId == "UG_FILE_OPEN" ? "工程与模型 (*.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj)" :
+            const QString filter = commandId == "UG_FILE_OPEN" ? "工程与模型 (*.rgcad *.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj)" :
                                    commandId == "UG_FILE_IMPORT_STEP" ? "CAD 模型 (*.step *.stp *.iges *.igs *.brep)" :
                                    "三角网格 (*.stl *.obj)";
             openDocumentPath(QFileDialog::getOpenFileName(this, "打开工程或模型", {}, filter), commandId != "UG_FILE_OPEN");
@@ -10203,7 +10272,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         if (path.isEmpty() || commandId == "UG_FILE_SAVE_AS") {
             path = suppressPromptsForTests_ ? QDir::temp().filePath("ugnx_autotest_save.ugnx") :
                 QFileDialog::getSaveFileName(this, "保存工作区", path.isEmpty() ?
-                    QString::fromStdString(partDoc_->partName() + ".ugnx") : path, "UGNX 工程 (*.ugnx)");
+                    QString::fromStdString(partDoc_->partName() + ".rgcad") : path, "汝工三维工程 (*.rgcad);;旧版工程 (*.ugnx)");
         }
         if (!path.isEmpty()) {
             std::string err;
@@ -10923,7 +10992,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
             auto* stdCb = new QComboBox(&dlg);
             stdCb->addItems({"GB/T 中国机械制图标准 (第一角)", "ISO 国际标准 (第一角)", "ASME 第三角投影"});
             auto* titleEd = new QLineEdit(QString::fromStdString(newSh.titleBlock.drawingTitle), &dlg);
-            auto* numEd = new QLineEdit(QString("UGNX-GB-0%1").arg(newSh.sheetId), &dlg);
+            auto* numEd = new QLineEdit(QString("RG-GB-0%1").arg(newSh.sheetId), &dlg);
             auto* autoChk = new QCheckBox("创建后一键投影标准三视图与剖视图", &dlg);
             autoChk->setChecked(true);
             form->addRow("标准图幅规格:", sizeCb);
@@ -11305,7 +11374,7 @@ void MainWindow::buildNationalStandardDrawingShowcase() {
     sh.size = DrawingSheetSize::A3_Landscape;
     sh.standard = DrawingStandard::GB_T;
     sh.titleBlock.drawingTitle = "精密减速器轴承座壳体";
-    sh.titleBlock.drawingNumber = "UGNX-GB-2026-01";
+    sh.titleBlock.drawingNumber = "RG-GB-2026-01";
     DraftingEngine::createStandardThreeViewsAndIso(sh, *partDoc_, 0.68, true);
 
     SafeTag topViewId = kNullTag;
@@ -11324,9 +11393,9 @@ void MainWindow::buildNationalStandardDrawingShowcase() {
     }
 
     sh.bomRows = {
-        {1, "UG-101", "减速器轴承座壳体", "6061-T6 铝合金", 1, 0.60, 0.60},
+        {1, "RG-101", "减速器轴承座壳体", "6061-T6 铝合金", 1, 0.60, 0.60},
         {2, "GB276-6204", "深沟球轴承 6204", "GCr15 轴承钢", 1, 0.11, 0.11},
-        {3, "UG-301", "渐开线直齿圆柱齿轮", "40Cr 调质钢", 1, 0.37, 0.37},
+        {3, "RG-301", "渐开线直齿圆柱齿轮", "40Cr 调质钢", 1, 0.37, 0.37},
         {4, "GB5783-M8", "外六角螺栓 M8×22", "H62 黄铜", 4, 0.02, 0.08},
     };
 

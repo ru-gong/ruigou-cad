@@ -1,3 +1,4 @@
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/assembly/assembly_doc.h"
 #include "ugnx/core/workspace_archive.h"
 #include "ugnx/drafting/drawing_sheet.h"
@@ -58,7 +59,7 @@ Items readExchange(const std::string& path) {
 
 BatchModel loadModel(const std::string& path) {
     BatchModel model;
-    if (suffix(path) == "ugnx") {
+    if (brand::isNativeProjectPath(path)) {
         std::string error;
         if (!WorkspaceArchive::loadBundleFromFile(path, model.workspace, &error)) throw std::runtime_error(error);
         auto appendPart = [&](const PartDocument& part, const AssemblyComponent* component,
@@ -158,7 +159,7 @@ void writeModel(const BatchModel& model, const std::string& path, const std::str
             body = BrepBody(compound);
         }
         result = CadExchange::exportBrep(path, body, &error);
-    } else if (ext == "ugnx") {
+    } else if (brand::isNativeProjectPath(path)) {
         WorkspaceBundle bundle = model.workspace;
         if (bundle.parts.empty() && bundle.assemblies.empty()) {
             bundle.parts.push_back(makeImportedPart(items, partName));
@@ -283,7 +284,7 @@ int main(int argc, char* argv[]) {
     }
 
     const std::filesystem::path root(outDir);
-    doc.saveToUgnxFile((root / "bracket.ugnx").string());
+    doc.saveToUgnxFile((root / "bracket.rgcad").string());
     ugnx::CadExchange::exportStep(
         (root / "bracket.step").string(),
         {{doc.partName(), body->brep, doc.material().baseColor, true}});

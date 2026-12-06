@@ -200,7 +200,7 @@ public:
     [[nodiscard]] const std::vector<PmiAnnotation3D>& pmiAnnotations() const noexcept { return pmiAnnotations_; }
 
     // Native .ugnx Serialization (Full Parametric History + Expressions + Sketches + Imported BREPs + PMI)
-    [[nodiscard]] std::string serializeToJsonString(bool embedHeavyBrepStrings = true) const;
+    [[nodiscard]] std::string serializeToJsonString(bool embedHeavyBrepStrings = true, bool legacy = false) const;
     [[nodiscard]] std::string serializeForUndoMark() const { return serializeToJsonString(false); }
     bool deserializeFromJsonString(const std::string& jsonText, std::string* errorOut = nullptr);
     bool saveToUgnxFile(const std::string& path, std::string* errorOut = nullptr);

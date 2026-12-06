@@ -37,7 +37,7 @@ class ShortcutCheatSheet;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    explicit MainWindow(QWidget* parent = nullptr, std::string recentRegistryPath = {});
     ~MainWindow() override;
 
     // Document & Demo Accessors (also used by automated end-to-end visual & functional test suites!)
@@ -239,6 +239,7 @@ private:
     QLabel* importStage_ = nullptr;
     QProgressBar* importProgress_ = nullptr;
     QProgressBar* importStatus_ = nullptr;
+    std::string recentRegistryPath_;
     QThreadPool recentFileWrites_;
     QTimer* importTimer_ = nullptr;
     std::set<std::pair<SafeTag, std::uint64_t>> massJobs_;

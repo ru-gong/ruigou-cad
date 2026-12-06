@@ -382,6 +382,7 @@ private:
     void armCursorBadge();
     void updateModelHover(const QPoint& pos);
     bool canShowCursorBadge() const;
+    void drawBrandWatermark(QPainter& painter);
     void drawCursorBadge(QPainter& painter, const QRectF& snapLabel);
     Ray3D screenToWorldRay(const QPoint& logicalPos) const;
     QPointF worldToScreen(const Vec3& worldPt, bool* inFrontOut = nullptr) const;

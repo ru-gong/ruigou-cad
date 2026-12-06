@@ -1,3 +1,4 @@
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/feature/part_document.h"
 
 #include "ugnx/kernel/curve_surface_ops.h"
@@ -3206,7 +3207,7 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
 // ============================================================================
 // Native .ugnx Serialization & Undo Integration
 // ============================================================================
-std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings) const {
+std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings, bool legacy) const {
     json exprArr = json::array();
     for (const auto& e : expressions_.allEntries()) {
         exprArr.push_back({
@@ -3280,7 +3281,9 @@ std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings) cons
     }
 
     json root = {
-        {"format", "UGNX_STUDIO_PART_V2"},
+        {"format", brand::writeTag(brand::Fmt::Part, legacy)},
+        {"generator", std::string(brand::kProductZh) + " " + brand::version()},
+        {"author", brand::kAuthorZh}, {"copyright", brand::kCopyrightLine}, {"buildId", brand::buildId()},
         {"partName", partName_},
         {"nextTag", nextTag_},
         {"materialId", materialId_},
@@ -3299,7 +3302,7 @@ std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings) cons
 bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::string* errorOut) {
     try {
         json root = json::parse(jsonText);
-        if (root.value("format", "") != "UGNX_STUDIO_PART_V2") {
+        if (!brand::acceptsTag(brand::Fmt::Part, root.value("format", ""))) {
             if (errorOut) *errorOut = "不支持的工程文件头";
             return false;
         }
@@ -3406,7 +3409,7 @@ bool PartDocument::saveToUgnxFile(const std::string& path, std::string* errorOut
         if (errorOut) *errorOut = "无法写入文件: " + path;
         return false;
     }
-    ofs << serializeToJsonString();
+    ofs << serializeToJsonString(true, brand::isLegacyProjectPath(path));
     if (!ofs.good()) {
         if (errorOut) *errorOut = "写入文件失败: " + path;
         return false;

@@ -126,7 +126,7 @@ struct PatternParams {
 };
 
 struct TextEmbossParams {
-    std::string text = "UG NX 4.0";
+    std::string text = "RUGONG";
     std::string fontFamily = "Microsoft YaHei UI";
     double fontHeightMm = 12.0;
     double thicknessOrDepthMm = 2.0;

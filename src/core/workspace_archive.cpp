@@ -1,3 +1,4 @@
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/core/workspace_archive.h"
 
 #include <nlohmann/json.hpp>
@@ -142,18 +143,20 @@ bool sameRecentPath(const std::string& a, const std::string& b) {
 }
 } // namespace
 
-std::string WorkspaceArchive::serializeBundleToJson(const WorkspaceBundle& bundle) {
-    Json root = {{"format", "UGNX_STUDIO_WORKSPACE_V4"}, {"parts", Json::array()},
+std::string WorkspaceArchive::serializeBundleToJson(const WorkspaceBundle& bundle, bool legacy) {
+    Json root = {{"format", brand::writeTag(brand::Fmt::Workspace, legacy)},
+        {"generator", std::string(brand::kProductZh) + " " + brand::version()},
+        {"author", brand::kAuthorZh}, {"copyright", brand::kCopyrightLine}, {"buildId", brand::buildId()}, {"parts", Json::array()},
                  {"assemblies", Json::array()}, {"sheets", Json::array()}, {"tabs", bundle.tabs},
                  {"activeTabIndex", bundle.activeTabIndex}, {"activeWorkbenchInt", bundle.activeWorkbenchInt}};
     for (const auto& part : bundle.parts) {
-        root["parts"].push_back(part ? Json::parse(part->serializeToJsonString()) : Json(nullptr));
+        root["parts"].push_back(part ? Json::parse(part->serializeToJsonString(true, legacy)) : Json(nullptr));
     }
     for (const auto& assembly : bundle.assemblies) {
         root["assemblies"].push_back(assembly ? serializeAssembly(*assembly, bundle) : Json(nullptr));
     }
     for (const auto& sheet : bundle.sheets) {
-        root["sheets"].push_back(Json::parse(sheet.serializeToJsonString()));
+        root["sheets"].push_back(Json::parse(sheet.serializeToJsonString(legacy)));
     }
     return root.dump(2);
 }
@@ -163,13 +166,13 @@ bool WorkspaceArchive::deserializeBundleFromJson(const std::string& jsonText, Wo
     try {
         const auto root = Json::parse(jsonText);
         WorkspaceBundle bundle;
-        const auto& format = root.at("format");
-        if (format == "UGNX_STUDIO_PART_V2") {
+        const auto& format = root.at("format").get_ref<const std::string&>();
+        if (brand::acceptsTag(brand::Fmt::Part, format)) {
             auto part = std::make_shared<PartDocument>();
             loadDocument(root, *part);
             bundle.parts.push_back(std::move(part));
             bundle.assemblies.push_back(std::make_shared<AssemblyDocument>());
-        } else if (format == "UGNX_STUDIO_WORKSPACE_V4") {
+        } else if (brand::acceptsTag(brand::Fmt::Workspace, format)) {
             for (const auto& entry : arrayField(root, "parts")) {
                 std::shared_ptr<PartDocument> part;
                 if (!entry.is_null()) {
@@ -205,7 +208,7 @@ bool WorkspaceArchive::deserializeBundleFromJson(const std::string& jsonText, Wo
 bool WorkspaceArchive::saveBundleToFile(const std::string& filePath, const WorkspaceBundle& bundle,
                                         std::string* errorOut) {
     try {
-        writeFileAtomically(fsPath(filePath), serializeBundleToJson(bundle));
+        writeFileAtomically(fsPath(filePath), serializeBundleToJson(bundle, brand::isLegacyProjectPath(filePath)));
         if (errorOut) errorOut->clear();
         return true;
     } catch (const std::exception& ex) {

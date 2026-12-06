@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$RunTests,
     [switch]$PackageRelease,
     [string]$ToolchainRoot = 'C:\Users\rea\Documents\rea\cad'
@@ -41,13 +41,14 @@ $tpBins  = @(
     (Join-Path $tpRoot 'draco-1.4.1-vc14-64\bin')
 )
 
-Write-Host "=== Configuring UG NX Studio (Release) on Z: ==="
+Write-Host "=== Configuring 汝工三维 CAD (RuGongCAD) (Release) on Z: ==="
 & $cmakeExe -S $projRoot -B $buildDir -G Ninja `
     -DCMAKE_MAKE_PROGRAM="$($ninjaExe.Replace('\','/'))" `
+    "-DCMAKE_RC_COMPILER=$((Get-Command rc.exe -ErrorAction Stop).Source)" `
     -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-Write-Host "=== Building UG NX Studio Targets ==="
+Write-Host "=== Building 汝工三维 CAD (RuGongCAD) Targets ==="
 & $cmakeExe --build $buildDir -j 16
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
@@ -56,6 +57,10 @@ function Stage-RuntimeDlls {
     # 1. MSVC 14.44 CRT + Explicit Qt6 PrintSupport/Concurrent DLLs
     if (Test-Path $msvcRuntimeDir) {
         Copy-Item (Join-Path $msvcRuntimeDir '*.dll') -Destination $TargetDir -Force
+    }
+    $openMp = Join-Path $env:SystemRoot 'System32\vcomp140.dll'
+    if (Test-Path -LiteralPath $openMp) {
+        Copy-Item -LiteralPath $openMp -Destination $TargetDir -Force
     }
     foreach ($qtDll in @('Qt6PrintSupport.dll','Qt6Concurrent.dll')) {
         $qSrc = Join-Path $ToolchainRoot "tools\Qt\6.10.3\msvc2022_64\bin\$qtDll"
@@ -85,7 +90,18 @@ function Stage-RuntimeDlls {
 
 Remove-Item (Join-Path $buildDir '*_debug.dll') -Force -ErrorAction SilentlyContinue
 Stage-RuntimeDlls -TargetDir $buildDir
-& $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $buildDir 'ug_nx_studio.exe') | Out-Null
+function Deploy-QtRuntime([string]$TargetDir) {
+    & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $TargetDir 'RuGongCAD.exe') | Out-Null
+    if ($LASTEXITCODE) { throw "Qt deployment failed ($LASTEXITCODE)" }
+    # Keep the supported offscreen test/CLI platform available under qt.conf as well.
+    $offscreen = Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\plugins\platforms\qoffscreen.dll'
+    Copy-Item -LiteralPath $offscreen -Destination (Join-Path $TargetDir 'platforms') -Force
+    $icu = Join-Path $TargetDir 'icuuc.dll'
+    if ((Test-Path -LiteralPath $icu) -and (Get-Item -LiteralPath $icu).Length -lt 100KB) {
+        Remove-Item -LiteralPath $icu -Force
+    }
+}
+Deploy-QtRuntime $buildDir
 Copy-Item (Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\bin\Qt6Test.dll') -Destination $buildDir -Force -ErrorAction SilentlyContinue
 
 if ($RunTests) {
@@ -96,36 +112,53 @@ if ($RunTests) {
     & (Join-Path $buildDir 'ugnx_ux_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "UX test suite failed ($LASTEXITCODE)" }
 
-    Write-Host "=== Running Full UG NX Studio Test Suite ==="
+    Write-Host "=== Running Full 汝工三维 CAD (RuGongCAD) Test Suite ==="
     & (Join-Path $buildDir 'ugnx_full_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "Test suite failed ($LASTEXITCODE)" }
+    Write-Host "=== Running v4.2 Measurement and Performance Tests ==="
+    & (Join-Path $buildDir 'ugnx_v42_tests.exe')
+    if ($LASTEXITCODE) { throw "v4.2 suite failed ($LASTEXITCODE)" }
+    & $ctestExe --test-dir $buildDir --output-on-failure
+    if ($LASTEXITCODE) { throw "CTest failed ($LASTEXITCODE)" }
 }
 
 if ($PackageRelease) {
-    Stop-Process -Name ug_nx_studio, ug_nx_cli -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
-    foreach ($dirName in @('UG-NX-Studio-v2.0', 'UG-NX-Studio-v3.0', 'UG-NX-Studio-v4.0')) {
-        $pkgDir = Join-Path $outRoot $dirName
-        New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-        Copy-Item (Join-Path $buildDir 'ug_nx_studio.exe') -Destination $pkgDir -Force
-        Copy-Item (Join-Path $buildDir 'ug_nx_cli.exe') -Destination $pkgDir -Force
-        Stage-RuntimeDlls -TargetDir $pkgDir
-        & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $pkgDir 'ug_nx_studio.exe') | Out-Null
-        $innerBat = @(
-            '@echo off',
-            'setlocal EnableExtensions',
-            'set "APP_DIR=%~dp0"',
-            'if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"',
-            'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = Join-Path $env:APP_DIR ''ug_nx_studio.exe''; $psi.WorkingDirectory = $env:APP_DIR; $psi.UseShellExecute = $false; [void][System.Diagnostics.Process]::Start($psi)"',
-            'exit /b 0'
-        ) -join "`r`n"
-        [System.IO.File]::WriteAllBytes((Join-Path $pkgDir 'Launch-UG-NX-Studio.bat'), [System.Text.Encoding]::ASCII.GetBytes($innerBat + "`r`n"))
+    $pkgName = 'RuGongCAD-4.2.0-win64'
+    $pkgDir = Join-Path $outRoot $pkgName
+    New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+    $packageExecutables = @((Join-Path $pkgDir 'RuGongCAD.exe'), (Join-Path $pkgDir 'rgcad-cli.exe'))
+    Get-Process -Name RuGongCAD, rgcad-cli -ErrorAction SilentlyContinue |
+        Where-Object { $packageExecutables -contains $_.Path } | Stop-Process -Force
+    foreach ($exe in 'RuGongCAD.exe', 'rgcad-cli.exe') {
+        Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
     }
-
-    $pkgV4 = Join-Path $outRoot 'UG-NX-Studio-v4.0'
-    $zipPath = Join-Path $outRoot 'UG-NX-Studio-Windows-x64-Standalone.zip'
-    if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-    & tar.exe -a -cf $zipPath -C $pkgV4 .
-    $sizeMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-    Write-Host "=== Packaged Standalone Release v4.0: $zipPath ($sizeMB MB) ==="
+    Stage-RuntimeDlls $pkgDir
+    Deploy-QtRuntime $pkgDir
+    if (!(Test-Path -LiteralPath (Join-Path $pkgDir 'vcomp140.dll'))) {
+        throw 'FreeImage requires the x64 VC++ OpenMP runtime (vcomp140.dll).'
+    }
+    [IO.File]::WriteAllText((Join-Path $pkgDir 'qt.conf'),
+        "[Paths]`r`nPrefix = .`r`nPlugins = .`r`n", [Text.Encoding]::ASCII)
+    $launcher = @('@echo off', 'setlocal', 'set "QT_PLUGIN_PATH="',
+        'set "QT_QPA_PLATFORM_PLUGIN_PATH="', 'set "QML2_IMPORT_PATH="',
+        'start "" "%~dp0RuGongCAD.exe"') -join "`r`n"
+    foreach ($name in 'Launch-RuGong-CAD.bat', '启动 汝工三维 CAD.bat') {
+        [IO.File]::WriteAllText((Join-Path $pkgDir $name), $launcher + "`r`n", [Text.Encoding]::ASCII)
+    }
+    foreach ($notice in '版权与许可声明.txt', 'THIRD-PARTY-NOTICES.txt') {
+        Copy-Item -LiteralPath (Join-Path $projRoot "apps/resources/$notice") -Destination $pkgDir -Force
+    }
+    $zipPath = Join-Path $outRoot "$pkgName.zip"
+    # Explicit UTF-8 entry names preserve both Chinese filenames on other Windows locales.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stagedZip = Join-Path $outRoot ("$pkgName-" + [guid]::NewGuid() + ".zip")
+    try {
+        [AppContext]::SetSwitch('Switch.System.IO.Compression.ZipFile.UseBackslash', $false)
+        [IO.Compression.ZipFile]::CreateFromDirectory($pkgDir, $stagedZip,
+            [IO.Compression.CompressionLevel]::Optimal, $true, [Text.Encoding]::UTF8)
+        Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
+    }
+    Write-Host "=== Packaged $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB) ==="
 }

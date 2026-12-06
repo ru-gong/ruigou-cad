@@ -1,0 +1,37 @@
+#pragma code_page(65001)
+#include <winver.h>
+LANGUAGE 0x04, 0x02
+
+1 ICON "@RG_ICON_PATH@"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ FILEFLAGSMASK  0x3fL
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName",      "汝工 (RuGong)"
+      VALUE "FileDescription",  "汝工三维 CAD 命令行批处理工具（著作权人：汝工）"
+      VALUE "FileVersion",      "@PROJECT_VERSION@.0"
+      VALUE "InternalName",     "rgcad-cli"
+      VALUE "LegalCopyright",   "Copyright (C) 2026 汝工. 保留所有权利。"
+      VALUE "LegalTrademarks",  "“汝工三维 CAD”“RuGong”名称及工字印徽标为汝工的标识"
+      VALUE "OriginalFilename", "rgcad-cli.exe"
+      VALUE "ProductName",      "汝工三维 CAD (RuGong 3D CAD)"
+      VALUE "ProductVersion",   "@PROJECT_VERSION@"
+      VALUE "PrivateBuild",     "@RG_BUILD_ID@"
+      VALUE "Comments",         "自主研发 · 著作权人：汝工 · 未经书面许可禁止反编译、篡改署名及商业分发；第三方组件依各自许可证授权"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END

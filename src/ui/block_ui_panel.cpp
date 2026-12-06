@@ -398,7 +398,7 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     headerIcon_ = new QLabel(headerBar);
     headerIcon_->setFixedSize(16,16);
     headerLayout->addWidget(headerIcon_);
-    headerTitle_ = new ElidedLabel(QStringLiteral("NX 特征操作对话框"),headerBar);
+    headerTitle_ = new ElidedLabel(QStringLiteral("特征操作对话框"),headerBar);
     headerTitle_->setObjectName(QStringLiteral("NxHeaderTitle"));
     headerTitle_->setFont(ds::uiFont(ds::type::subtitle,QFont::DemiBold));
     headerLayout->addWidget(headerTitle_,1);
@@ -612,7 +612,7 @@ void BlockUiDialogPanel::clearPanel() {
         }
     }
 
-    headerTitle_->setFullText(QStringLiteral("NX 特征操作对话框"));
+    headerTitle_->setFullText(QStringLiteral("特征操作对话框"));
     editBadge_->hide();
     statusBanner_->clear();
     statusBanner_->hide();

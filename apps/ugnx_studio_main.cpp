@@ -1,3 +1,7 @@
+#include "ugnx/ui/about_dialog.h"
+#include "ugnx/ui/brand_art.h"
+#include "ugnx/core/brand_identity.h"
+#include <windows.h>
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/command_finder.h"
 #include "ugnx/ui/ribbon_bar.h"
@@ -204,7 +208,8 @@ void captureMasterSketch(MainWindow& win, const QDir& dir) {
     trigger(win, "UG_SKETCH_FINISH");
 }
 
-void captureEmboss(MainWindow& win, const QDir& dir) {
+void captureEmboss(MainWindow& win, const QDir& dir,
+                   const QString& filename = "v4_03_solid_text_emboss_groove_pattern.png") {
     win.createNewPartTab("embossed_flange");
     auto& part = win.partDoc();
     part.setMaterialId("al_6061");
@@ -224,13 +229,22 @@ void captureEmboss(MainWindow& win, const QDir& dir) {
     auto top = topFaceAt(solid(part), 32);
     top.hasExactPickPoint = true;
     top.exactPickPoint = {0, -4, 32};
-    const std::string name = "阳刻文字 · UG NX 4.0";
+    std::string name = "阳刻文字 · 汝工智造";
     const auto emboss = feature(part, FeatureKind::TextEmboss, name, {
         {"uiCommandId", "UG_MODELING_TEXT_EMBOSS"}, {"targetBodyTag", flange}, {"booleanMode", 1},
-        {"text", "UG NX 4.0"}, {"fontHeightMm", 8}, {"bold", true}, {"thicknessOrDepthMm", 1.8},
+        {"text", "汝工智造"}, {"fontHeightMm", 8}, {"bold", true}, {"thicknessOrDepthMm", 1.8},
         {"placementFrame", {{"origin", {0, -4, 32}}}}
     }, {pattern}, {top});
-    regenerate(part);
+    std::string error;
+    if (part.regenerateAll(&error) != ErrorCode::Ok || part.findFeature(emboss)->failed) {
+        auto* record = part.findFeature(emboss);
+        auto params = Json::parse(record->paramsJson);
+        params["text"] = "RUGONG";
+        name = "阳刻文字 · RUGONG";
+        record->name = name;
+        require(part.updateFeature(emboss, params.dump(), record->topoRefs, false), "Cannot update emboss text");
+        regenerate(part);
+    }
     const auto& body = solid(part);
     for (int i = 1; i <= body.brep.faceCount(); ++i) {
         const auto face = body.brep.inspectFace(i);
@@ -251,7 +265,7 @@ void captureEmboss(MainWindow& win, const QDir& dir) {
         }
     }
     win.viewport3D()->setDualSlotHighlights({}, {});
-    saveWindow(win, dir, "v4_03_solid_text_emboss_groove_pattern.png", "UG_MODELING_TEXT_EMBOSS");
+    saveWindow(win, dir, filename, "UG_MODELING_TEXT_EMBOSS");
     win.blockUiPanel()->cancelRequested();
 }
 
@@ -821,6 +835,45 @@ void captureV42Suite(MainWindow& win, const QDir& dir) {
     captureImportProgress(win,dir);
 }
 
+void captureBrandSuite(MainWindow& win, const QDir& dir) {
+    require(QDir().mkpath(dir.absolutePath()), "Cannot create brand capture directory");
+    win.setInteractivePromptsSuppressed(true);
+    auto theme = [&](ThemeMode mode) {
+        HorizonTheme::applyToApplication(*qApp, mode);
+        win.setThemeMode(mode);
+    };
+    theme(ThemeMode::HorizonLight);
+    win.switchWorkbench(AppWorkbench::Gateway);
+    saveWindow(win, dir, "rg_01_gateway_light.png");
+    {
+        AboutDialog about(ThemeMode::HorizonLight, &win);
+        about.show();
+        settleCapture(150);
+        auto frame = win.grab();
+        QPainter compose(&frame);
+        compose.drawPixmap((win.width() - about.width()) / 2, (win.height() - about.height()) / 2, about.grab());
+        compose.end();
+        require(frame.toImage().scaled(1600, 960, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+            .save(dir.filePath("rg_03_about_ip_dialog.png")), "Cannot save About dialog capture");
+    }
+    theme(ThemeMode::HorizonDark);
+    win.switchWorkbench(AppWorkbench::Modeling);
+    captureEmboss(win, dir, "rg_02_modeling_dark_watermark_emboss.png");
+
+    theme(ThemeMode::HorizonLight);
+    trigger(win, "UG_DEMO_DRAWING");
+    saveWindow(win, dir, "rg_04_gbt_drawing_rugong_titleblock.png");
+
+    trigger(win, "UG_DEMO_ASSEMBLY");
+    win.viewport3D()->setIsometricView();
+    win.viewport3D()->fitViewToScene();
+    settleCapture(250);
+    require(win.viewport3D()->isValid(), "OpenGL viewport unavailable for stamped export");
+    auto image = win.viewport3D()->captureHighResImage(1920, 1080);
+    BrandArt::stampRenderSignature(image, ThemeMode::HorizonLight);
+    require(image.save(dir.filePath("rg_05_highres_stamped_export.png")), "Cannot save stamped export");
+}
+
 void captureV41UxSuite(MainWindow& win, const QDir& dir) {
     require(QDir().mkpath(dir.absolutePath()), "Cannot create capture directory: " + dir.absolutePath().toStdString());
     const auto settle = [](int ms) {
@@ -928,15 +981,28 @@ int main(int argc, char* argv[]) {
     glFmt.setSamples(4);
     QSurfaceFormat::setDefaultFormat(glFmt);
 
+    // Windows argv may be relative, PATH-resolved, or lossy for Unicode installation paths.
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(), DWORD(modulePath.size()));
+    const auto executable = length && length < modulePath.size()
+        ? std::filesystem::path(modulePath.substr(0, length)) : std::filesystem::path(argv[0]);
+    std::error_code error;
+    if (std::filesystem::is_regular_file(executable.parent_path() / "platforms" / "qwindows.dll", error)) {
+        qunsetenv("QT_PLUGIN_PATH");
+        qunsetenv("QT_QPA_PLATFORM_PLUGIN_PATH");
+        qunsetenv("QML2_IMPORT_PATH");
+    }
     QApplication app(argc, argv);
-    app.setApplicationName("UG NX Studio");
-    app.setApplicationVersion("4.0.0");
-    app.setOrganizationName("IndustrialCAD");
+    app.setApplicationName("RuGongCAD");
+    app.setApplicationVersion(ugnx::brand::version());
+    app.setOrganizationName("RuGong");
+    app.setWindowIcon(ugnx::ui::VectorIcons::icon(ugnx::ui::CadIconId::AppLogo));
 
     QString captureDir;
     QString v4Dir;
     QString v41Dir;
     QString v42Dir;
+    QString brandDir;
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
         if (args[i] == "--capture-suite" && i + 1 < args.size()) {
@@ -953,6 +1019,12 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             v41Dir = args[++i];
+        } else if (args[i] == "--capture-brand-suite") {
+            if (i + 1 == args.size() || args[i + 1].isEmpty() || args[i + 1].startsWith("--")) {
+                std::cerr << "Usage: --capture-brand-suite <dir>\n";
+                return 1;
+            }
+            brandDir = args[++i];
         } else if (args[i] == "--capture-v42-suite") {
             if (i + 1 == args.size() || args[i + 1].isEmpty() || args[i + 1].startsWith("--")) {
                 std::cerr << "Usage: --capture-v42-suite <dir>\n";
@@ -963,19 +1035,31 @@ int main(int argc, char* argv[]) {
     }
 
     std::optional<QTemporaryDir> captureSettings;
-    if (!v42Dir.isEmpty()) {
+    if (!v42Dir.isEmpty() || !brandDir.isEmpty()) {
         QStandardPaths::setTestModeEnabled(true);
         captureSettings.emplace();
         if (!captureSettings->isValid()) return 1;
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, captureSettings->path());
     }
-    ugnx::ui::MainWindow win;
+    const std::string recentRegistry = brandDir.isEmpty() ? std::string{} :
+        captureSettings->filePath("recent.json").toStdString();
+    ugnx::ui::MainWindow win(nullptr, recentRegistry);
     win.resize(1600, 960);
-    if (!v4Dir.isEmpty() || !v42Dir.isEmpty()) win.setFixedSize(1600, 960);
+    if (!v4Dir.isEmpty() || !v42Dir.isEmpty() || !brandDir.isEmpty()) win.setFixedSize(1600, 960);
     win.show();
 
-    if (!v4Dir.isEmpty()) {
+    if (!brandDir.isEmpty()) {
+        QTimer::singleShot(450, &win, [&win, &app, brandDir] {
+            try {
+                captureBrandSuite(win, QDir(brandDir));
+                app.exit(0);
+            } catch (const std::exception& error) {
+                std::cerr << "Brand capture failed: " << error.what() << '\n';
+                app.exit(1);
+            }
+        });
+    } else if (!v4Dir.isEmpty()) {
         QTimer::singleShot(450, &win, [&win, &app, v4Dir] {
             try {
                 captureV4Suite(win, QDir(v4Dir));
