@@ -18,7 +18,7 @@ struct UndoMark {
     int markId = 0;
     UndoVisibility visibility = UndoVisibility::VisibleToUser;
     std::string name;         // e.g. "拉伸 (Extrude)", "草图编辑 (Sketch Edit)"
-    std::string statePayload; // Complete deterministic serialized document snapshot
+    std::string statePayload; // In-memory document snapshot, possibly referencing pooled imported shapes
     std::uint64_t timestampMs = 0;
 };
 
@@ -32,7 +32,7 @@ class UndoJournalManager {
 public:
     explicit UndoJournalManager(std::size_t maxMarks = 100);
 
-    // Sets a mark before a mutating operation (or dialog preview start)
+    // Sets a mark before an edit or preview. Standalone visible marks also update crash recovery.
     int setMark(UndoVisibility vis, const std::string& name, const std::string& currentSerializedState);
 
     [[nodiscard]] bool canUndo() const noexcept;

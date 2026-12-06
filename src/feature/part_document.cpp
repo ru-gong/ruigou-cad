@@ -33,6 +33,8 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <mutex>
+#include <unordered_set>
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -41,6 +43,16 @@ namespace ugnx {
 namespace {
 
 using json = nlohmann::json;
+
+struct ImportedShapePool {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, BrepBody> shapes;
+};
+
+ImportedShapePool& importedShapePool() {
+    static ImportedShapePool pool;
+    return pool;
+}
 
 json vec2ToJson(const Vec2& v) { return json::array({v.x, v.y}); }
 Vec2 jsonToVec2(const json& j, const Vec2& def = {}) {
@@ -73,8 +85,8 @@ CoordinateSystem jsonToCsys(const json& j) {
     return c;
 }
 
-json topoRefToJson(const TopoRef& r) {
-    return {
+json topoRefToJson(const TopoRef& r, const std::unordered_set<std::uint64_t>& pooledRevisions) {
+    json ref = {
         {"bodyFeatureTag", r.bodyFeatureTag},
         {"kind", static_cast<int>(r.kind)},
         {"transientIndex", r.transientIndex},
@@ -91,6 +103,9 @@ json topoRefToJson(const TopoRef& r) {
         {"normalizedBBoxUVW", vec3ToJson(r.normalizedBBoxUVW)},
         {"adjacentCount", r.adjacentCount},
     };
+    if (r.hasPickUV) ref["pickUV"] = vec2ToJson(r.pickUV);
+    if (pooledRevisions.contains(r.sourceShapeRevision)) ref["sourceShapeRevision"] = r.sourceShapeRevision;
+    return ref;
 }
 
 TopoRef jsonToTopoRef(const json& j) {
@@ -111,6 +126,9 @@ TopoRef jsonToTopoRef(const json& j) {
     r.exactPickPoint = jsonToVec3(j.value("exactPickPoint", json::array()));
     r.normalizedBBoxUVW = jsonToVec3(j.value("normalizedBBoxUVW", json::array()), {0.5, 0.5, 0.5});
     r.adjacentCount = j.value("adjacentCount", 0);
+    r.sourceShapeRevision = j.value("sourceShapeRevision", std::uint64_t{0});
+    r.hasPickUV = j.contains("pickUV");
+    if (r.hasPickUV) r.pickUV = jsonToVec2(j.at("pickUV"));
     return r;
 }
 
@@ -160,7 +178,7 @@ BooleanMode parseBooleanMode(const json& pj, BooleanMode defaultMode) {
     return defaultMode;
 }
 
-json sketchToJson(const Sketch& sk) {
+json sketchToJson(const Sketch& sk, const std::unordered_set<std::uint64_t>& pooledRevisions) {
     json pts = json::array();
     for (const auto& p : sk.points()) {
         pts.push_back({{"id", p.id}, {"pos", vec2ToJson(p.pos)}, {"fixed", p.fixed}, {"construction", p.construction}});
@@ -204,7 +222,7 @@ json sketchToJson(const Sketch& sk) {
     }
     return {
         {"attachedToFace", sk.attachment().attachedToFace},
-        {"hostFaceRef", topoRefToJson(sk.attachment().hostFaceRef)},
+        {"hostFaceRef", topoRefToJson(sk.attachment().hostFaceRef, pooledRevisions)},
         {"frame", csysToJson(sk.plane())},
         {"points", pts},
         {"curves", crvs},
@@ -491,6 +509,7 @@ void PartDocument::resetNewPart(const std::string& name, bool createDefaultDatum
     wcs_ = CoordinateSystem::worldXY();
     wcsVisible_ = false;
     undo_.clear();
+    meshCache_.clear();
     features_.clear();
     rollbackIndex_ = -1;
     activeBodies_.clear();
@@ -819,6 +838,11 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
         *errorSummaryOut = exprErr;
     }
 
+    for (auto& obj : activeBodies_) {
+        auto cached = meshCache_.find(obj.brep.shapeRevisionId());
+        if (cached != meshCache_.end() && !obj.mesh.empty() && obj.mesh.meshRevisionId == cached->second.pristineRevision)
+            cached->second.idleMeshes.push_back(std::move(obj.mesh));
+    }
     activeBodies_.clear();
     activeDatums_.clear();
 
@@ -3155,10 +3179,25 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
     }
 
     // Tessellate all active B-Rep bodies for 60FPS GPU display & BVH ray-picking
+    std::unordered_map<std::uint64_t, const RenderMesh*> activeMeshes;
     for (auto& obj : activeBodies_) {
-        if (!obj.brep.isNull()) {
+        if (obj.brep.isNull()) continue;
+        const auto rev = obj.brep.shapeRevisionId();
+        auto& cached = meshCache_[rev];
+        if (!cached.idleMeshes.empty()) {
+            obj.mesh = std::move(cached.idleMeshes.back());
+            cached.idleMeshes.pop_back();
+        } else if (auto prior = activeMeshes.find(rev); prior != activeMeshes.end()) {
+            obj.mesh = *prior->second; // Two active scene objects own independent editable meshes.
+        } else {
             obj.mesh = Tessellator::tessellate(obj.brep);
+            cached.pristineRevision = obj.mesh.meshRevisionId;
         }
+        activeMeshes.emplace(rev, &obj.mesh);
+    }
+    for (auto it = meshCache_.begin(); meshCache_.size() > 128 && it != meshCache_.end();) {
+        if (activeMeshes.contains(it->first)) ++it;
+        else it = meshCache_.erase(it);
     }
 
     return firstFailure;
@@ -3167,7 +3206,7 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
 // ============================================================================
 // Native .ugnx Serialization & Undo Integration
 // ============================================================================
-std::string PartDocument::serializeToJsonString() const {
+std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings) const {
     json exprArr = json::array();
     for (const auto& e : expressions_.allEntries()) {
         exprArr.push_back({
@@ -3179,10 +3218,18 @@ std::string PartDocument::serializeToJsonString() const {
         });
     }
 
+    // Revisions can be reused only when the original process-local shape will be restored.
+    std::unordered_set<std::uint64_t> pooledRevisions;
+    if (!embedHeavyBrepStrings) {
+        for (const auto& f : features_) {
+            if (f.kind == FeatureKind::ImportedBody && !f.importedSourceBody.isNull())
+                pooledRevisions.insert(f.importedSourceBody.shapeRevisionId());
+        }
+    }
     json featArr = json::array();
     for (const auto& f : features_) {
         json refs = json::array();
-        for (const auto& r : f.topoRefs) refs.push_back(topoRefToJson(r));
+        for (const auto& r : f.topoRefs) refs.push_back(topoRefToJson(r, pooledRevisions));
         json item = {
             {"tag", f.tag},
             {"timestampOrder", f.timestampOrder},
@@ -3195,10 +3242,20 @@ std::string PartDocument::serializeToJsonString() const {
             {"paramsJson", f.paramsJson},
             {"topoRefs", refs},
         };
-        if (f.ownedSketch) item["ownedSketch"] = sketchToJson(*f.ownedSketch);
+        if (f.ownedSketch) item["ownedSketch"] = sketchToJson(*f.ownedSketch, pooledRevisions);
         if (f.ownedSheetMetal) item["ownedSheetMetal"] = sheetMetalToJson(*f.ownedSheetMetal);
         if (f.kind == FeatureKind::ImportedBody && !f.importedSourceBody.isNull()) {
-            item["importedBrep"] = f.importedSourceBody.toBrepString();
+            if (embedHeavyBrepStrings) {
+                item["importedBrep"] = f.importedSourceBody.toBrepString();
+            } else {
+                const auto rev = f.importedSourceBody.shapeRevisionId();
+                auto& pool = importedShapePool();
+                {
+                    std::lock_guard lock(pool.mutex);
+                    pool.shapes.try_emplace(rev, f.importedSourceBody);
+                }
+                item["importedShapePoolId"] = rev;
+            }
         }
         featArr.push_back(std::move(item));
     }
@@ -3252,19 +3309,19 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
             if (errorOut) *errorOut = "无法读取图层和显示属性";
             return false;
         }
-        layers_ = std::move(restoredLayers);
-        wcs_ = jsonToCsys(root.value("wcs", json::object()));
-        wcsVisible_ = root.value("wcsVisible", false);
-        partName_ = root.value("partName", "model1");
-        nextTag_ = root.value("nextTag", SafeTag{100});
-        materialId_ = root.value("materialId", "steel_45");
-        rollbackIndex_ = root.value("rollbackIndex", -1);
+        const auto restoredWcs = jsonToCsys(root.value("wcs", json::object()));
+        const bool restoredWcsVisible = root.value("wcsVisible", false);
+        auto restoredName = root.value("partName", "model1");
+        auto restoredNextTag = root.value("nextTag", SafeTag{100});
+        auto restoredMaterial = root.value("materialId", "steel_45");
+        const int restoredRollback = root.value("rollbackIndex", -1);
 
-        expressions_.clear();
-        expressions_.setUnitSystem(static_cast<UnitSystem>(root.value("unitSystem", 0)));
+        ExpressionTable restoredExpressions;
+        restoredExpressions.setLengthTolerance(expressions_.askLengthTolerance());
+        restoredExpressions.setUnitSystem(static_cast<UnitSystem>(root.value("unitSystem", 0)));
         // Load expressions directly then recompute topologically
         for (const auto& ej : root.value("expressions", json::array())) {
-            expressions_.setExpression(
+            restoredExpressions.setExpression(
                 ej.value("name", ""),
                 ej.value("formula", "0"),
                 static_cast<ExpressionUnit>(ej.value("unit", 1)),
@@ -3272,10 +3329,12 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
                 ej.value("systemGenerated", false));
         }
 
-        features_.clear();
-        for (const auto& fj : root.value("features", json::array())) {
+        std::vector<FeatureRecord> restoredFeatures;
+        const json emptyFeatures = json::array();
+        const auto& featureList = root.contains("features") ? root.at("features") : emptyFeatures;
+        for (const auto& fj : featureList) {
             FeatureRecord f;
-            f.tag = fj.contains("tag") ? fj.at("tag").get<SafeTag>() : allocateTag();
+            f.tag = fj.contains("tag") ? fj.at("tag").get<SafeTag>() : restoredNextTag++;
             f.timestampOrder = fj.value("timestampOrder", 0);
             f.kind = static_cast<FeatureKind>(fj.value("kind", 0));
             f.name = fj.value("name", "");
@@ -3289,17 +3348,25 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
             }
             if (fj.contains("ownedSketch")) f.ownedSketch = jsonToSketch(fj["ownedSketch"]);
             if (fj.contains("ownedSheetMetal")) f.ownedSheetMetal = jsonToSheetMetal(fj["ownedSheetMetal"]);
-            if (fj.contains("importedBrep")) {
-                auto br = BrepBody::fromBrepString(fj["importedBrep"].get<std::string>());
-                if (br.ok()) f.importedSourceBody = std::move(*br.value);
+            if (fj.contains("importedShapePoolId")) {
+                auto& pool = importedShapePool();
+                std::lock_guard lock(pool.mutex);
+                auto it = pool.shapes.find(fj.at("importedShapePoolId").get<std::uint64_t>());
+                if (it != pool.shapes.end()) f.importedSourceBody = it->second;
+                else if (!fj.contains("importedBrep")) throw std::runtime_error("Imported undo shape is unavailable");
             }
-            features_.push_back(std::move(f));
+            if (f.importedSourceBody.isNull() && fj.contains("importedBrep")) {
+                auto br = BrepBody::fromBrepString(fj["importedBrep"].get_ref<const std::string&>());
+                if (br.ok()) f.importedSourceBody = std::move(*br.value);
+                else if (fj.contains("importedShapePoolId")) throw std::runtime_error(br.message);
+            }
+            restoredFeatures.push_back(std::move(f));
         }
 
-        pmiAnnotations_.clear();
+        std::vector<PmiAnnotation3D> restoredPmi;
         for (const auto& pj : root.value("pmiAnnotations", json::array())) {
             PmiAnnotation3D p;
-            p.id = pj.contains("id") ? pj.at("id").get<SafeTag>() : allocateTag();
+            p.id = pj.contains("id") ? pj.at("id").get<SafeTag>() : restoredNextTag++;
             p.kind = static_cast<PmiAnnotationKind>(pj.value("kind", 0));
             p.attachPointA = jsonToVec3(pj.value("attachPointA", json::array()));
             p.attachPointB = jsonToVec3(pj.value("attachPointB", json::array()));
@@ -3312,9 +3379,19 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
             p.fcf.primaryDatum = pj.value("fcfD1", "");
             p.fcf.secondaryDatum = pj.value("fcfD2", "");
             p.fcf.tertiaryDatum = pj.value("fcfD3", "");
-            pmiAnnotations_.push_back(std::move(p));
+            restoredPmi.push_back(std::move(p));
         }
 
+        layers_ = std::move(restoredLayers);
+        wcs_ = restoredWcs;
+        wcsVisible_ = restoredWcsVisible;
+        partName_ = std::move(restoredName);
+        nextTag_ = restoredNextTag;
+        materialId_ = std::move(restoredMaterial);
+        rollbackIndex_ = restoredRollback;
+        expressions_ = std::move(restoredExpressions);
+        features_ = std::move(restoredFeatures);
+        pmiAnnotations_ = std::move(restoredPmi);
         regenerateAll(errorOut);
         return true;
     } catch (const std::exception& ex) {
@@ -3354,17 +3431,17 @@ bool PartDocument::loadFromUgnxFile(const std::string& path, std::string* errorO
 }
 
 void PartDocument::pushUndoMark(const std::string& operationName, UndoVisibility vis) {
-    undo_.setMark(vis, operationName, serializeToJsonString());
+    undo_.setMark(vis, operationName, serializeForUndoMark());
 }
 
 bool PartDocument::performUndo() {
-    auto state = undo_.undo(serializeToJsonString());
+    auto state = undo_.undo(serializeForUndoMark());
     if (!state) return false;
     return deserializeFromJsonString(*state, nullptr);
 }
 
 bool PartDocument::performRedo() {
-    auto state = undo_.redo(serializeToJsonString());
+    auto state = undo_.redo(serializeForUndoMark());
     if (!state) return false;
     return deserializeFromJsonString(*state, nullptr);
 }

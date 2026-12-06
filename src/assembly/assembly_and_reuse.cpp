@@ -110,6 +110,14 @@ struct ComponentPath {
     }
 };
 
+bool canAddChild(const AssemblyDocument& doc, SafeTag parentTag) {
+    if (!parentTag) return true;
+    const auto* parent = doc.findComponent(parentTag);
+    if (!parent || !parent->isSubAssemblyNode) return false;
+    const ComponentPath path(doc,*parent);
+    return path.valid && path.size < path.nodes.size();
+}
+
 bool availablePart(const AssemblyDocument& doc, const AssemblyComponent* comp) {
     if (!comp || !comp->part || comp->isSubAssemblyNode) return false;
     const ComponentPath path(doc, *comp);
@@ -762,9 +770,12 @@ SafeTag AssemblyDocument::addComponent(
     std::shared_ptr<PartDocument> part,
     const std::string& instanceName,
     const RigidTransform& initialXf) {
-    if (!part) {
-        return kNullTag;
-    }
+    return addComponentUnder(kNullTag,std::move(part),instanceName,initialXf);
+}
+
+SafeTag AssemblyDocument::addComponentUnder(SafeTag parentTag, std::shared_ptr<PartDocument> part,
+        const std::string& instanceName, const RigidTransform& localXf) {
+    if (!part || !canAddChild(*this,parentTag)) return kNullTag;
     const SafeTag tag = nextTag_++;
 
     std::string finalName = instanceName;
@@ -784,7 +795,8 @@ SafeTag AssemblyDocument::addComponent(
     comp.instanceName = std::move(finalName);
     comp.part = std::move(part);
     comp.isStandardFastenerOrShaft = isStandardOccurrence(comp.instanceName, *comp.part);
-    comp.transform = orthonormalizeTransform(initialXf);
+    comp.transform = orthonormalizeTransform(localXf);
+    comp.parentComponentTag = parentTag;
     components_.push_back(std::move(comp));
     return tag;
 }
@@ -843,12 +855,7 @@ const AssemblyComponent* AssemblyDocument::findComponent(SafeTag instanceTag) co
 }
 
 SafeTag AssemblyDocument::createSubAssemblyNode(const std::string& name, SafeTag parentTag) {
-    if (parentTag) {
-        const auto* parent = findComponent(parentTag);
-        if (!parent || !parent->isSubAssemblyNode) return kNullTag;
-        const ComponentPath path(*this, *parent);
-        if (!path.valid || path.size == path.nodes.size()) return kNullTag;
-    }
+    if (!canAddChild(*this,parentTag)) return kNullTag;
     AssemblyComponent node;
     node.instanceTag = nextTag_++;
     node.instanceName = name.empty() ? "子装配" : name;

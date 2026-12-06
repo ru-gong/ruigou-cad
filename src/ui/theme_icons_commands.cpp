@@ -648,7 +648,81 @@ void drawUiGlyph(QPainter& p, CadIconId id, bool dark) {
     p.setPen(stroke);
     p.setBrush(Qt::NoBrush);
     const auto line = [&p](QPolygonF points) { p.drawPolyline(points); };
+    const auto path = [&p](QPolygonF points) {
+        QPainterPath shape(points.first());
+        for (int i = 1; i < points.size(); ++i) shape.lineTo(points[i]);
+        p.drawPath(shape);
+    };
     switch (id) {
+    case I::VcInferred:
+        p.setBrush(ink);
+        path({{7,1.5},{8.5,6},{13,7.5},{8.5,9},{7,14},{5.5,9},{1,7.5},{5.5,6},{7,1.5}});
+        p.setBrush(Qt::NoBrush);
+        path({{10,17},{17,10},{13,10}});
+        path({{17,10},{17,14}});
+        break;
+    case I::VcTwoPoints:
+        path({{3,16},{16,3}});
+        path({{9,6},{13.5,5.5},{13,10}});
+        p.setBrush(ink);
+        p.drawEllipse(QPointF(3,16),1.8,1.8);
+        p.drawEllipse(QPointF(16.5,2.5),1.5,1.5);
+        break;
+    case I::VcPointFace:
+    case I::VcFaceNormal:
+        p.setBrush(pal.accentSubtle);
+        path({{2,15},{7,10.5},{18,12.5},{13,17.5},{2,15}});
+        p.setBrush(Qt::NoBrush);
+        path({{10,13.5},{10,3}});
+        path({{7,6},{10,3},{13,6}});
+        if (id == I::VcPointFace) {
+            p.setBrush(ink);
+            p.drawEllipse(QPointF(4,5),1.7,1.7);
+        } else {
+            path({{5,13},{15,15}});
+        }
+        break;
+    case I::VcEdgeAxis: {
+        QPainterPath edge({2,16});
+        edge.cubicTo(4,5,10,15,17,7);
+        p.drawPath(edge);
+        p.setPen(QPen(pal.accentText,1.5,Qt::DashLine));
+        path({{8,18},{8,2}});
+        p.setPen(stroke);
+        path({{5,5},{8,2},{11,5}});
+        break;
+    }
+    case I::VcCoordAxis:
+        p.setPen(QPen(pal.error,1.6));
+        path({{8,12},{17,15},{15,12}});
+        p.setPen(QPen(pal.success,1.6));
+        path({{8,12},{2,17},{5,17}});
+        p.setPen(QPen(pal.slot2,1.6));
+        path({{8,12},{8,2},{10,5}});
+        break;
+    case I::VcComponents:
+        path({{4,3},{2,3},{2,17},{4,17}});
+        path({{16,3},{18,3},{18,17},{16,17}});
+        path({{6,13},{6,9}});
+        path({{10,13},{10,6}});
+        path({{14,13},{14,8}});
+        break;
+    case I::VcReverse:
+        path({{2,6},{17,6},{13,2.5}});
+        path({{18,14},{3,14},{7,17.5}});
+        break;
+    case I::UiPin:
+        p.setBrush(pal.accentSubtle);
+        path({{12,2},{18,8},{16,9},{14,8},{11,12},{11,15},{5,9},{8,9},{12,5},{11,4},{12,2}});
+        path({{8,12},{2,18}});
+        break;
+    case I::UiCopy: {
+        QPainterPath sheets;
+        sheets.moveTo(5,13); sheets.lineTo(2,13); sheets.lineTo(2,2); sheets.lineTo(12,2); sheets.lineTo(12,4);
+        sheets.addRoundedRect(QRectF(6,6,11,12),1,1);
+        p.drawPath(sheets);
+        break;
+    }
     case I::UiHome:
         line({{2,9}, {10,2}, {18,9}});
         line({{4,8}, {4,17}, {8,17}, {8,12}, {12,12}, {12,17}, {16,17}, {16,8}});
@@ -2111,7 +2185,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     default:
-        if (id >= CadIconId::UiHome && id <= CadIconId::UiStepDone) {
+        if (id >= CadIconId::UiHome && id <= CadIconId::UiCopy) {
             drawUiGlyph(p, id, darkTheme);
             break;
         }

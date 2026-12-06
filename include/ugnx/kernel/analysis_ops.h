@@ -127,12 +127,134 @@ struct MinimumRadiusReport {
     std::string summaryZh;
 };
 
+enum class UgVectorMethod {
+    Inferred, TwoPoints, PointAndSurface, FaceNormal, CurveOrAxis, PrincipalAxis, ByCoefficients
+};
+
+struct ResolvedEntityInput {
+    const BrepBody* body = nullptr;
+    const RenderMesh* mesh = nullptr;
+    TopoRef ref; // exactPickPoint is in world coordinates; pickUV belongs to the prototype face.
+    RigidTransform worldXf = RigidTransform::identity();
+    std::string displayName;
+    bool isDatumPlane = false;
+    CoordinateSystem datumFrame = CoordinateSystem::worldXY(); // World frame of the datum.
+};
+
+struct UgVectorSpec {
+    UgVectorMethod method = UgVectorMethod::Inferred;
+    int principalAxisIndex = 4;
+    bool useWcsAxes = true;
+    Vec3 customIJK{0, 0, 1};
+    bool reversed = false;
+    std::optional<ResolvedEntityInput> primaryRef;
+    std::optional<ResolvedEntityInput> secondaryRef;
+};
+
+struct ResolvedVector3D {
+    bool valid = false;
+    Vec3 unitDir{0, 0, 1};
+    Vec3 anchorWorld{};
+    std::string summaryZh;
+};
+
+enum class DistanceMeasureSubtype { Minimum, Maximum, Projected, Perpendicular, CenterAxis, RadialLength };
+
+struct ExtendedDistanceResult {
+    DistanceMeasureSubtype subtype = DistanceMeasureSubtype::Minimum;
+    double primaryValueMm = 0, minDistanceMm = 0, maxDistanceMm = 0;
+    double projectedDistanceMm = 0, signedProjectedMm = 0;
+    bool hasProjection = false;
+    Vec3 projectionDir{0, 0, 1};
+    Vec3 pointA{}, pointB{}, projectedFootB{}, deltaAbs{}, deltaWcs{};
+    bool hasAxisOrCenterDistance = false;
+    double centerOrAxisDistanceMm = 0;
+    Vec3 centerA{}, centerB{};
+    bool hasRadiusOrLength = false;
+    double radiusMm = 0, diameterMm = 0, curveOrPerimeterMm = 0, angleDeg = 0;
+    std::string primaryLabelZh, relationSummaryZh;
+};
+
+enum class AngleMeasureMethod { TwoVectors, ThreePoints, TwoObjects };
+
+struct AngleMeasureResult {
+    double primaryAngleDeg = 0, innerAngleDeg = 0, supplementaryAngleDeg = 0, reflexAngleDeg = 0;
+    bool hasProjectedAngle = false;
+    double projectedAngleDeg = 0;
+    Vec3 vertexWorld{}, dir1Unit{1, 0, 0}, dir2Unit{0, 1, 0}, anchor1World{}, anchor2World{};
+    std::string summaryZh;
+};
+
+struct MultiBodyMeasureResult {
+    int solidCount = 0, sheetCount = 0;
+    bool isApproximateMesh = false;
+    double volumeMm3 = 0, surfaceAreaMm2 = 0, densityKgPerM3 = 7850, massKg = 0, massGrams = 0;
+    Vec3 centerOfGravityWorld{};
+    BoundingBox3D worldBounds;
+    std::array<double, 9> inertiaTensorKgMm2{};
+    std::array<double, 3> principalMomentsKgMm2{};
+    std::string summaryZh;
+};
+
+struct MultiFaceMeasureResult {
+    int faceCount = 0;
+    double totalAreaMm2 = 0, totalPerimeterMm = 0;
+    AnalyticSurfaceKind primaryKind = AnalyticSurfaceKind::Other;
+    std::string surfaceTypeZh;
+    double analyticRadiusMm = 0, semiAngleDeg = 0;
+    Vec3 samplePointWorld{}, normalWorld{0, 0, 1};
+    double draftAngleDeg = 0;
+    bool hasLocalCurvature = false;
+    double minCurvatureRadiusMm = 0, maxCurvatureRadiusMm = 0, gaussianCurvature = 0, meanCurvature = 0;
+};
+
+struct MultiCurveMeasureResult {
+    int edgeCount = 0;
+    double totalLengthMm = 0;
+    AnalyticCurveKind primaryKind = AnalyticCurveKind::Other;
+    std::string curveTypeZh;
+    bool hasRadius = false;
+    double radiusMm = 0, diameterMm = 0;
+    Vec3 centerWorld{}, startWorld{}, endWorld{};
+    double chordLengthMm = 0, minCurvatureRadiusMm = 0;
+};
+
+struct PointExtremeMeasureResult {
+    bool isExtremeMode = false;
+    Vec3 pointAbs{}, pointWcs{}, directionWorld{1, 0, 0}, minExtremeWorld{}, maxExtremeWorld{};
+    double minProjMm = 0, maxProjMm = 0, spanAlongDirMm = 0;
+    std::string summaryZh;
+};
+
 class AnalysisOps {
 public:
     // Exact BRepGProp volume, area, COG, inertia tensor & mass from EngineeringMaterial density
     static MassProperties computeMassProperties(
         const BrepBody& body,
         const EngineeringMaterial& material = MaterialLibrary::defaultMaterial());
+
+    [[nodiscard]] static bool hasCachedMassProperties(const BrepBody& body) noexcept;
+    static MassProperties computeFastMassProperties(const BrepBody& body, const RenderMesh& mesh,
+        const EngineeringMaterial& material = MaterialLibrary::defaultMaterial(), bool* isApproximateOut = nullptr);
+
+    static ResolvedVector3D resolveVector(const UgVectorSpec& spec,
+        const CoordinateSystem& wcs = CoordinateSystem::worldXY());
+    static Result<ExtendedDistanceResult> measureDistanceExtended(const ResolvedEntityInput& inputA,
+        const std::optional<ResolvedEntityInput>& inputB, DistanceMeasureSubtype subtype,
+        const std::optional<ResolvedVector3D>& projectionVec = std::nullopt,
+        const CoordinateSystem& wcs = CoordinateSystem::worldXY());
+    static Result<AngleMeasureResult> measureAngleExtended(AngleMeasureMethod method,
+        const std::optional<ResolvedVector3D>& vec1, const std::optional<ResolvedVector3D>& vec2,
+        const std::vector<ResolvedEntityInput>& pickedEntities, int quadrantMode = 0,
+        const std::optional<Vec3>& projectionPlaneNormal = std::nullopt);
+    static Result<MultiBodyMeasureResult> measureBodies(const std::vector<ResolvedEntityInput>& bodies,
+        double densityKgPerM3, bool allowFastMeshApproximation = true);
+    static Result<MultiFaceMeasureResult> measureFaces(const std::vector<ResolvedEntityInput>& faces,
+        const Vec3& pullDirectionWorld = {0, 0, 1});
+    static Result<MultiCurveMeasureResult> measureCurves(const std::vector<ResolvedEntityInput>& edges);
+    static Result<PointExtremeMeasureResult> measurePointOrExtremes(bool extremeMode,
+        const std::vector<ResolvedEntityInput>& targets, const ResolvedVector3D& extremeDir,
+        const CoordinateSystem& wcs = CoordinateSystem::worldXY());
 
     // Exact BRepExtrema_DistShapeShape minimum distance between bodies or subshapes
     static Result<DistanceMeasurement> measureDistance(

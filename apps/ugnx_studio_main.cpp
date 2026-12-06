@@ -1,6 +1,21 @@
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/command_finder.h"
 #include "ugnx/ui/ribbon_bar.h"
+#include "ugnx/ui/measure_controller.h"
+#include "ugnx/ui/ui_design_tokens.h"
+
+#include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <STEPCAFControl_Writer.hxx>
+#include <Quantity_Color.hxx>
+#include <TDataStd_Name.hxx>
+#include <XCAFApp_Application.hxx>
+#include <XCAFDoc_ColorTool.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+#include <QTemporaryDir>
+#include <QStandardPaths>
+#include <filesystem>
+#include <numbers>
 
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
@@ -35,11 +50,15 @@ void trigger(MainWindow& win, const QString& command) {
     require(win.executeCommandHandled(command), "Unhandled capture command: " + command.toStdString());
 }
 
-void saveWindow(MainWindow& win, const QDir& dir, const QString& filename, const QString& panel = {}) {
-    // Let deferred panel previews, splitter layout and the GL backing store settle.
+void settleCapture(int ms) {
     QEventLoop loop;
-    QTimer::singleShot(150, &loop, &QEventLoop::quit);
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
     loop.exec(QEventLoop::ExcludeUserInputEvents);
+}
+
+void saveWindow(MainWindow& win, const QDir& dir, const QString& filename, const QString& panel = {}, int settleMs = 150) {
+    // Let deferred panel previews, splitter layout and the GL backing store settle.
+    if (settleMs > 0) settleCapture(settleMs);
     if (!panel.isEmpty()) {
         require(win.blockUiPanel()->isVisible() && win.blockUiPanel()->activeCommandId() == panel,
                 "Expected visible " + panel.toStdString() + " for " + filename.toStdString());
@@ -382,6 +401,426 @@ void captureV4Suite(MainWindow& win, const QDir& dir) {
     saveWindow(win, dir, "v4_08_gbt_drafting_hole_callout_weld.png");
 }
 
+constexpr auto measureCommand = "UG_ANALYZE_MEASURE";
+const QString housingPath = QStringLiteral("C:/Users/rea/Desktop/外壳图纸/外壳评估.stp");
+
+void openCaptureDocument(MainWindow& win, const QString& path, AppWorkbench workbench) {
+    const int tabs = win.documentTabCount();
+    win.openDocumentPath(path, false);
+    require(win.waitForPendingImport(120000) && win.documentTabCount() == tabs + 1 &&
+            win.currentWorkbench() == workbench, "Could not open " + path.toStdString());
+    win.viewport3D()->clearImportProgressState();
+}
+
+void setCaptureRefs(BlockUiDialogPanel* panel, const QString& key, const std::vector<TopoRef>& refs) {
+    for (auto* collector : panel->findChildren<SelectionCollectorWidget*>()) {
+        if (collector->slotKey() == key) {
+            collector->setSelectedRefs(refs);
+            return;
+        }
+    }
+    throw std::runtime_error("Missing measurement collector " + key.toStdString());
+}
+
+TopoRef captureBodyRef(const SceneBodyObject& body) {
+    TopoRef ref;
+    ref.kind = SubshapeKind::Solid;
+    ref.sceneBodyTag = body.bodyTag;
+    ref.bodyFeatureTag = body.ownerFeatureTag;
+    ref.sourceShapeRevision = body.brep.shapeRevisionId();
+    return ref;
+}
+
+TopoRef capturePoint(Vec3 p) {
+    TopoRef ref;
+    ref.kind = SubshapeKind::Vertex;
+    ref.hasExactPickPoint = true;
+    ref.exactPickPoint = p;
+    return ref;
+}
+
+BrepBody checkedBody(Result<BrepBody> result) {
+    require(result.ok(), result.message);
+    return std::move(*result.value);
+}
+
+void addCaptureBody(PartDocument& part, const std::string& name, BrepBody shape) {
+    FeatureRecord record;
+    record.kind = FeatureKind::ImportedBody;
+    record.name = name;
+    record.importedSourceBody = std::move(shape);
+    part.addFeature(std::move(record), false);
+}
+
+BrepBody mountingPlate() {
+    auto block = checkedBody(ModelingOps::makeBlock({-48,-30,0},96,60,12));
+    HoleParams holes;
+    holes.centers = {{-38,-20,12},{38,-20,12},{-38,20,12},{38,20,12}};
+    holes.type = HoleType::Counterbore;
+    holes.diameterMm = 7;
+    holes.cboreDiameterMm = 12;
+    holes.cboreDepthMm = 4;
+    holes.throughAll = true;
+    return checkedBody(ModelingOps::makeHoles(block, holes));
+}
+
+void createBearingFixture(MainWindow& win) {
+    win.createNewPartTab("Bearing_Support");
+    auto& part = win.partDoc();
+    addCaptureBody(part, "安装底板", mountingPlate());
+    CoordinateSystem axis = CoordinateSystem::worldXY();
+    axis.origin = {14,3,12};
+    auto flange = checkedBody(ModelingOps::makeCylinder(axis,40,6));
+    axis.origin.z += 6;
+    auto boss = checkedBody(ModelingOps::makeCylinder(axis,30,22));
+    auto collar = checkedBody(ModelingOps::booleanOp(flange,boss,BooleanMode::Unite));
+    axis.origin.z = 11;
+    auto bore = checkedBody(ModelingOps::makeCylinder(axis,16,31));
+    addCaptureBody(part, "轴承座", checkedBody(ModelingOps::booleanOp(collar,bore,BooleanMode::Subtract)));
+    regenerate(part);
+    require(part.activeBodies().size() == 2, "Bearing support requires two solids");
+    for (const auto& body : part.activeBodies()) {
+        auto props = part.layers().objectProps(body.bodyTag);
+        props.hasCustomColor = true;
+        props.color = body.name == "安装底板" ? ColorRgba::fromRgb8(134,160,178) : ColorRgba::fromRgb8(78,153,163);
+        part.layers().setObjectProps(body.bodyTag,props);
+    }
+    win.refreshAllNavigatorsAndViewport(true);
+}
+
+void fitCaptureView(MainWindow& win) {
+    auto* view = win.viewport3D();
+    view->setIsometricView();
+    view->setWcsVisible(false);
+    view->setDatumDisplayVisible(false);
+    view->fitViewToScene();
+}
+
+TopoRef pickCurvedFace(const PartDocument& part, Vec3 towardsEye) {
+    // Aim through a front-facing triangle in the isometric view. Test every body for occlusion.
+    struct Candidate { Vec3 center; double area; };
+    std::vector<Candidate> candidates;
+    double reach = 1;
+    for (const auto& body : part.activeBodies()) {
+        if (!part.layers().isObjectVisible(body.bodyTag)) continue;
+        const auto& mesh = body.mesh;
+        reach = std::max(reach, mesh.bounds.diagonal()*2);
+        for (int i=1; i<=body.brep.faceCount(); ++i) {
+            const auto kind = body.brep.inspectFaceFast(i).kind;
+            if (kind != AnalyticSurfaceKind::Revolution && kind != AnalyticSurfaceKind::BSpline) continue;
+            const auto& range = mesh.faceRanges.at(i);
+            Candidate best{};
+            for (unsigned j=0; j+2<range.indexCount; j+=3) {
+                auto vertex = [&](unsigned k) {
+                    const auto& v = mesh.vertices.at(mesh.indices.at(range.firstIndex+j+k));
+                    return Vec3{v.px,v.py,v.pz};
+                };
+                const auto a=vertex(0), b=vertex(1), c=vertex(2);
+                const double area=(b-a).cross(c-a).dot(towardsEye);
+                if (area > best.area) best={(a+b+c)/3, area};
+            }
+            if (best.area > 1e-10) candidates.push_back(best);
+        }
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.area>b.area; });
+    for (const auto& candidate : candidates) {
+        const Ray3D ray{candidate.center+towardsEye*reach,-towardsEye};
+        PickHit closest;
+        const SceneBodyObject* body=nullptr;
+        for (const auto& b : part.activeBodies()) {
+            if (!part.layers().isObjectVisible(b.bodyTag)) continue;
+            for (const auto& hit : Tessellator::pickBody(b.bodyTag,b.name,b.brep,b.mesh,ray,.001,true,false,false)) {
+                if (hit.kind==SubshapeKind::Face && hit.distanceAlongRay<closest.distanceAlongRay) {
+                    closest=hit;
+                    body=&b;
+                }
+            }
+        }
+        if (!body || !closest.hasHitUV) continue;
+        const auto kind=body->brep.inspectFaceFast(closest.subshapeIndex).kind;
+        if (kind!=AnalyticSurfaceKind::Revolution && kind!=AnalyticSurfaceKind::BSpline) continue;
+        const auto sample=body->brep.sampleFaceAtPoint(closest.subshapeIndex,closest.hitPoint,closest.hitUV);
+        if (!sample.valid || !sample.hasCurvature || std::abs(sample.minCurvatureRadiusMm)<1e-9 ||
+            std::abs(sample.minCurvatureRadiusMm)>reach) continue;
+        auto ref=captureBodyRef(*body);
+        ref.kind=SubshapeKind::Face;
+        ref.surfKind=kind;
+        ref.transientIndex=closest.subshapeIndex;
+        ref.hasExactPickPoint=ref.hasPickUV=true;
+        ref.exactPickPoint=closest.hitPoint;
+        ref.pickUV=closest.hitUV;
+        ref.direction=closest.hitNormal;
+        return ref;
+    }
+    throw std::runtime_error("No visible curved face with a UV-resolved pick");
+}
+
+void captureCurvature(MainWindow& win, const QDir& dir) {
+    if (QFileInfo::exists(housingPath)) {
+        openCaptureDocument(win, housingPath, AppWorkbench::Modeling);
+    } else {
+        win.createNewPartTab("NURBS_Housing");
+        auto cone = checkedBody(ModelingOps::makeCone(CoordinateSystem::worldXY(),64,42,28));
+        BRepBuilderAPI_NurbsConvert nurbs(cone.shape(),true);
+        addCaptureBody(win.partDoc(), "NURBS 壳体", BrepBody(nurbs.Shape()));
+        regenerate(win.partDoc());
+        win.refreshAllNavigatorsAndViewport(true);
+    }
+    // Look into the housing from beneath. Hide its construction quilt in this view.
+    for (const auto& body : win.partDoc().activeBodies()) {
+        if (!body.isSheet) continue;
+        auto props = win.partDoc().layers().objectProps(body.bodyTag);
+        props.hidden = true;
+        win.partDoc().layers().setObjectProps(body.bodyTag,props);
+    }
+    win.refreshAllNavigatorsAndViewport(true);
+    trigger(win, measureCommand);
+    win.measureController()->switchMode(MeasureMode::Face);
+    const auto towardsEye=Vec3{1,-1,-1}.normalized();
+    win.viewport3D()->setStandardView(-towardsEye,{0,0,1});
+    win.viewport3D()->fitViewToScene();
+    auto* panel=win.blockUiPanel();
+    panel->setFixedWidth(390);
+    panel->activateCollector("face.faces");
+    win.viewport3D()->entityPicked(pickCurvedFace(win.partDoc(),towardsEye), false);
+    // The navigator upgrades its estimates asynchronously. Capture its settled values too.
+    auto* details=win.findChild<QTableWidget*>("UgMassDetails");
+    require(details && details->item(4,1),"Missing housing mass details");
+    QElapsedTimer massWait;
+    massWait.start();
+    while (details->item(4,1)->text().startsWith("≈") && massWait.elapsed()<120000) settleCapture(50);
+    require(!details->item(4,1)->text().startsWith("≈"),"Housing mass integration did not finish");
+    settleCapture(ds::motion::flashMs);
+    const auto& overlay=win.measureController()->currentOverlay();
+    for (const auto* name : {"Rmin","Rmax"})
+        require(std::any_of(overlay.labels.begin(),overlay.labels.end(),[&](const auto& l){return l.main.startsWith(name);}),
+                "Missing housing curvature readout");
+    require(overlay.active && !overlay.arrows.empty() && !overlay.markers.empty(), "Missing face normal or pick marker");
+    saveWindow(win,dir,"v42_01_housing_step_face_curvature.png",measureCommand);
+    panel->cancelRequested();
+}
+
+void captureDistanceAndAngle(MainWindow& win, const QDir& dir) {
+    createBearingFixture(win);
+    trigger(win,measureCommand);
+    auto* controller=win.measureController();
+    auto* panel=win.blockUiPanel();
+    controller->switchMode(MeasureMode::Distance);
+    panel->setEnumIndex("dist.method",2);
+    auto* projection=panel->vectorConstructor("dist.projVec");
+    projection->setMethod(VectorMethod::CoordAxis);
+    setCaptureRefs(panel,"dist.obj1",{capturePoint({-48,-30,12})});
+    setCaptureRefs(panel,"dist.obj2",{capturePoint({22,-6,40})});
+    settleCapture(250);
+    projection->setExpanded(true);
+    panel->setGroupExpanded("g.dist.type",false);
+    panel->setGroupExpanded("g.dist.opts",false);
+    fitCaptureView(win);
+    const auto& distance=controller->currentOverlay();
+    require(projection->result().valid && std::abs(distance.primaryValueMm-28)<1e-5 &&
+            !distance.arrows.empty() && !distance.markers.empty() && distance.markers.back().shape==MarkerShape::RightAngle,
+            "Projected distance construction is incomplete");
+    saveWindow(win,dir,"v42_02_measure_projected_distance_vc.png",measureCommand);
+    panel->setGroupExpanded("g.dist.type",true);
+    panel->cancelRequested();
+
+    trigger(win,"UG_UI_THEME_TOGGLE");
+    trigger(win,measureCommand);
+    controller->switchMode(MeasureMode::Angle);
+    panel->setEnumIndex("ang.method",0);
+    auto* first=panel->vectorConstructor("ang.v1");
+    auto* second=panel->vectorConstructor("ang.v2");
+    first->setMethod(VectorMethod::TwoPoints);
+    const Vec3 origin{38,-6,12};
+    setCaptureRefs(panel,"ang.v1.p1",{capturePoint({38,-6,0})});
+    setCaptureRefs(panel,"ang.v1.p2",{capturePoint(origin)});
+    second->setMethod(VectorMethod::TwoPoints);
+    second->setExpanded(true);
+    setCaptureRefs(panel,"ang.v2.p1",{capturePoint(origin)});
+    setCaptureRefs(panel,"ang.v2.p2",{capturePoint({10,-6,40})});
+    settleCapture(250);
+    second->setExpanded(true);
+    panel->setGroupExpanded("g.ang.opts",false);
+    // Look nearly normal to the vectors' XZ plane so the sector retains its opening.
+    win.viewport3D()->setStandardView(Vec3{-.18,1,-.28}.normalized(),{0,0,1});
+    win.viewport3D()->fitViewToScene();
+    const auto& angle=controller->currentOverlay();
+    require(!first->isExpanded() && first->result().valid && second->result().valid &&
+            std::abs(angle.primaryValueMm-45)<1e-5 && angle.arrows.size()>=2 && !angle.arcs.empty(),
+            "Angle fixture did not resolve two vectors at 45 degrees");
+    saveWindow(win,dir,"v42_03_measure_angle_two_vectors_vc.png",measureCommand);
+    panel->cancelRequested();
+    trigger(win,"UG_UI_THEME_TOGGLE");
+    fitCaptureView(win);
+}
+
+void capturePinnedBody(MainWindow& win, const QDir& dir) {
+    trigger(win,measureCommand);
+    auto* controller=win.measureController();
+    auto* panel=win.blockUiPanel();
+    controller->switchMode(MeasureMode::Distance);
+    panel->setEnumIndex("dist.method",0);
+    panel->findChild<QCheckBox*>("dist.showDelta")->setChecked(false);
+    auto pinSpan=[&](Vec3 a, Vec3 b) {
+        setCaptureRefs(panel,"dist.obj1",{capturePoint(a)});
+        setCaptureRefs(panel,"dist.obj2",{capturePoint(b)});
+        require(std::abs(controller->currentOverlay().primaryValueMm-(b-a).length())<1e-5,
+                "Pinned span is missing its distance");
+        controller->pinCurrentMeasurement();
+    };
+    pinSpan({-48,-30,0},{-48,-30,12});
+    pinSpan({14,-12,40},{14,18,40});
+    controller->switchMode(MeasureMode::Body);
+    std::vector<TopoRef> refs;
+    for (const auto& body : win.partDoc().activeBodies()) refs.push_back(captureBodyRef(body));
+    setCaptureRefs(panel,"body.bodies",refs);
+    panel->setEnumIndex("body.densitySrc",1);
+    panel->setEnumIndex("body.densityPreset",3);
+    panel->setGroupExpanded("g.body.acc",false);
+    panel->setGroupExpanded("g.body.disp",false);
+    settleCapture(300);
+    const auto& pins=win.viewport3D()->pinnedMeasurements();
+    const auto& body=controller->currentOverlay();
+    require(pins.size()==2 && pins[0].pinTag=="M1" && pins[1].pinTag=="M2","Missing M1/M2 callouts");
+    require(body.active && !body.badgeText.startsWith("≈") && body.boxes.size()==1 &&
+            std::any_of(body.markers.begin(),body.markers.end(),[](const auto& m){return m.shape==MarkerShape::Cog;}),
+            "Body measurement is missing exact mass properties, COG or bounds");
+    saveWindow(win,dir,"v42_04_measure_body_cog_bbox_pinned.png",measureCommand);
+    panel->cancelRequested();
+    win.viewport3D()->clearPinnedMeasurements();
+}
+
+void writeTransmissionFixture(const QString& path) {
+    auto plate=mountingPlate();
+    auto shank=checkedBody(ModelingOps::makeCylinder(CoordinateSystem::worldXY(),7,16));
+    CoordinateSystem top=CoordinateSystem::worldXY();
+    top.origin.z=16;
+    std::vector<Vec2> hexagon;
+    for (int i=0;i<6;++i) {
+        const double theta=i*std::numbers::pi/3;
+        hexagon.push_back({7*std::cos(theta),7*std::sin(theta)});
+    }
+    auto profile=checkedBody(ModelingOps::makePlanarProfileFace(top,{hexagon}));
+    ExtrudeParams extrude;
+    extrude.endDistanceMm=5;
+    auto head=checkedBody(ModelingOps::extrude(profile,extrude));
+    auto bolt=checkedBody(ModelingOps::booleanOp(shank,head,BooleanMode::Unite));
+
+    auto app=XCAFApp_Application::GetApplication();
+    occ::handle<TDocStd_Document> doc;
+    app->NewDocument("MDTV-XCAF",doc);
+    auto close=qScopeGuard([&]{ app->Close(doc); });
+    auto shapes=XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    auto colors=XCAFDoc_DocumentTool::ColorTool(doc->Main());
+    const auto root=shapes->NewShape(), sub=shapes->NewShape();
+    const auto base=shapes->AddShape(plate.shape(),false), fastener=shapes->AddShape(bolt.shape(),false);
+    TDataStd_Name::Set(root,"Transmission_Fixture");
+    TDataStd_Name::Set(base,"BasePlate");
+    TDataStd_Name::Set(sub,"Fastener_Group");
+    TDataStd_Name::Set(fastener,"HexBolt");
+    colors->SetColor(base,Quantity_Color(.24,.49,.59,Quantity_TOC_RGB),XCAFDoc_ColorSurf);
+    colors->SetColor(fastener,Quantity_Color(.78,.59,.32,Quantity_TOC_RGB),XCAFDoc_ColorSurf);
+    TDataStd_Name::Set(shapes->AddComponent(root,base,TopLoc_Location()),"BasePlate");
+    TDataStd_Name::Set(shapes->AddComponent(root,sub,TopLoc_Location()),"Fastener_Group");
+    for (int i=0;i<4;++i) {
+        gp_Trsf xf;
+        xf.SetTranslation(gp_Vec(i&1?38:-38,i&2?20:-20,0));
+        const auto placed=shapes->AddComponent(sub,fastener,TopLoc_Location(xf));
+        TDataStd_Name::Set(placed,("HexBolt_"+std::to_string(i+1)).c_str());
+    }
+    shapes->UpdateAssemblies();
+    STEPCAFControl_Writer writer;
+    writer.SetColorMode(true);
+    writer.SetNameMode(true);
+    require(writer.Transfer(doc,STEPControl_AsIs) && writer.Write(path.toStdString().c_str())==IFSelect_RetDone,
+            "Could not write the temporary STEP assembly");
+}
+
+void captureAssemblyDistance(MainWindow& win, const QDir& dir) {
+    QTemporaryDir fixture;
+    require(fixture.isValid(),"Could not create temporary fixture directory");
+    const auto path=fixture.filePath("Transmission_Fixture.step");
+    writeTransmissionFixture(path);
+    openCaptureDocument(win,path,AppWorkbench::Assemblies);
+    auto* tree=win.findChild<QTreeWidget*>("UgAssemblyNavigator");
+    require(tree && tree->isVisible(),"Assembly navigator is hidden");
+    tree->expandAll();
+    tree->setColumnWidth(0,165);
+    std::vector<const AssemblyComponent*> bolts;
+    for (const auto& component : win.assyDoc().components())
+        if (component.part && component.part->partName()=="HexBolt") bolts.push_back(&component);
+    require(bolts.size()==4 && std::all_of(bolts.begin(),bolts.end(),[&](const auto* c) {
+        return c->part==bolts.front()->part && c->parentComponentTag==bolts.front()->parentComponentTag &&
+               c->parentComponentTag!=kNullTag;
+    }),"Assembly hierarchy did not preserve four shared bolt instances");
+    const auto& bolt=solid(*bolts.front()->part);
+    int face=1;
+    while (face<=bolt.brep.faceCount() && bolt.brep.inspectFaceFast(face).kind!=AnalyticSurfaceKind::Cylinder) ++face;
+    require(face<=bolt.brep.faceCount(),"Bolt shank is missing its cylindrical face");
+    auto a=faceRef(bolt,face), b=a;
+    a.componentInstanceTag=bolts[0]->instanceTag;
+    b.componentInstanceTag=bolts[1]->instanceTag;
+    trigger(win,measureCommand);
+    win.measureController()->switchMode(MeasureMode::Distance);
+    auto* panel=win.blockUiPanel();
+    panel->setEnumIndex("dist.method",3);
+    setCaptureRefs(panel,"dist.obj1",{a});
+    setCaptureRefs(panel,"dist.obj2",{b});
+    fitCaptureView(win);
+    require(std::abs(win.measureController()->currentOverlay().primaryValueMm-76)<1e-5,
+            "Distance did not resolve the bolt occurrences in assembly coordinates");
+    saveWindow(win,dir,"v42_05_step_assembly_open_tree.png",measureCommand);
+    panel->cancelRequested();
+}
+
+void captureImportProgress(MainWindow& win, const QDir& dir) {
+    require(QFileInfo::exists(housingPath), "Housing STEP is required for the live import capture");
+    auto* view=win.viewport3D();
+    auto* card=view->findChild<QWidget*>("NxImportProgressCard");
+    require(card!=nullptr, "Missing viewport import progress card");
+    win.openDocumentPathAsync(housingPath,true);
+    auto cleanup=qScopeGuard([&] { win.cancelPendingImport(); });
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (win.isImportInProgress() && elapsed.elapsed()<120000) {
+        const auto& state=view->importProgressState();
+        if (card->isVisible() && state.visible && !state.finished && !state.failed && !state.canceling &&
+            state.stageText.startsWith("网格细化 · ") && state.stageText.endsWith(" / 6,020 面") && state.percent>20) {
+            // Grab this GUI frame synchronously before the progress timer advances.
+            saveWindow(win,dir,"v42_06_async_step_import_progress.png",{},0);
+            return;
+        }
+        settleCapture(16);
+    }
+    throw std::runtime_error("Housing import did not expose the live mesh-refinement card");
+}
+
+void captureV42Suite(MainWindow& win, const QDir& dir) {
+    // Resolve existing ancestors (including junctions) before creating the output directory.
+    const auto canonical=[](const QString& path) {
+        return QDir::fromNativeSeparators(QString::fromStdWString(
+            std::filesystem::weakly_canonical(path.toStdWString()).wstring()));
+    };
+    const auto output=canonical(dir.absolutePath());
+    const auto customer=canonical(QFileInfo(housingPath).absolutePath());
+    require(output.compare(customer,Qt::CaseInsensitive)!=0 && !output.startsWith(customer+"/",Qt::CaseInsensitive),
+            "Choose a capture directory outside the read-only customer drawing folder");
+    require(QDir().mkpath(dir.absolutePath()),"Could not create the capture directory");
+    HorizonTheme::applyToApplication(*qApp,ThemeMode::HorizonLight);
+    win.setThemeMode(ThemeMode::HorizonLight);
+    win.viewport3D()->setOrthographicProjection(false);
+    win.viewport3D()->setDynamicSectionEnabled(false);
+    win.viewport3D()->setWcsFrame(CoordinateSystem::worldXY());
+    captureCurvature(win,dir);
+    captureDistanceAndAngle(win,dir);
+    capturePinnedBody(win,dir);
+    const int bearingTab=win.activeDocumentTabIndex();
+    captureAssemblyDistance(win,dir);
+    win.activateDocumentTab(bearingTab);
+    fitCaptureView(win);
+    captureImportProgress(win,dir);
+}
+
 void captureV41UxSuite(MainWindow& win, const QDir& dir) {
     require(QDir().mkpath(dir.absolutePath()), "Cannot create capture directory: " + dir.absolutePath().toStdString());
     const auto settle = [](int ms) {
@@ -497,6 +936,7 @@ int main(int argc, char* argv[]) {
     QString captureDir;
     QString v4Dir;
     QString v41Dir;
+    QString v42Dir;
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
         if (args[i] == "--capture-suite" && i + 1 < args.size()) {
@@ -513,12 +953,26 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             v41Dir = args[++i];
+        } else if (args[i] == "--capture-v42-suite") {
+            if (i + 1 == args.size() || args[i + 1].isEmpty() || args[i + 1].startsWith("--")) {
+                std::cerr << "Usage: --capture-v42-suite <dir>\n";
+                return 1;
+            }
+            v42Dir = args[++i];
         }
     }
 
+    std::optional<QTemporaryDir> captureSettings;
+    if (!v42Dir.isEmpty()) {
+        QStandardPaths::setTestModeEnabled(true);
+        captureSettings.emplace();
+        if (!captureSettings->isValid()) return 1;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, captureSettings->path());
+    }
     ugnx::ui::MainWindow win;
     win.resize(1600, 960);
-    if (!v4Dir.isEmpty()) win.setFixedSize(1600, 960);
+    if (!v4Dir.isEmpty() || !v42Dir.isEmpty()) win.setFixedSize(1600, 960);
     win.show();
 
     if (!v4Dir.isEmpty()) {
@@ -643,6 +1097,16 @@ int main(int argc, char* argv[]) {
                 app.exit(0);
             } catch (const std::exception& error) {
                 std::cerr << "v4.1 UX capture failed: " << error.what() << '\n';
+                app.exit(1);
+            }
+        });
+    } else if (!v42Dir.isEmpty()) {
+        QTimer::singleShot(450, &win, [&win, &app, v42Dir] {
+            try {
+                captureV42Suite(win, QDir(v42Dir));
+                app.exit(0);
+            } catch (const std::exception& error) {
+                std::cerr << "v4.2 capture failed: " << error.what() << '\n';
                 app.exit(1);
             }
         });

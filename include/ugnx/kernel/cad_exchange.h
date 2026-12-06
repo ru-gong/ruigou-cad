@@ -2,10 +2,15 @@
 
 #include "ugnx/core/types.h"
 #include "ugnx/kernel/brep_body.h"
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace ugnx {
+
+class AssemblyDocument;
+class PartDocument;
 
 struct ImportedStepItem {
     std::string name;
@@ -13,6 +18,14 @@ struct ImportedStepItem {
     ColorRgba color = ColorRgba::fromRgb8(176, 186, 198);
     bool hasColor = false;
     RigidTransform placement = RigidTransform::identity();
+    std::map<int, ColorRgba> faceColors{};
+};
+
+struct StepHierarchyImportResult {
+    bool isAssemblyStructure = false;
+    std::shared_ptr<AssemblyDocument> assembly;
+    std::vector<std::shared_ptr<PartDocument>> uniqueParts;
+    std::vector<ImportedStepItem> flatItems;
 };
 
 struct ImportedCurve2D {
@@ -44,6 +57,7 @@ class CadExchange {
 public:
     // Multi-body / XCAF color+name aware STEP import & export (TKXDESTEP / TKDESTEP)
     static Result<std::vector<ImportedStepItem>> importStep(const std::string& filePath);
+    static Result<StepHierarchyImportResult> importStepHierarchy(const std::string& filePath);
     static ErrorCode exportStep(
         const std::string& filePath,
         const std::vector<ImportedStepItem>& items,

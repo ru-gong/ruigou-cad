@@ -19,12 +19,17 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTreeWidget>
+#include <QThreadPool>
 #include <memory>
+#include <set>
 
 class QScrollArea;
+class QProgressBar;
 
 namespace ugnx::ui {
 
+class MeasureController;
+struct CadImportJob;
 class RibbonBar;
 class CommandFinderPopup;
 class ShortcutCheatSheet;
@@ -42,6 +47,14 @@ public:
     [[nodiscard]] Viewport3D* viewport3D() const noexcept { return viewport3D_; }
     [[nodiscard]] DraftingCanvas* draftingCanvas() const noexcept { return draftingCanvas_; }
     [[nodiscard]] BlockUiDialogPanel* blockUiPanel() const noexcept { return blockUiPanel_; }
+
+    void openDocumentPath(const QString& path, bool importIntoPart = false);
+    void openDocumentPathAsync(const QString& path, bool importIntoPart = false);
+    void cancelPendingImport();
+    bool waitForPendingImport(int timeoutMs = 60000);
+    [[nodiscard]] bool isImportInProgress() const noexcept;
+    [[nodiscard]] MeasureController* measureController() const noexcept { return measureController_.get(); }
+    void setThemeMode(ThemeMode mode);
 
     int documentTabCount() const noexcept;
     int activeDocumentTabIndex() const noexcept { return activeDocTabIndex_; }
@@ -79,6 +92,16 @@ private slots:
     void onCommandFinderReturnPressed();
 
 private:
+    friend class MeasureController;
+    std::shared_ptr<CadImportJob> createImportJob(const QString& path, bool importIntoPart);
+    void removeImportPlaceholder();
+    void syncImportCommandAvailability();
+    void finishImport(const std::shared_ptr<CadImportJob>& job, bool showProgress);
+    void requestExactMass(const BrepBody& body, SafeTag tag, const EngineeringMaterial& material);
+    void updateMassRows(const MassProperties& mp, bool approximate);
+    void updateBodyMassTooltip(QTreeWidgetItem* item);
+    void syncPinnedRevision();
+    ErrorCode regeneratePart(std::string* error = nullptr);
     void setupTopChromeAndRibbon();
     void setupClassicMenuBar();
     void updateMenuBarForWidth();
@@ -106,7 +129,6 @@ private:
     std::shared_ptr<PartDocument> chooseComponentFile();
     void updateEngineeringDiagnostic(const QString& command);
     bool restoreWorkspace(WorkspaceBundle bundle, std::string* errorOut);
-    void openDocumentPath(const QString& path, bool importIntoPart = false);
     void refreshGatewayFiles();
     void setDisplayStyle(RenderStyleMode mode);
     void editObjectDisplay();
@@ -206,6 +228,21 @@ private:
 
     // Task Dialog + Viewports
     BlockUiDialogPanel* blockUiPanel_ = nullptr;
+    BlockUiDialogPanel* featurePanel_ = nullptr;
+    BlockUiDialogPanel* measurePanel_ = nullptr;
+    bool measurePanelWarmed_ = false;
+    std::unique_ptr<MeasureController> measureController_;
+    std::shared_ptr<CadImportJob> pendingImport_;
+    std::vector<std::shared_ptr<CadImportJob>> retiredImports_;
+    QWidget* importPage_ = nullptr;
+    QLabel* importTitle_ = nullptr;
+    QLabel* importStage_ = nullptr;
+    QProgressBar* importProgress_ = nullptr;
+    QProgressBar* importStatus_ = nullptr;
+    QThreadPool recentFileWrites_;
+    QTimer* importTimer_ = nullptr;
+    std::set<std::pair<SafeTag, std::uint64_t>> massJobs_;
+    std::uint64_t primaryRevision_ = 0;
     Viewport3D* viewport3D_ = nullptr;
     DraftingCanvas* draftingCanvas_ = nullptr;
 
