@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ugnx/assembly/assembly_doc.h"
+#include "ugnx/core/workspace_archive.h"
 #include "ugnx/drafting/drawing_sheet.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/ui/block_ui_panel.h"
@@ -12,6 +12,8 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QMenuBar>
+#include <QTabBar>
 #include <QSlider>
 #include <QStackedWidget>
 #include <QTabWidget>
@@ -34,6 +36,17 @@ public:
     [[nodiscard]] Viewport3D* viewport3D() const noexcept { return viewport3D_; }
     [[nodiscard]] DraftingCanvas* draftingCanvas() const noexcept { return draftingCanvas_; }
     [[nodiscard]] BlockUiDialogPanel* blockUiPanel() const noexcept { return blockUiPanel_; }
+
+    int documentTabCount() const noexcept;
+    int activeDocumentTabIndex() const noexcept { return activeDocTabIndex_; }
+    void activateDocumentTab(int tabIndex);
+    int createNewPartTab(const std::string& partName = "");
+    int createNewAssemblyTab(const std::string& assyName = "");
+    int createNewDrawingTab(const std::string& sheetName = "");
+    void closeDocumentTab(int tabIndex);
+    bool saveWorkspaceToFile(const std::string& filePath, std::string* errorOut = nullptr);
+    bool loadWorkspaceFromFile(const std::string& filePath, std::string* errorOut = nullptr);
+    [[nodiscard]] QMenuBar* classicMenuBar() const noexcept;
 
     void switchWorkbench(AppWorkbench wb);
     [[nodiscard]] AppWorkbench currentWorkbench() const noexcept { return currentWorkbench_; }
@@ -61,6 +74,30 @@ private slots:
 
 private:
     void setupTopChromeAndRibbon();
+    void setupClassicMenuBar();
+    void setupDocumentTabBar();
+    int appendTab(WorkspaceDocumentTab tab);
+    int appendDrawingSheet(DrawingSheet sheet);
+    void leaveDocument();
+    void activateWorkPart(SafeTag tag);
+    void finishWorkPart();
+    SafeTag selectedComponentTag() const;
+    void configureAssemblyPanel(const QString& command, const std::vector<TopoRef>& selection);
+    bool applyAssemblyPanel(const QString& command);
+    std::shared_ptr<PartDocument> chooseComponentFile();
+    void updateEngineeringDiagnostic(const QString& command);
+    bool restoreWorkspace(WorkspaceBundle bundle, std::string* errorOut);
+    void openDocumentPath(const QString& path, bool importIntoPart = false);
+    void refreshGatewayFiles();
+    void setDisplayStyle(RenderStyleMode mode);
+    void editObjectDisplay();
+    void showHideByType();
+    void deleteSelection();
+    void showObjectReport(bool historyOnly);
+    void editPreferences(bool visualization);
+    void showTextReport(const QString& title, const QString& text);
+    void updateDrawingSheetsForPart();
+    void populateGearboxHousing();
     void setupSelectionBar();
     void setupCentralWorkspace();
     void setupGatewayWelcomePage();
@@ -70,6 +107,17 @@ private:
 
     void openBlockUiForCommand(const QString& commandId, SafeTag editFeatureTag = kNullTag);
     Result<BrepBody> evaluateCurrentBlockUiPreview(FeatureRecord* outRecord = nullptr);
+    void configureShapePanel(FeatureKind kind, const nlohmann::json& params, const std::vector<TopoRef>& refs);
+    QString readShapePanel(const PartDocument& inputs, FeatureRecord& feature, nlohmann::json& params);
+    void configureSheetMetalPanel(const QString& command, const SheetMetalPartModel& model,
+                                 const std::vector<TopoRef>& preSelection);
+    Result<BrepBody> evaluateSheetMetalPanel(const QString& command, FeatureRecord* outRecord);
+    void refreshSheetMetalFlatPattern(const FlatPatternResult& flat);
+    void configureModelingPanel(FeatureKind kind, const nlohmann::json& params,
+                                const std::vector<TopoRef>& existingRefs, const std::vector<TopoRef>& preSelection);
+    Result<BrepBody> evaluateModelingPanel(FeatureKind kind, FeatureRecord* outRecord,
+                                           std::optional<FeatureRecord>* inputFeature = nullptr);
+    bool applySketchPanel(const QString& command);
     void updateMeasurePanelAndOverlay();
     void openLayerManagerDialog();
     void openJournalMacroDialog();
@@ -83,8 +131,19 @@ private:
     Vec3 activeVectorDir_{0.0, 0.0, 1.0};
 
     std::shared_ptr<PartDocument> partDoc_;
-    std::unique_ptr<AssemblyDocument> assyDoc_;
+    std::shared_ptr<PartDocument> parentPartDoc_;
+    std::shared_ptr<AssemblyDocument> assyDoc_;
+    std::vector<std::shared_ptr<PartDocument>> openParts_;
+    std::vector<std::shared_ptr<AssemblyDocument>> openAssemblies_;
+    std::vector<WorkspaceDocumentTab> docTabs_;
+    int activeDocTabIndex_ = 0;
+    std::string currentWorkspacePath_;
+    QString lastRepeatableCommandId_;
+    UnitSystem defaultUnits_ = UnitSystem::MillimeterGramSecond;
+    bool defaultSection_ = false;
+    double gridSpacingMm_ = 0.0;
     std::vector<DrawingSheet> drawingSheets_;
+    DrawingSheet fallbackSheet_;
     int activeSheetIndex_ = 0;
     std::optional<FlatPatternResult> latestFlatPattern_;
 
@@ -92,6 +151,15 @@ private:
     QWidget* topChromeWidget_ = nullptr;
     QTabWidget* ribbonTabs_ = nullptr;
     QLineEdit* commandFinderEdit_ = nullptr;
+    QWidget* mdiBarWidget_ = nullptr;
+    QTabBar* docTabBar_ = nullptr;
+    QListWidget* recentFiles_ = nullptr;
+    QWidget* recoveryBanner_ = nullptr;
+    QComboBox* filterCombo_ = nullptr;
+    QComboBox* faceRuleCombo_ = nullptr;
+    QComboBox* chainCombo_ = nullptr;
+    QComboBox* styleCombo_ = nullptr;
+    QCheckBox* sectionCheck_ = nullptr;
     QWidget* selectionBar_ = nullptr;
     QStackedWidget* centralStack_ = nullptr; // 0 = Gateway Welcome, 1 = 3D Workspace, 2 = 2D Drafting Canvas
 
@@ -117,6 +185,11 @@ private:
     QLabel* dofOrInfoStatusLabel_ = nullptr;
     QLabel* coordsStatusLabel_ = nullptr;
 
+    std::unique_ptr<PartDocument> modelingEditInputs_;
+    SafeTag poleBodyTag_ = kNullTag;
+    int poleFaceIndex_ = 0;
+    SafeTag sheetPanelFeatureTag_ = kNullTag;
+    std::optional<SheetMetalPartModel> sheetPanelBaseline_;
     int previewUndoMark_ = 0;
 };
 

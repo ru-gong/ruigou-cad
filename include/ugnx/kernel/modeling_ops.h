@@ -33,6 +33,8 @@ struct ExtrudeParams {
     double thinWallInnerOffsetMm = 0.0;
     double thinWallOuterOffsetMm = 2.0;
     BooleanMode booleanMode = BooleanMode::None;
+    int untilFaceIndex = 0; // One-based face on the target
+    BrepBody untilCustomSurface;
 };
 
 struct RevolveParams {
@@ -105,7 +107,7 @@ struct DraftFaceParams {
 };
 
 struct PatternParams {
-    enum class Type { Linear, Circular } type = Type::Linear;
+    enum class Type { Linear, Circular, AlongCurve } type = Type::Linear;
     // Linear dir 1 & dir 2
     Vec3 dir1{1.0, 0.0, 0.0};
     int count1 = 3;
@@ -118,6 +120,47 @@ struct PatternParams {
     Vec3 axisDir{0.0, 0.0, 1.0};
     int circularCount = 6;
     double spanAngleDeg = 360.0;
+    BrepBody pathWireOrEdge;
+    int pathCount = 5;
+    bool alignToCurveTangent = true;
+};
+
+struct TextEmbossParams {
+    std::string text = "UG NX 4.0";
+    std::string fontFamily = "Microsoft YaHei UI";
+    double fontHeightMm = 12.0;
+    double thicknessOrDepthMm = 2.0;
+    bool bold = true;
+    bool italic = false;
+    CoordinateSystem placementFrame = CoordinateSystem::worldXY();
+    bool wrapOnCylinder = false;
+    CoordinateSystem cylinderAxisFrame = CoordinateSystem::worldXY();
+    double cylinderRadiusMm = 30.0;
+    BooleanMode booleanMode = BooleanMode::None;
+};
+
+enum class GrooveCrossSection { Rectangular, FullRadiusU, BallArc };
+
+struct ShaftGrooveParams {
+    GrooveCrossSection section = GrooveCrossSection::Rectangular;
+    CoordinateSystem cylinderAxisFrame = CoordinateSystem::worldXY();
+    double outerShaftDiaMm = 30.0;
+    double grooveBottomDiaMm = 26.0;
+    double grooveWidthMm = 3.0;
+    bool externalGroove = true;
+};
+
+enum class MachinedSlotKind { RectangularStraight, ObroundKeyway, TSlot, DovetailSlot };
+
+struct MachinedSlotParams {
+    MachinedSlotKind kind = MachinedSlotKind::ObroundKeyway;
+    CoordinateSystem placementFrame = CoordinateSystem::worldXY();
+    double lengthMm = 36.0;
+    double widthMm = 8.0;
+    double totalDepthMm = 5.0;
+    double bottomWidthMm = 14.0;
+    double headHeightMm = 2.5;
+    double dovetailAngleDeg = 60.0;
 };
 
 // Industrial B-Rep Solid & Feature Operations (backed by OCCT 8.0)
@@ -190,6 +233,23 @@ public:
     static Result<BrepBody> patternBody(const BrepBody& seedBody, const PatternParams& params, bool uniteInstances = false);
     static Result<BrepBody> mirrorBody(const BrepBody& sourceBody, const CoordinateSystem& mirrorPlane, bool uniteWithOriginal = false);
     static Result<BrepBody> scaleBodyUniform(const BrepBody& sourceBody, const Vec3& center, double scaleFactor);
+    // Includes the identity placement of the seed.
+    static std::vector<RigidTransform> computePatternTransforms(const PatternParams& params);
+    static Result<BrepBody> patternFeatureToolOnBody(const BrepBody& hostBody, const BrepBody& featureToolBody,
+        BooleanMode toolBooleanMode, const PatternParams& params);
+    static Result<BrepBody> mirrorFeatureToolOnBody(const BrepBody& hostBody, const BrepBody& featureToolBody,
+        BooleanMode toolBooleanMode, const CoordinateSystem& mirrorPlane);
+    static Result<BrepBody> make3DTextOrEmboss(const TextEmbossParams& params, const BrepBody* targetBody = nullptr);
+    static Result<BrepBody> makeShaftGroove(const BrepBody& targetBody, const ShaftGrooveParams& params);
+    static Result<BrepBody> makeMachinedSlot(const BrepBody& targetBody, const MachinedSlotParams& params);
+    static Result<BrepBody> trimBodyBySheet(const BrepBody& targetBody, const BrepBody& toolSheetOrPlane,
+        bool flipKeepSide = false);
+    static Result<BrepBody> divideFaces(const BrepBody& targetBody, const BrepBody& splittingWireOrPlane);
+    static Result<BrepBody> faceBlend(const BrepBody& targetBody, const std::vector<int>& faceSetA,
+        const std::vector<int>& faceSetB, double radiusMm);
+    static Result<BrepBody> scaleBodyAnisotropic(const BrepBody& sourceBody, const Vec3& center, const Vec3& scaleXYZ);
+    static Result<BrepBody> extractGeometry(const BrepBody& sourceBody, const std::vector<int>& faceIndices,
+        bool copyWholeBody = false);
 };
 
 } // namespace ugnx

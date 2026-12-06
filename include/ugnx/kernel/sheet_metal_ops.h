@@ -35,6 +35,35 @@ struct FlangeSpec {
     double hemLengthMm = 6.0;
     bool hasJog = false;
     double jogOffsetMm = 8.0;
+    int parentFlangeIndex = -1; // -1 attaches to the base tab, otherwise an earlier flange
+    int parentEdgeSlot = 0;     // 0 distal tip, 1 start-side edge, 2 end-side edge
+};
+
+struct SheetSketchedBendSpec {
+    Vec2 lineStartUV{-60.0, 0.0};
+    Vec2 lineEndUV{60.0, 0.0};
+    double bendAngleDeg = 45.0;
+    bool bendPositiveSide = true; // Move the left side of the directed sketch line
+};
+
+struct ClosedCornerSpec {
+    int flangeIndexA = 0;
+    int flangeIndexB = 1;
+    double gapMm = 0.5;
+    bool overlapType = false;
+};
+
+struct BendSequenceStep {
+    int stepNumber = 1;
+    std::string bendId;
+    int generationDepth = 1;
+    double bendAngleDeg = 90.0;
+    double innerRadiusMm = 1.5;
+    double kFactor = 0.44;
+    double bendAllowanceMm = 0.0;
+    double bendDeductionMm = 0.0;
+    double bendLengthMm = 0.0;
+    std::string directionLabel;
 };
 
 struct SheetCutoutSpec {
@@ -80,6 +109,9 @@ struct SheetMetalPartModel {
     std::vector<SheetBeadOrDimpleSpec> formedFeatures;
     double breakCornerRadiusMm = 0.0;
     bool currentlyUnbent = false;
+    std::vector<SheetSketchedBendSpec> sketchedBends;
+    std::vector<ClosedCornerSpec> closedCorners;
+    int activeBendReplayStep = -1; // Number of completed manufacturing steps, -1 for all
 };
 
 class SheetMetalOps {
@@ -114,6 +146,30 @@ public:
         double hemLengthMm = 6.0);
 
     static Vec2 projectWorldPickToSheetUV(const SheetMetalPartModel& model, const Vec3& worldPt);
+
+    // Offset a parallel runout with two opposing bends on the selected edge.
+    static Result<int> addJogOnPickedEdge(
+        SheetMetalPartModel& model, const BrepBody& currentBody, int pickedEdgeIndex,
+        double jogHeightOffsetMm, double runoutLengthMm = 18.0);
+
+    // The directed line is extended across the tab and clipped to sheet material.
+    static Result<int> addSketchedBend(
+        SheetMetalPartModel& model, const Vec2& lineStartUV, const Vec2& lineEndUV,
+        double bendAngleDeg = 45.0, bool bendPositiveSide = true);
+
+    // Returns the zero-based corner index. Overlap carries flange A past flange B.
+    static Result<int> applyClosedCorner(
+        SheetMetalPartModel& model, int flangeIndexA, int flangeIndexB,
+        double gapMm = 0.5, bool overlap = false);
+
+    // Face and rip-edge indices use the one-based BrepBody topology numbering.
+    static Result<SheetMetalPartModel> convertSolidToSheetMetal(
+        const BrepBody& solidBody, int baseFaceIndex = 1,
+        const std::vector<int>& ripEdgeIndices = {}, double overrideThicknessMm = 0.0,
+        double kFactor = 0.44);
+
+    // Manufacturing steps use the same one-based numbering as bend replay.
+    static std::vector<BendSequenceStep> computeBendSequenceTable(const SheetMetalPartModel& model);
 };
 
 } // namespace ugnx

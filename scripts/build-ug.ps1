@@ -100,19 +100,28 @@ if ($RunTests) {
 if ($PackageRelease) {
     Stop-Process -Name ug_nx_studio, ug_nx_cli -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
-    foreach ($dirName in @('UG-NX-Studio-v2.0', 'UG-NX-Studio-v3.0')) {
+    foreach ($dirName in @('UG-NX-Studio-v2.0', 'UG-NX-Studio-v3.0', 'UG-NX-Studio-v4.0')) {
         $pkgDir = Join-Path $outRoot $dirName
         New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
         Copy-Item (Join-Path $buildDir 'ug_nx_studio.exe') -Destination $pkgDir -Force
         Copy-Item (Join-Path $buildDir 'ug_nx_cli.exe') -Destination $pkgDir -Force
         Stage-RuntimeDlls -TargetDir $pkgDir
         & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $pkgDir 'ug_nx_studio.exe') | Out-Null
+        $innerBat = @(
+            '@echo off',
+            'setlocal EnableExtensions',
+            'set "APP_DIR=%~dp0"',
+            'if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"',
+            'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = Join-Path $env:APP_DIR ''ug_nx_studio.exe''; $psi.WorkingDirectory = $env:APP_DIR; $psi.UseShellExecute = $false; [void][System.Diagnostics.Process]::Start($psi)"',
+            'exit /b 0'
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllBytes((Join-Path $pkgDir 'Launch-UG-NX-Studio.bat'), [System.Text.Encoding]::ASCII.GetBytes($innerBat + "`r`n"))
     }
 
-    $pkgV3 = Join-Path $outRoot 'UG-NX-Studio-v3.0'
+    $pkgV4 = Join-Path $outRoot 'UG-NX-Studio-v4.0'
     $zipPath = Join-Path $outRoot 'UG-NX-Studio-Windows-x64-Standalone.zip'
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-    & tar.exe -a -cf $zipPath -C $pkgV3 .
+    & tar.exe -a -cf $zipPath -C $pkgV4 .
     $sizeMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-    Write-Host "=== Packaged Standalone Release v3.0: $zipPath ($sizeMB MB) ==="
+    Write-Host "=== Packaged Standalone Release v4.0: $zipPath ($sizeMB MB) ==="
 }

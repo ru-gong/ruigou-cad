@@ -1,6 +1,34 @@
 #include "ugnx/kernel/modeling_ops.h"
+#include "ugnx/kernel/sync_ops.h"
 
+#include <QFont>
+#include <QFontMetricsF>
+#include <QGuiApplication>
+#include <QPainterPath>
+#include <BRepAdaptor_CompCurve.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_GTransform.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepFill.hxx>
+#include <BRepFeat_SplitShape.hxx>
+#include <BiTgte_Blend.hxx>
+#include <BRepTools_ReShape.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <GCPnts_AbscissaPoint.hxx>
+#include <GeomAPI_ProjectPointOnSurf.hxx>
+#include <Geom_Line.hxx>
+#include <GeomLib.hxx>
+#include <Geom_BoundedSurface.hxx>
+#include <TopoDS_Shell.hxx>
+#include <gp_GTrsf.hxx>
+#include <limits>
+#include <set>
+#include <stdexcept>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -314,6 +342,158 @@ void parseMetricThreadDesignation(
     }
 }
 
+// Give OCCT a finite cutting face covering the workpiece in surface coordinates.
+TopoDS_Face cuttingFace(const TopoDS_Face& source, const BoundingBox3D& bounds) {
+    BRepAdaptor_Surface adaptor(source);
+    auto surface = BRep_Tool::Surface(source);
+    const double reach = std::max(1.0, bounds.diagonal());
+    TopoDS_Face result;
+    if (adaptor.GetType() == GeomAbs_Plane || adaptor.GetType() == GeomAbs_Cylinder) {
+        const bool planar = adaptor.GetType() == GeomAbs_Plane;
+        const gp_Ax3 axes = planar ? adaptor.Plane().Position() : adaptor.Cylinder().Position();
+        gp_Vec center(axes.Location(), toGpPnt(bounds.center()));
+        const double u = center.Dot(gp_Vec(axes.XDirection()));
+        const double v = center.Dot(gp_Vec(planar ? axes.YDirection() : axes.Direction()));
+        result = BRepBuilderAPI_MakeFace(surface, planar ? u - reach : 0.0,
+            planar ? u + reach : 2 * kPi, v - reach, v + reach, Precision::Confusion()).Face();
+    } else {
+        auto bounded = occ::handle<Geom_BoundedSurface>::DownCast(surface->Copy());
+        if (!bounded.IsNull()) {
+            for (bool inU : {true, false}) {
+                if (inU ? bounded->IsUClosed() : bounded->IsVClosed()) continue;
+                for (bool after : {false, true})
+                    GeomLib::ExtendSurfByLength(bounded, reach, 1, inU, after);
+            }
+            surface = bounded;
+        }
+        BRepBuilderAPI_MakeFace face(surface, Precision::Confusion());
+        result = face.Face();
+    }
+    result.Orientation(source.Orientation());
+    return result;
+}
+
+void splitShape(BRepAlgoAPI_Splitter& split, const TopoDS_Shape& arg, const TopoDS_Shape& tool) {
+    ShapeList args, tools;
+    args.Append(arg);
+    tools.Append(tool);
+    split.SetArguments(args);
+    split.SetTools(tools);
+    split.SetNonDestructive(true);
+    split.Build();
+    if (!split.IsDone() || split.Shape().IsNull()) throw std::runtime_error("Surface intersection failed");
+}
+
+TopoDS_Shape collectShapes(const std::vector<TopoDS_Shape>& pieces) {
+    if (pieces.empty()) throw std::runtime_error("No geometry on the requested side");
+    if (pieces.size() == 1) return pieces.front();
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+    for (const auto& piece : pieces) builder.Add(compound, piece);
+    return compound;
+}
+
+std::vector<gp_Pnt> profileSamples(const BrepBody& profile) {
+    std::vector<gp_Pnt> points;
+    for (int i = 1; i <= profile.vertexCount(); ++i) points.push_back(toGpPnt(profile.vertexPoint(i)));
+    for (int i = 1; i <= profile.edgeCount(); ++i) {
+        if (BRep_Tool::Degenerated(profile.edgeAt(i))) continue;
+        BRepAdaptor_Curve curve(profile.edgeAt(i));
+        for (int k = 1; k < 16; ++k)
+            points.push_back(curve.Value(std::lerp(curve.FirstParameter(), curve.LastParameter(), k / 16.0)));
+    }
+    for (int i = 1; i <= profile.faceCount(); ++i) {
+        const auto& face = profile.faceAt(i);
+        BRepAdaptor_Surface surf(face);
+        double u0, u1, v0, v1;
+        BRepTools::UVBounds(face, u0, u1, v0, v1);
+        for (int u = 1; u < 8; ++u) for (int v = 1; v < 8; ++v) {
+            gp_Pnt2d uv(std::lerp(u0, u1, u / 8.0), std::lerp(v0, v1, v / 8.0));
+            if (BRepClass_FaceClassifier(face, uv, Precision::Confusion()).State() == TopAbs_IN)
+                points.push_back(surf.Value(uv.X(), uv.Y()));
+        }
+    }
+    return points;
+}
+
+TopoDS_Shape extrusionStop(const BrepBody& profile, const BrepBody* host, const ExtrudeParams& p,
+                           const Vec3& dir, double start, double& end) {
+    const BrepBody* target = p.untilCustomSurface.isNull() ? host : &p.untilCustomSurface;
+    if (!target || target->faceCount() == 0) throw std::invalid_argument("Extrusion limit requires a target face");
+    const auto box = target->boundingBox();
+    BoundingBox3D bounds = box;
+    bounds.expand(profile.boundingBox());
+    const auto startBox = profile.boundingBox();
+    bounds.expand(startBox.minPt + dir * start);
+    bounds.expand(startBox.maxPt + dir * start);
+    const double margin = std::max(1.0, box.diagonal() * 0.25);
+    TopoDS_Shape cutter = target->shape();
+    const int faceIndex = !p.untilCustomSurface.isNull() ? (target->faceCount() == 1 ? 1 : 0) : p.untilFaceIndex;
+    if (faceIndex < 0 || faceIndex > target->faceCount()) throw std::invalid_argument("Invalid extrusion stop face index");
+    if (faceIndex) cutter = target->faceAt(faceIndex);
+    const auto samples = profileSamples(profile);
+    ShapeIndexedMap hitFaces;
+    TopoDS_Face nearestFace;
+    double maxHit = 0;
+    auto measure = [&](const TopoDS_Shape& surface) {
+        BRepIntCurveSurface_Inter ray;
+        ray.Load(surface, Precision::Confusion());
+        hitFaces.Clear();
+        nearestFace.Nullify();
+        double minHit = std::numeric_limits<double>::infinity();
+        size_t hits = 0;
+        for (const auto& pt : samples) {
+            ray.Init(GeomAdaptor_Curve(new Geom_Line(pt.Translated(toGpVec(dir * start)), toGpDir(dir))));
+            double first = std::numeric_limits<double>::infinity();
+            TopoDS_Face hit;
+            for (; ray.More(); ray.Next()) {
+                if (ray.W() > Precision::Confusion() && ray.W() < first) {
+                    first = ray.W();
+                    hit = ray.Face();
+                }
+            }
+            if (hit.IsNull()) continue;
+            ++hits;
+            hitFaces.Add(hit);
+            maxHit = std::max(maxHit, first);
+            if (first < minHit) { minHit = first; nearestFace = hit; }
+        }
+        return hits;
+    };
+    size_t hits = measure(cutter);
+    if (!faceIndex && nearestFace.IsNull()) throw std::runtime_error("No forward intersection with extrusion stop");
+    if (faceIndex || (hitFaces.Extent() == 1 && p.untilCustomSurface.isNull()) ||
+        (p.limitType == ExtrudeLimitType::UntilSelectedFace && p.untilCustomSurface.isNull())) {
+        const TopoDS_Face selected = faceIndex ? target->faceAt(faceIndex) : nearestFace;
+        cutter = selected;
+        if (hits != samples.size() || hitFaces.Extent() > 1 || p.thinWall || std::abs(p.draftAngleDeg) > 1e-4) {
+            cutter = cuttingFace(selected, bounds);
+            hits = measure(cutter);
+        }
+    }
+    if (!hits) throw std::runtime_error("No forward intersection with extrusion stop");
+    // A bounded freeform surface can have an extremum between rays. Its projected
+    // bounding interval supplies a conservative upper bound for the overshoot.
+    const auto stopBox = BrepBody(cutter).boundingBox();
+    if (stopBox.valid() && stopBox.diagonal() < Precision::Infinite() / 2) {
+        auto extent = [&](const BoundingBox3D& b) {
+            const Vec3 size = b.size();
+            return 0.5 * (std::abs(dir.x) * size.x + std::abs(dir.y) * size.y + std::abs(dir.z) * size.z);
+        };
+        maxHit = std::max(maxHit, (stopBox.center() - startBox.center()).dot(dir) +
+                                  extent(stopBox) + extent(startBox) - start);
+    }
+    end = start + maxHit + margin;
+    return cutter;
+}
+
+double shapeDistance(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+    BRepExtrema_DistShapeShape dist(a, b);
+    if (!dist.IsDone()) throw std::runtime_error("Cannot classify split geometry");
+    return dist.Value();
+}
+
 double shapeVolume(const TopoDS_Shape& s) {
     if (s.IsNull()) {
         return 0.0;
@@ -566,6 +746,7 @@ Result<BrepBody> ModelingOps::extrude(
         const BoundingBox3D profBox = profileFaceOrWire.boundingBox();
         const Vec3 profOrigin = profBox.center();
 
+        TopoDS_Shape stopSurface;
         double dStart = params.startDistanceMm;
         double dEnd = params.endDistanceMm;
 
@@ -610,29 +791,9 @@ Result<BrepBody> ModelingOps::extrude(
                 break;
             }
             case ExtrudeLimitType::UntilNext:
-            case ExtrudeLimitType::UntilSelectedFace: {
-                if (targetBody != nullptr && !targetBody->isNull()) {
-                    BRepIntCurveSurface_Inter rayInter;
-                    const gp_Lin rayLine(toGpPnt(profOrigin), toGpDir(dir));
-                    rayInter.Init(targetBody->shape(), rayLine, 1e-4);
-                    double closestHitW = 1e30;
-                    for (; rayInter.More(); rayInter.Next()) {
-                        const double w = rayInter.W();
-                        if (w > 1e-3 && w < closestHitW) {
-                            closestHitW = w;
-                        }
-                    }
-                    if (closestHitW < 1e29) {
-                        dEnd = closestHitW;
-                    } else {
-                        const BoundingBox3D tb = targetBody->boundingBox();
-                        if (tb.valid()) {
-                            dEnd = std::max(std::abs(params.endDistanceMm), (tb.center() - profOrigin).dot(dir));
-                        }
-                    }
-                }
+            case ExtrudeLimitType::UntilSelectedFace:
+                stopSurface = extrusionStop(profileFaceOrWire, targetBody, params, dir, dStart, dEnd);
                 break;
-            }
         }
 
         if (dEnd < dStart) {
@@ -659,67 +820,52 @@ Result<BrepBody> ModelingOps::extrude(
         TopoDS_Shape extrudedShape;
 
         if (params.thinWall) {
-            // Thin-wall extrude: extrude boundary wire(s) into lateral shell, then thicken
-            const TopoDS_Wire w = extractSingleWire(startShape);
-            if (w.IsNull()) {
-                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Thin-wall extrude requires a valid wire/profile");
+            const double inner = params.thinWallInnerOffsetMm, outer = params.thinWallOuterOffsetMm;
+            if (inner < 0 || outer < 0 || inner + outer <= Precision::Confusion())
+                throw std::invalid_argument("Thin-wall offsets must define a positive thickness");
+            std::vector<TopoDS_Shape> walls;
+            ShapeIndexedMap wires;
+            TopExp::MapShapes(startShape, TopAbs_WIRE, wires);
+            if (wires.IsEmpty()) {
+                auto wire = extractSingleWire(startShape);
+                if (!wire.IsNull()) wires.Add(wire);
             }
-            const double wallTotal = params.thinWallOuterOffsetMm + params.thinWallInnerOffsetMm;
-            if (std::abs(wallTotal) <= 1e-5) {
-                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Thin-wall total thickness must be non-zero");
-            }
-
-            bool built2DRing = false;
-            if (BRep_Tool::IsClosed(w)) {
-                try {
-                    TopoDS_Wire outerW = w;
-                    if (std::abs(params.thinWallOuterOffsetMm) > 1e-5) {
-                        BRepOffsetAPI_MakeOffset offOut(w, GeomAbs_Intersection, false);
-                        offOut.Perform(params.thinWallOuterOffsetMm);
-                        if (offOut.IsDone()) {
-                            outerW = extractSingleWire(offOut.Shape());
+            for (int i = 1; i <= wires.Extent(); ++i) {
+                const TopoDS_Wire wire = TopoDS::Wire(wires(i));
+                if (BRep_Tool::IsClosed(wire)) {
+                    auto offsetWire = [&](double distance) {
+                        if (std::abs(distance) < Precision::Confusion()) return wire;
+                        BRepOffsetAPI_MakeOffset offset(wire, GeomAbs_Intersection);
+                        offset.Perform(distance);
+                        if (!offset.IsDone()) throw std::runtime_error("Thin-wall contour offset failed");
+                        const auto result = extractSingleWire(offset.Shape());
+                        if (result.IsNull()) throw std::runtime_error("Thin-wall offset collapsed the profile");
+                        return result;
+                    };
+                    const auto outerFace = BRepBuilderAPI_MakeFace(offsetWire(outer), true).Face();
+                    const auto innerFace = BRepBuilderAPI_MakeFace(offsetWire(-inner), true).Face();
+                    auto ring = booleanOp(BrepBody(outerFace), BrepBody(innerFace), BooleanMode::Subtract);
+                    if (!ring.ok() || !ring.value->faceCount()) throw std::runtime_error("Failed to form thin-wall section");
+                    walls.push_back(BRepPrimAPI_MakePrism(ring.value->shape(), toGpVec(dir * span)).Shape());
+                } else {
+                    BRepPrimAPI_MakePrism sheet(wire, toGpVec(dir * span));
+                    BrepBody wall;
+                    for (double offset : {outer, -inner}) {
+                        if (std::abs(offset) <= Precision::Confusion()) continue;
+                        BRepOffsetAPI_MakeThickSolid thicken;
+                        thicken.MakeThickSolidBySimple(sheet.Shape(), offset);
+                        BrepBody side(thicken.Shape());
+                        if (wall.isNull()) wall = std::move(side);
+                        else {
+                            auto joined = booleanOp(wall, side, BooleanMode::Unite);
+                            if (!joined.ok()) return joined;
+                            wall = std::move(*joined.value);
                         }
                     }
-                    BRepOffsetAPI_MakeOffset offIn(w, GeomAbs_Intersection, false);
-                    offIn.Perform(-std::max(1e-4, wallTotal - params.thinWallOuterOffsetMm));
-                    if (offIn.IsDone() && !outerW.IsNull()) {
-                        TopoDS_Wire innerW = extractSingleWire(offIn.Shape());
-                        if (!innerW.IsNull()) {
-                            BRepBuilderAPI_MakeFace mfOuter(outerW, true);
-                            if (mfOuter.IsDone()) {
-                                const gp_Pln pln = BRepAdaptor_Surface(mfOuter.Face(), false).Plane();
-                                BRepBuilderAPI_MakeFace mfRing(pln, outerW, true);
-                                mfRing.Add(TopoDS::Wire(innerW.Reversed()));
-                                if (mfRing.IsDone()) {
-                                    ShapeFix_Face fixer(mfRing.Face());
-                                    fixer.FixAddNaturalBoundMode() = 0;
-                                    fixer.FixOrientationMode() = 1;
-                                    fixer.Perform();
-                                    BRepPrimAPI_MakePrism prism(fixer.Result(), toGpVec(dir * span), true);
-                                    if (prism.IsDone()) {
-                                        extrudedShape = prism.Shape();
-                                        built2DRing = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (const Standard_Failure&) {
+                    walls.push_back(wall.shape());
                 }
             }
-
-            if (!built2DRing) {
-                BRepPrimAPI_MakePrism shellPrism(w, toGpVec(dir * span), true);
-                if (!shellPrism.IsDone()) {
-                    return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to sweep thin-wall shell");
-                }
-                BRepOffsetAPI_MakeThickSolid thickener;
-                thickener.MakeThickSolidBySimple(shellPrism.Shape(), wallTotal);
-                if (!thickener.IsDone()) {
-                    return Result<BrepBody>::failure(ErrorCode::ShellFailed, "Failed to thicken extruded wall");
-                }
-                extrudedShape = thickener.Shape();
-            }
+            extrudedShape = collectShapes(walls);
         } else {
             BRepPrimAPI_MakePrism mkPrism(startShape, toGpVec(dir * span), true);
             mkPrism.Build();
@@ -786,6 +932,19 @@ Result<BrepBody> ModelingOps::extrude(
             }
         }
 
+        if (!stopSurface.IsNull()) {
+            BRepAlgoAPI_Splitter split;
+            splitShape(split, extrudedShape, stopSurface);
+            std::vector<TopoDS_Shape> kept;
+            const auto farCap = translateShape(startShape, dir * span);
+            for (TopExp_Explorer it(split.Shape(), TopAbs_SOLID); it.More(); it.Next()) {
+                if (shapeDistance(it.Current(), startShape) > 1e-5) continue;
+                if (shapeDistance(it.Current(), farCap) <= 1e-5)
+                    throw std::runtime_error("Stop face does not cover the complete extrusion");
+                kept.push_back(it.Current());
+            }
+            extrudedShape = collectShapes(kept);
+        }
         BrepBody toolResult(extrudedShape);
         if (params.booleanMode != BooleanMode::None && targetBody != nullptr && !targetBody->isNull()) {
             return booleanOp(*targetBody, toolResult, params.booleanMode);
@@ -1912,6 +2071,125 @@ Result<std::vector<BrepBody>> ModelingOps::splitBodyByPlane(
     }
 }
 
+std::vector<RigidTransform> ModelingOps::computePatternTransforms(const PatternParams& params) {
+    std::vector<RigidTransform> transforms;
+    if (params.type == PatternParams::Type::Linear) {
+        const Vec3 step1 = params.dir1.normalized() * params.pitch1Mm;
+        const Vec3 step2 = params.dir2.normalized() * params.pitch2Mm;
+        for (int i = 0; i < std::max(1, params.count1); ++i)
+            for (int j = 0; j < std::max(1, params.count2); ++j)
+                transforms.push_back(RigidTransform::translation(step1 * i + step2 * j));
+    } else if (params.type == PatternParams::Type::Circular) {
+        const int count = std::max(1, params.circularCount);
+        const bool full = std::abs(std::abs(params.spanAngleDeg) - 360.0) < 1e-4;
+        const double step = params.spanAngleDeg * kPi / (180.0 * (full ? count : std::max(1, count - 1)));
+        for (int i = 0; i < count; ++i)
+            transforms.push_back(RigidTransform::axisAngle(params.axisOrigin, params.axisDir, step * i));
+    } else if (params.type == PatternParams::Type::AlongCurve) {
+        if (params.pathWireOrEdge.isNull() || params.pathCount < 1) return {};
+        try {
+            const TopoDS_Wire wire = extractSingleWire(params.pathWireOrEdge.shape());
+            if (wire.IsNull()) return {};
+            BRepAdaptor_CompCurve curve(wire, true);
+            const double length = GCPnts_AbscissaPoint::Length(curve);
+            if (length <= Precision::Confusion()) return {};
+            const int intervals = BRep_Tool::IsClosed(wire) ? params.pathCount : std::max(1, params.pathCount - 1);
+            RigidTransform seedFrame;
+            Vec3 previousNormal;
+            for (int i = 0; i < params.pathCount; ++i) {
+                double u = curve.FirstParameter();
+                if (i == intervals) u = curve.LastParameter();
+                else if (i) {
+                    GCPnts_AbscissaPoint point(1e-7, curve, length * i / intervals, u);
+                    if (!point.IsDone()) return {};
+                    u = point.Parameter();
+                }
+                RigidTransform frame;
+                frame.trans = toVec3(curve.Value(u));
+                if (params.alignToCurveTangent) {
+                    gp_Pnt pt;
+                    gp_Vec d1, d2;
+                    curve.D2(u, pt, d1, d2);
+                    if (d1.Magnitude() <= Precision::Confusion()) return {};
+                    const Vec3 t = Vec3{d1.X(), d1.Y(), d1.Z()}.normalized();
+                    Vec3 n{d2.X(), d2.Y(), d2.Z()};
+                    n = n - t * n.dot(t);
+                    if (n.lengthSq() < 1e-16) {
+                        n = previousNormal - t * previousNormal.dot(t);
+                        if (n.lengthSq() < 1e-16) {
+                            const Vec3 up = std::abs(t.z) < 0.9 ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+                            n = up - t * up.dot(t);
+                        }
+                    }
+                    n = n.normalized();
+                    const Vec3 b = t.cross(n);
+                    frame.rot = {t.x, n.x, b.x, t.y, n.y, b.y, t.z, n.z, b.z};
+                    previousNormal = n;
+                }
+                if (!i) seedFrame = frame;
+                transforms.push_back(i ? frame.compose(seedFrame.inverse()) : RigidTransform::identity());
+            }
+        } catch (const Standard_Failure&) { return {}; }
+    }
+    return transforms;
+}
+
+namespace {
+
+Result<BrepBody> featureVolume(const BrepBody& host, const BrepBody& tool, BooleanMode mode) {
+    using R = Result<BrepBody>;
+    if (!host.solidCount() || (mode != BooleanMode::Subtract && mode != BooleanMode::Unite))
+        return R::failure(ErrorCode::InvalidInput, "Feature placement requires a solid host and its material sign");
+    if (tool.solidCount()) return R::success(tool);
+    if (!tool.faceCount()) return R::failure(ErrorCode::InvalidInput, "Feature has no tool volume or selected faces");
+    std::vector<int> faces;
+    for (int i = 1; i <= tool.faceCount(); ++i) {
+        int index = 0;
+        for (int j = 1; j <= host.faceCount(); ++j)
+            if (tool.faceAt(i).IsSame(host.faceAt(j))) { index = j; break; }
+        if (!index) {
+            const auto ref = tool.makeFaceRef(i);
+            index = host.resolveFaceRef(ref);
+            if (index < 1) return R::failure(ErrorCode::InvalidInput, "Feature face is missing from host");
+            const auto candidate = host.makeFaceRef(index);
+            if (candidate.surfKind != ref.surfKind || (candidate.centroid - ref.centroid).length() > 1e-5 ||
+                std::abs(candidate.characteristicSize - ref.characteristicSize) > 1e-5 * std::max(1.0, ref.characteristicSize))
+                return R::failure(ErrorCode::InvalidInput, "Feature face does not match its host");
+        }
+        faces.push_back(index);
+    }
+    auto healed = SyncModelingOps::deleteFacesAndHeal(host, faces);
+    if (!healed.ok()) return healed;
+    auto delta = mode == BooleanMode::Subtract ? ModelingOps::booleanOp(*healed.value, host, BooleanMode::Subtract)
+                                               : ModelingOps::booleanOp(host, *healed.value, BooleanMode::Subtract);
+    if (delta.ok() && !delta.value->solidCount()) return R::failure(ErrorCode::InvalidInput, "Empty feature volume");
+    return delta;
+}
+
+} // namespace
+
+Result<BrepBody> ModelingOps::patternFeatureToolOnBody(const BrepBody& hostBody, const BrepBody& tool,
+                                                       BooleanMode mode, const PatternParams& params) {
+    auto volume = featureVolume(hostBody, tool, mode);
+    if (!volume.ok()) return volume;
+    const auto transforms = computePatternTransforms(params);
+    if (transforms.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid pattern path or placements");
+    auto body = Result<BrepBody>::success(hostBody);
+    for (size_t i = 0; i < transforms.size() && body.ok(); ++i) {
+        const auto instance = i ? volume.value->transformed(transforms[i]) : *volume.value;
+        body = booleanOp(*body.value, instance, mode);
+    }
+    return body;
+}
+
+Result<BrepBody> ModelingOps::mirrorFeatureToolOnBody(const BrepBody& hostBody, const BrepBody& tool,
+                                                      BooleanMode mode, const CoordinateSystem& plane) {
+    auto volume = featureVolume(hostBody, tool, mode);
+    if (!volume.ok()) return volume;
+    auto reflected = mirrorBody(*volume.value, plane);
+    return reflected.ok() ? booleanOp(hostBody, *reflected.value, mode) : reflected;
+}
+
 Result<BrepBody> ModelingOps::patternBody(
     const BrepBody& seedBody,
     const PatternParams& params,
@@ -1923,38 +2201,11 @@ Result<BrepBody> ModelingOps::patternBody(
     try {
         std::vector<TopoDS_Shape> instances;
 
-        if (params.type == PatternParams::Type::Linear) {
-            const int n1 = std::max(1, params.count1);
-            const int n2 = std::max(1, params.count2);
-            const Vec3 d1 = params.dir1.normalized();
-            const Vec3 d2 = params.dir2.normalized();
-            instances.reserve(static_cast<std::size_t>(n1 * n2));
-
-            for (int i = 0; i < n1; ++i) {
-                for (int j = 0; j < n2; ++j) {
-                    const Vec3 offset = d1 * (i * params.pitch1Mm) + d2 * (j * params.pitch2Mm);
-                    instances.push_back(translateShape(seedBody.shape(), offset));
-                }
-            }
-        } else {
-            const int n = std::max(1, params.circularCount);
-            const gp_Ax1 axis(toGpPnt(params.axisOrigin), toGpDir(params.axisDir));
-            const double stepDeg = (std::abs(std::abs(params.spanAngleDeg) - 360.0) < 1e-4)
-                                       ? (params.spanAngleDeg / n)
-                                       : ((n > 1) ? (params.spanAngleDeg / (n - 1)) : 0.0);
-            instances.reserve(static_cast<std::size_t>(n));
-
-            for (int i = 0; i < n; ++i) {
-                if (i == 0) {
-                    instances.push_back(seedBody.shape());
-                } else {
-                    gp_Trsf rot;
-                    rot.SetRotation(axis, (i * stepDeg) * kPi / 180.0);
-                    BRepBuilderAPI_Transform xform(seedBody.shape(), rot, true);
-                    instances.push_back(xform.Shape());
-                }
-            }
-        }
+        const auto transforms = computePatternTransforms(params);
+        if (transforms.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid pattern path or placements");
+        instances.push_back(seedBody.shape());
+        for (size_t i = 1; i < transforms.size(); ++i)
+            instances.push_back(seedBody.transformed(transforms[i]).shape());
 
         if (instances.size() == 1) {
             return Result<BrepBody>::success(BrepBody(instances[0]));
@@ -2052,6 +2303,401 @@ Result<BrepBody> ModelingOps::scaleBodyUniform(
     } catch (const std::exception& e) {
         return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, e.what());
     }
+}
+
+namespace {
+
+using BodyResult = Result<BrepBody>;
+
+template<class Operation>
+BodyResult runGeometry(Operation operation) {
+    try {
+        return operation();
+    } catch (const Standard_Failure& e) {
+        return BodyResult::failure(ErrorCode::DegenerateGeometry, e.GetMessageString() ? e.GetMessageString() : "OCCT operation failed");
+    } catch (const std::exception& e) {
+        return BodyResult::failure(ErrorCode::InvalidInput, e.what());
+    }
+}
+
+TopoDS_Face polygonFace(const std::vector<gp_Pnt>& vertices) {
+    BRepBuilderAPI_MakePolygon wire;
+    for (const auto& vertex : vertices) wire.Add(vertex);
+    wire.Close();
+    return BRepBuilderAPI_MakeFace(wire.Wire(), true).Face();
+}
+
+void addLine(BRepBuilderAPI_MakeWire& wire, const gp_Pnt& a, const gp_Pnt& b) {
+    if (a.Distance(b) > Precision::Confusion()) wire.Add(BRepBuilderAPI_MakeEdge(a, b).Edge());
+}
+
+void addArc(BRepBuilderAPI_MakeWire& wire, const gp_Pnt& a, const gp_Pnt& mid, const gp_Pnt& b) {
+    wire.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(a, mid, b).Value()).Edge());
+}
+
+} // namespace
+
+namespace {
+
+// Each contour has matching p-curves on two concentric cylinders. The ruled
+// sides join corresponding edges, including those around glyph counters.
+TopoDS_Solid wrappedGlyph(const std::vector<std::vector<Vec2>>& loops, const TextEmbossParams& p,
+                          double inner, double outer) {
+    double left = loops.front().front().x, right = left;
+    for (auto v : loops.front()) { left = std::min(left, v.x); right = std::max(right, v.x); }
+    if (right - left >= 2 * kPi * p.cylinderRadiusMm) throw std::invalid_argument("Glyph exceeds cylinder circumference");
+    const double middle = (left + right) / 2;
+    gp_Ax3 frame = toGpAx3(p.cylinderAxisFrame);
+    frame.Rotate(frame.Axis(), middle / p.cylinderRadiusMm - kPi);
+    auto uv = [&](Vec2 pt) { return gp_Pnt2d((pt.x - middle) / p.cylinderRadiusMm + kPi, pt.y); };
+    BRepBuilderAPI_Sewing sew(1e-5);
+    std::vector<TopoDS_Edge> lowerEdges;
+    for (double radius : {inner, outer}) {
+        occ::handle<Geom_CylindricalSurface> surface = new Geom_CylindricalSurface(frame, radius);
+        std::vector<TopoDS_Wire> wires;
+        size_t edgeIndex = 0;
+        for (size_t n = 0; n < loops.size(); ++n) {
+            auto points = loops[n];
+            if ((signedPolygonArea2D(points) > 0) != (n == 0)) std::reverse(points.begin(), points.end());
+            BRepBuilderAPI_MakeWire wire;
+            for (size_t i = 0; i < points.size(); ++i) {
+                auto segment = GC_MakeSegment2d(uv(points[i]), uv(points[(i + 1) % points.size()])).Value();
+                TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(segment, surface).Edge();
+                if (!BRepLib::BuildCurve3d(edge)) throw std::runtime_error("Invalid wrapped glyph edge");
+                wire.Add(edge);
+                if (radius == inner) lowerEdges.push_back(edge);
+                else sew.Add(BRepFill::Face(lowerEdges[edgeIndex], edge));
+                ++edgeIndex;
+            }
+            wires.push_back(wire.Wire());
+        }
+        BRepBuilderAPI_MakeFace cap(surface, wires.front(), true);
+        for (size_t i = 1; i < wires.size(); ++i) cap.Add(wires[i]);
+        TopoDS_Face end = cap.Face();
+        if (radius == inner) end.Reverse();
+        sew.Add(end);
+    }
+    sew.Perform();
+    const auto shell = sew.SewedShape();
+    if (shell.IsNull() || shell.ShapeType() != TopAbs_SHELL || !BRep_Tool::IsClosed(shell))
+        throw std::runtime_error("Wrapped glyph did not form a closed shell");
+    auto solid = BRepBuilderAPI_MakeSolid(TopoDS::Shell(shell)).Solid();
+    if (!BRepLib::OrientClosedSolid(solid) || !BRepCheck_Analyzer(solid).IsValid())
+        throw std::runtime_error("Invalid wrapped glyph solid");
+    return solid;
+}
+
+} // namespace
+
+Result<BrepBody> ModelingOps::make3DTextOrEmboss(const TextEmbossParams& p, const BrepBody* target) {
+    return runGeometry([&] {
+        if (!qobject_cast<QGuiApplication*>(QCoreApplication::instance()))
+            throw std::invalid_argument("Text outlines require a Qt GUI application");
+        if (p.text.empty() || !(p.fontHeightMm > 0 && p.thicknessOrDepthMm > 0))
+            throw std::invalid_argument("Text, height and depth are required");
+        if (p.booleanMode != BooleanMode::None && (!target || !target->solidCount()))
+            throw std::invalid_argument("Emboss or engrave requires a solid target");
+        QFont font(QString::fromUtf8(p.fontFamily.c_str()));
+        font.setPixelSize(256);
+        font.setBold(p.bold);
+        font.setItalic(p.italic);
+        QPainterPath path;
+        path.addText(0, 0, font, QString::fromUtf8(p.text.c_str()));
+        const auto polygons = path.toSubpathPolygons();
+        const double capHeight = QFontMetricsF(font).capHeight();
+        if (polygons.empty() || capHeight <= 0) throw std::invalid_argument("Text has no drawable contours");
+        const double scale = p.fontHeightMm / capHeight, mid = path.boundingRect().center().x();
+        struct Contour { QPolygonF polygon; std::vector<Vec2> points; double area; int parent = -1; int depth = 0; };
+        std::vector<Contour> contours;
+        for (const auto& polygon : polygons) {
+            std::vector<Vec2> points;
+            for (const auto& pt : polygon) points.emplace_back((pt.x() - mid) * scale, -pt.y() * scale);
+            points = sanitizeLoop2D(points);
+            const double area = std::abs(signedPolygonArea2D(points));
+            if (area > 1e-8) contours.push_back({polygon, std::move(points), area});
+        }
+        std::stable_sort(contours.begin(), contours.end(), [](const auto& a, const auto& b) { return a.area > b.area; });
+        for (int i = 0; i < static_cast<int>(contours.size()); ++i) {
+            for (int j = i - 1; j >= 0; --j) {
+                if (contours[j].polygon.containsPoint(contours[i].polygon.front(), Qt::OddEvenFill)) {
+                    contours[i].parent = j;
+                    contours[i].depth = contours[j].depth + 1;
+                    break;
+                }
+            }
+        }
+        const bool cut = p.booleanMode == BooleanMode::Subtract;
+        std::vector<TopoDS_Shape> glyphs;
+        for (int i = 0; i < static_cast<int>(contours.size()); ++i) {
+            if (contours[i].depth % 2) continue;
+            std::vector<std::vector<Vec2>> loops{contours[i].points};
+            for (size_t j = i + 1; j < contours.size(); ++j)
+                if (contours[j].parent == i) loops.push_back(contours[j].points);
+            if (p.wrapOnCylinder) {
+                const double inner = p.cylinderRadiusMm - p.thicknessOrDepthMm;
+                const double outer = p.cylinderRadiusMm + p.thicknessOrDepthMm;
+                if (inner <= 0) throw std::invalid_argument("Text depth exceeds cylinder radius");
+                glyphs.push_back(wrappedGlyph(loops, p, inner, outer));
+            } else {
+                auto plane = p.placementFrame;
+                if (cut) plane.origin = plane.origin + plane.zAxis * 0.2;
+                auto face = makePlanarProfileFace(plane, loops);
+                if (!face.ok()) return face;
+                const double height = cut ? -p.thicknessOrDepthMm - 0.2 : p.thicknessOrDepthMm;
+                glyphs.push_back(BRepPrimAPI_MakePrism(face.value->shape(), toGpVec(plane.zAxis * height)).Shape());
+            }
+        }
+        BrepBody tool(collectShapes(glyphs));
+        return p.booleanMode == BooleanMode::None ? BodyResult::success(std::move(tool)) : booleanOp(*target, tool, p.booleanMode);
+    });
+}
+
+Result<BrepBody> ModelingOps::makeShaftGroove(const BrepBody& target, const ShaftGrooveParams& p) {
+    return runGeometry([&] {
+        const double surface = p.outerShaftDiaMm / 2, bottom = p.grooveBottomDiaMm / 2;
+        const double sign = p.externalGroove ? -1.0 : 1.0;
+        const double depth = (bottom - surface) * sign, half = p.grooveWidthMm / 2;
+        if (target.solidCount() == 0 || std::min({surface, bottom, half, depth}) <= Precision::Confusion())
+            throw std::invalid_argument("Invalid groove diameters, width or host solid");
+        const auto& cs = p.cylinderAxisFrame;
+        auto pt = [&](double r, double z) { return toGpPnt(cs.origin + cs.xAxis * r + cs.zAxis * z); };
+        const double outside = surface - sign * std::min(0.2, surface / 2);
+        BRepBuilderAPI_MakeWire wire;
+        addLine(wire, pt(outside, -half), pt(outside, half));
+        if (p.section == GrooveCrossSection::Rectangular) {
+            addLine(wire, pt(outside, half), pt(bottom, half));
+            addLine(wire, pt(bottom, half), pt(bottom, -half));
+            addLine(wire, pt(bottom, -half), pt(outside, -half));
+        } else {
+            const double shoulder = p.section == GrooveCrossSection::BallArc ? surface : bottom - sign * half;
+            if (p.section == GrooveCrossSection::FullRadiusU && depth + Precision::Confusion() < half)
+                throw std::invalid_argument("Full-radius U groove depth must accommodate its half-width");
+            if (p.section != GrooveCrossSection::FullRadiusU && p.section != GrooveCrossSection::BallArc)
+                throw std::invalid_argument("Unknown groove cross section");
+            addLine(wire, pt(outside, half), pt(shoulder, half));
+            addArc(wire, pt(shoulder, half), pt(bottom, 0), pt(shoulder, -half));
+            addLine(wire, pt(shoulder, -half), pt(outside, -half));
+        }
+        TopoDS_Face profile = BRepBuilderAPI_MakeFace(wire.Wire(), true).Face();
+        BRepPrimAPI_MakeRevol tool(profile, gp_Ax1(toGpPnt(cs.origin), toGpDir(cs.zAxis)), true);
+        return booleanOp(target, BrepBody(tool.Shape()), BooleanMode::Subtract);
+    });
+}
+
+Result<BrepBody> ModelingOps::makeMachinedSlot(const BrepBody& target, const MachinedSlotParams& p) {
+    return runGeometry([&] {
+        const double l = p.lengthMm / 2, w = p.widthMm / 2, d = p.totalDepthMm;
+        if (!target.solidCount() || std::min({l, w, d}) <= Precision::Confusion())
+            throw std::invalid_argument("Slot requires a solid and positive dimensions");
+        const auto& cs = p.placementFrame;
+        auto pt = [&](double x, double y, double z) { return toGpPnt(cs.toWorld3({x, y, z})); };
+        TopoDS_Face section;
+        Vec3 sweep;
+        if (p.kind == MachinedSlotKind::ObroundKeyway) {
+            if (l < w) throw std::invalid_argument("Keyway length is smaller than its diameter");
+            const double a = l - w;
+            BRepBuilderAPI_MakeWire wire;
+            addLine(wire, pt(-a, -w, 0.2), pt(a, -w, 0.2));
+            addArc(wire, pt(a, -w, 0.2), pt(l, 0, 0.2), pt(a, w, 0.2));
+            addLine(wire, pt(a, w, 0.2), pt(-a, w, 0.2));
+            addArc(wire, pt(-a, w, 0.2), pt(-l, 0, 0.2), pt(-a, -w, 0.2));
+            section = BRepBuilderAPI_MakeFace(wire.Wire(), true).Face();
+            sweep = cs.zAxis * (-d - 0.2);
+        } else {
+            double base = w;
+            std::vector<Vec2> yz{{-w, 0.2}, {w, 0.2}};
+            switch (p.kind) {
+                case MachinedSlotKind::RectangularStraight: break;
+                case MachinedSlotKind::TSlot: {
+                    base = p.bottomWidthMm / 2;
+                    if (base <= w || p.headHeightMm <= 0 || p.headHeightMm >= d)
+                        throw std::invalid_argument("Invalid T-slot head dimensions");
+                    yz.emplace_back(w, p.headHeightMm - d);
+                    yz.emplace_back(base, p.headHeightMm - d);
+                    break;
+                }
+                case MachinedSlotKind::DovetailSlot: {
+                    if (p.dovetailAngleDeg <= 0 || p.dovetailAngleDeg >= 90)
+                        throw std::invalid_argument("Dovetail flank angle must be between 0 and 90 degrees");
+                    // A dimensioned base takes precedence. An unspecified base is derived from the flank angle.
+                    base = p.bottomWidthMm > 0 ? p.bottomWidthMm / 2 : w + d / std::tan(p.dovetailAngleDeg * kPi / 180);
+                    if (base <= w) throw std::invalid_argument("Dovetail base must be wider than its neck");
+                    yz.emplace_back(w, 0);
+                    break;
+                }
+                default: throw std::invalid_argument("Unknown slot cross section");
+            }
+            yz.emplace_back(base, -d);
+            yz.emplace_back(-base, -d);
+            if (p.kind == MachinedSlotKind::TSlot) {
+                yz.emplace_back(-base, p.headHeightMm - d);
+                yz.emplace_back(-w, p.headHeightMm - d);
+            } else if (p.kind == MachinedSlotKind::DovetailSlot) yz.emplace_back(-w, 0);
+            std::vector<gp_Pnt> vertices;
+            for (const auto& v : yz) vertices.push_back(pt(-l, v.x, v.y));
+            section = polygonFace(vertices);
+            sweep = cs.xAxis * p.lengthMm;
+        }
+        BRepPrimAPI_MakePrism tool(section, toGpVec(sweep));
+        return booleanOp(target, BrepBody(tool.Shape()), BooleanMode::Subtract);
+    });
+}
+
+Result<BrepBody> ModelingOps::trimBodyBySheet(const BrepBody& target, const BrepBody& sheet, bool flipKeepSide) {
+    return runGeometry([&] {
+        if (!target.solidCount() || !sheet.faceCount()) throw std::invalid_argument("Trim requires a solid and a sheet");
+        TopoDS_Shape tool = sheet.shape();
+        if (sheet.faceCount() == 1 && BRepAdaptor_Surface(sheet.faceAt(1)).GetType() == GeomAbs_Plane)
+            tool = cuttingFace(sheet.faceAt(1), target.boundingBox());
+        BRepAlgoAPI_Splitter split;
+        splitShape(split, target.shape(), tool);
+        if (BrepBody(split.Shape()).solidCount() <= target.solidCount())
+            throw std::runtime_error("Sheet does not separate the target solid");
+        // Compare each solid's outward cut boundary to the oriented tool face.
+        ShapeIndexedMap cutFaces;
+        for (TopExp_Explorer it(tool, TopAbs_FACE); it.More(); it.Next()) {
+            cutFaces.Add(it.Current());
+            for (const auto& face : split.Modified(it.Current()))
+                cutFaces.Add(face.Oriented(it.Current().Orientation()));
+        }
+        std::vector<TopoDS_Shape> kept;
+        bool intersected = false;
+        for (TopExp_Explorer it(split.Shape(), TopAbs_SOLID); it.More(); it.Next()) {
+            std::optional<bool> negative;
+            for (TopExp_Explorer f(it.Current(), TopAbs_FACE); f.More(); f.Next()) {
+                const int idx = cutFaces.FindIndex(f.Current());
+                if (!idx) continue;
+                negative = f.Current().Orientation() == cutFaces(idx).Orientation();
+                intersected = true;
+                break;
+            }
+            if (!negative) {
+                // Disconnected solids can lie wholly on either side without a new cut boundary.
+                TopExp_Explorer vertex(it.Current(), TopAbs_VERTEX);
+                if (!vertex.More()) throw std::runtime_error("Cannot classify disconnected solid");
+                const auto point = BRep_Tool::Pnt(TopoDS::Vertex(vertex.Current()));
+                double closest = std::numeric_limits<double>::infinity();
+                for (TopExp_Explorer f(tool, TopAbs_FACE); f.More(); f.Next()) {
+                    const auto face = TopoDS::Face(f.Current());
+                    auto surface = BRep_Tool::Surface(face);
+                    GeomAPI_ProjectPointOnSurf projection(point, surface);
+                    if (!projection.NbPoints() || projection.LowerDistance() >= closest) continue;
+                    double u, v;
+                    projection.LowerDistanceParameters(u, v);
+                    gp_Pnt q;
+                    gp_Vec du, dv;
+                    surface->D1(u, v, q, du, dv);
+                    gp_Vec normal = du.Crossed(dv);
+                    if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+                    negative = gp_Vec(q, point).Dot(normal) < 0;
+                    closest = projection.LowerDistance();
+                }
+            }
+            if (!negative.has_value()) throw std::runtime_error("Cannot classify trim side");
+            if (*negative != flipKeepSide) kept.push_back(it.Current());
+        }
+        if (!intersected) throw std::runtime_error("Sheet does not divide the target");
+        return BodyResult::success(BrepBody(collectShapes(kept)));
+    });
+}
+
+Result<BrepBody> ModelingOps::divideFaces(const BrepBody& target, const BrepBody& toolBody) {
+    return runGeometry([&] {
+        if (!target.faceCount() || toolBody.isNull()) throw std::invalid_argument("Divide requires faces and a splitting tool");
+        TopoDS_Shape tool = toolBody.shape();
+        if (toolBody.faceCount() == 1 && BRepAdaptor_Surface(toolBody.faceAt(1)).GetType() == GeomAbs_Plane)
+            tool = cuttingFace(toolBody.faceAt(1), target.boundingBox());
+        if (!toolBody.faceCount()) {
+            NCollection_Sequence<TopoDS_Shape> edges;
+            for (int i = 1; i <= toolBody.edgeCount(); ++i) edges.Append(toolBody.edgeAt(i));
+            BRepFeat_SplitShape imprint(target.shape());
+            if (imprint.Add(edges)) {
+                imprint.Build();
+                if (imprint.IsDone() && !imprint.Shape().IsNull() &&
+                    BrepBody(imprint.Shape()).faceCount() > target.faceCount() && BRepCheck_Analyzer(imprint.Shape()).IsValid())
+                    return BodyResult::success(BrepBody(imprint.Shape()));
+            }
+        }
+        // Intersect only the boundary shells. Splitting the volume would introduce an internal cap.
+        occ::handle<BRepTools_ReShape> rebuild = new BRepTools_ReShape;
+        for (TopExp_Explorer it(target.shape(), TopAbs_SHELL); it.More(); it.Next()) {
+            BRepAlgoAPI_Splitter split;
+            splitShape(split, it.Current(), tool);
+            BRepBuilderAPI_Sewing sew;
+            for (TopExp_Explorer f(split.Shape(), TopAbs_FACE); f.More(); f.Next()) sew.Add(f.Current());
+            sew.Perform();
+            TopExp_Explorer shell(sew.SewedShape(), TopAbs_SHELL);
+            if (!shell.More()) throw std::runtime_error("Could not reconstruct divided shell");
+            rebuild->Replace(it.Current(), shell.Current());
+        }
+        TopoDS_Shape output = rebuild->Apply(target.shape());
+        if (!target.shellCount()) {
+            BRepAlgoAPI_Splitter split;
+            splitShape(split, target.shape(), tool);
+            output = split.Shape();
+        }
+        BrepBody result(output);
+        if (result.faceCount() <= target.faceCount() || result.solidCount() != target.solidCount() ||
+            !BRepCheck_Analyzer(output).IsValid()) throw std::runtime_error("Tool did not produce a valid face division");
+        return BodyResult::success(std::move(result));
+    });
+}
+
+Result<BrepBody> ModelingOps::faceBlend(const BrepBody& target, const std::vector<int>& a,
+                                        const std::vector<int>& b, double radius) {
+    return runGeometry([&] {
+        if (radius <= 0 || a.empty() || b.empty()) throw std::invalid_argument("Blend requires two face sets and positive radius");
+        std::set<int> edgesA, common;
+        for (int face : a) {
+            if (face < 1 || face > target.faceCount()) throw std::invalid_argument("Invalid first blend face");
+            const auto edges = target.faceBoundaryEdges(face);
+            edgesA.insert(edges.begin(), edges.end());
+        }
+        for (int face : b) {
+            if (face < 1 || face > target.faceCount() || std::find(a.begin(), a.end(), face) != a.end())
+                throw std::invalid_argument("Invalid or overlapping second blend face set");
+            for (int edge : target.faceBoundaryEdges(face)) if (edgesA.contains(edge)) common.insert(edge);
+        }
+        if (!common.empty()) {
+            std::vector<EdgeBlendItem> items;
+            for (int edge : common) items.push_back({edge, radius, radius});
+            auto fillet = edgeBlend(target, items);
+            if (fillet.ok()) return fillet;
+        }
+        BiTgte_Blend blend(target.shape(), radius, 1e-5, false);
+        for (int first : a) for (int second : b) blend.SetFaces(target.faceAt(first), target.faceAt(second));
+        blend.Perform(true);
+        if (!blend.IsDone() || !blend.NbSurfaces() || blend.Shape().IsNull() ||
+            !BRepCheck_Analyzer(blend.Shape()).IsValid() || BrepBody(blend.Shape()).solidCount() != target.solidCount())
+            return BodyResult::failure(ErrorCode::FilletFailed, "Cannot construct rolling-ball contact on the selected faces");
+        return BodyResult::success(BrepBody(blend.Shape()));
+    });
+}
+
+Result<BrepBody> ModelingOps::scaleBodyAnisotropic(const BrepBody& source, const Vec3& center, const Vec3& scale) {
+    return runGeometry([&] {
+        if (source.isNull() || !(scale.x > 0 && scale.y > 0 && scale.z > 0))
+            throw std::invalid_argument("Scale factors must be positive");
+        gp_GTrsf transform(gp_Mat(scale.x, 0, 0, 0, scale.y, 0, 0, 0, scale.z),
+            gp_XYZ(center.x * (1 - scale.x), center.y * (1 - scale.y), center.z * (1 - scale.z)));
+        return BodyResult::success(BrepBody(BRepBuilderAPI_GTransform(source.shape(), transform, true).Shape()));
+    });
+}
+
+Result<BrepBody> ModelingOps::extractGeometry(const BrepBody& source, const std::vector<int>& faces, bool whole) {
+    return runGeometry([&] {
+        if (source.isNull()) throw std::invalid_argument("Extract source is empty");
+        if (whole) return BodyResult::success(BrepBody(BRepBuilderAPI_Copy(source.shape()).Shape()));
+        if (faces.empty()) throw std::invalid_argument("Select at least one face to extract");
+        BRepBuilderAPI_Sewing sew;
+        for (int i : std::set<int>(faces.begin(), faces.end())) {
+            if (i < 1 || i > source.faceCount()) throw std::invalid_argument("Invalid extract face");
+            sew.Add(BRepBuilderAPI_Copy(source.faceAt(i)).Shape());
+        }
+        sew.Perform();
+        if (sew.SewedShape().IsNull()) throw std::runtime_error("Could not sew extracted faces");
+        return BodyResult::success(BrepBody(sew.SewedShape()));
+    });
 }
 
 } // namespace ugnx

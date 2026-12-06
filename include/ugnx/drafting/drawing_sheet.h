@@ -6,7 +6,11 @@
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/sheet_metal_ops.h"
 #include <string>
+#include <optional>
 #include <vector>
+
+class QPainter;
+class QTransform;
 
 namespace ugnx {
 
@@ -37,6 +41,9 @@ enum class StandardViewOrientation {
     SectionAA,
     DetailMagnified,
     SheetMetalFlatPattern,
+    HalfSectionAA,
+    BreakOutSection,
+    BrokenShaftView,
 };
 
 struct ProjectedLine2D {
@@ -55,6 +62,8 @@ struct ProjectedLine2D {
     double arcRadiusModelMm = 0.0; // Unscaled true model radius for 1-click Diameter/Radius dimensioning!
     double startAngleRad = 0.0;
     double endAngleRad = 0.0;
+    // Original straight edge crossing both break planes, in projected model coordinates.
+    std::optional<std::pair<Vec2, Vec2>> unbrokenModelEndpoints;
 };
 
 // GB/T 4457.4 Material-Specific Section Hatch Patterns
@@ -94,6 +103,18 @@ struct DraftingView {
     BoundingBox3D localBounds2D;
     std::vector<ProjectedLine2D> lines;
     std::vector<std::pair<Vec2, std::string>> viewNotes; // Bend callouts or labels
+    bool lockOrthographicAlignment = true;
+    Vec2 breakOutCenterLocalMm{0.0, 0.0};
+    double breakOutRadiusMm = 22.0;
+    double breakOutDepthMm = 0.0; // Offset into the body from sectionPlane along -normal
+    bool hasAxisBreak = false;
+    double breakGapStartModelMm = -20.0;
+    double breakGapEndModelMm = 20.0;
+    double breakVisualGapPaperMm = 6.0;
+    bool breakAlongY = false; // Evaluated before shortening the projection
+    bool useMaterialHatch = true;
+    [[nodiscard]] Vec2 sheetToModelPoint(Vec2 sheetPoint) const;
+    [[nodiscard]] Vec2 modelToSheetPoint(Vec2 modelPoint) const;
 };
 
 enum class Dimension2DKind {
@@ -105,6 +126,8 @@ enum class Dimension2DKind {
     Angular,
     ChamferC,
     HoleThreadCallout,
+    OrdinateX,
+    OrdinateY,
 };
 
 struct DraftingDimension2D {
@@ -120,6 +143,7 @@ struct DraftingDimension2D {
     std::string upperTol;           // e.g. "+0.021"
     std::string lowerTol;           // e.g. "0" or "-0.021"
     std::string overrideText;
+    Vec2 angularVertexSheetMm{0.0, 0.0};
 };
 
 enum class DraftingSymbolKind {
@@ -140,6 +164,7 @@ struct DraftingSymbol2D {
     std::string text = "Ra 1.6";
     int balloonNumber = 1;
     FeatureControlFrame fcf;
+    bool weldVGroove = false;
 };
 
 struct TitleBlockInfo {
@@ -182,10 +207,19 @@ struct DrawingSheet {
     std::vector<BomRow> bomRows;
 
     [[nodiscard]] Vec2 paperDimensionsMm() const noexcept;
+    [[nodiscard]] std::string serializeToJsonString() const;
+    bool deserializeFromJsonString(const std::string& jsonText, std::string* errorOut = nullptr);
 };
 
 class DraftingEngine {
 public:
+    static std::string buildHoleAndThreadCalloutText(const PartDocument* part, double pickedRadiusModelMm);
+    static ErrorCode exportBomToCsv(const DrawingSheet& sheet, const std::string& filePath,
+                                    std::string* errorOut = nullptr);
+    static ErrorCode exportMultiSheetToPdf(const std::vector<DrawingSheet>& sheets, const std::string& filePath,
+                                           std::string* errorOut = nullptr);
+    static ErrorCode computeAssemblyViewProjection(DraftingView& view, const AssemblyDocument& assy,
+                                                   const DraftingView* parentView = nullptr);
     // Exact OCCT HLRBRep_Algo + BRepAlgoAPI_Section + Auto Circle/Cylinder Centerline Projection!
     static ErrorCode computeViewProjection(
         DraftingView& viewInOut,
@@ -220,5 +254,18 @@ public:
     static ErrorCode exportSheetToSvg(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);
     static ErrorCode exportSheetToPdf(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);
 };
+
+// The canvas and vector exporters use the same paper-space construction geometry.
+namespace drafting_detail {
+struct AnnotationGeometry {
+    std::vector<std::vector<Vec2>> strokes;
+    std::vector<std::pair<Vec2, std::string>> labels;
+    struct Arc { Vec2 center; double radius, startRad, sweepRad; };
+    std::optional<Arc> arc;
+    void paint(QPainter& painter, const QTransform& paperToDevice) const;
+};
+std::optional<AnnotationGeometry> annotationGeometry(const DraftingDimension2D& dimension);
+std::optional<AnnotationGeometry> annotationGeometry(const DraftingSymbol2D& symbol);
+}
 
 } // namespace ugnx

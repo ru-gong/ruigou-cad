@@ -27,6 +27,7 @@ struct CommandDef {
     QString tooltipZh;
     QString shortcut;        // e.g. "X", "Ctrl+E", "Ctrl+Shift+D"
     CadIconId icon = CadIconId::Extrude;
+    bool showInRibbon = true;
     bool largeRibbonButton = true;
     QString ribbonTabZh;     // e.g. "主页", "曲线", "曲面", "同步建模", "钣金", "装配", "分析", "制图"
     QString ribbonTabEn;
@@ -44,6 +45,7 @@ class CommandRegistry {
 public:
     static const std::vector<CommandDef>& allCommands();
     static const CommandDef* findById(const QString& id);
+    static std::vector<const CommandDef*> commandsWithPrefix(const QString& prefix);
     static std::vector<const CommandDef*> commandsForWorkbench(AppWorkbench wb);
     static std::vector<const CommandDef*> search(const QString& query);
 };

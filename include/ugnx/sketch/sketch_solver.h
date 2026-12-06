@@ -46,8 +46,39 @@ struct SketchSnapResult {
     std::string badgeLabel; // "端点", "中点", "圆心", "交点", "H", "V", "⊥", "T"
 };
 
+struct SketchClosedRegion {
+    int regionId = 1;
+    BrepBody planarFace;
+    std::vector<Vec2> outerPolygonUV;
+    std::vector<std::vector<Vec2>> holePolygonsUV;
+    Vec2 interiorPointUV{0.0, 0.0};
+    double areaMm2 = 0.0;
+};
+
+struct SketchOpenEndDiagnostic {
+    int pointId = 0;
+    int curveId = 0;
+    Vec2 posUV{0.0, 0.0};
+    double nearestGapMm = 0.0;
+};
+
 class SketchSolverAndTools {
 public:
+    static std::vector<SketchClosedRegion> extractClosedRegions(const Sketch& sketch);
+    static Result<BrepBody> buildRegionProfileFace(const Sketch& sketch, const std::vector<int>& oneBasedRegionIds);
+    static bool makeCorner(Sketch& sketch, int curveIdA, const Vec2& keepSideA, int curveIdB, const Vec2& keepSideB);
+    static std::vector<int> patternLinear(Sketch& sketch, const std::vector<int>& curveIds,
+        const Vec2& dir1UV, int count1, double pitch1Mm,
+        const Vec2& dir2UV = {0.0, 1.0}, int count2 = 1, double pitch2Mm = 20.0);
+    static std::vector<int> patternCircular(Sketch& sketch, const std::vector<int>& curveIds,
+        const Vec2& centerUV, int totalCount, double spanAngleDeg = 360.0);
+    static void transformCurves(Sketch& sketch, const std::vector<int>& curveIds, const Vec2& translationUV,
+        const Vec2& pivotUV = {0.0, 0.0}, double rotateAngleRad = 0.0, double scaleFactor = 1.0);
+    static std::vector<int> intersect3DBodyWithSketchPlane(Sketch& sketch, const BrepBody& body);
+    static Result<int> importDxfIntoSketch(Sketch& sketch, const std::string& dxfFilePath, double scale = 1.0);
+    static std::vector<SketchOpenEndDiagnostic> findOpenProfileEnds(const Sketch& sketch, double gapHintRadiusMm = 3.0);
+    static std::vector<int> findMovableCurveIds(const Sketch& sketch);
+
     // Nonlinear Sparse Levenberg-Marquardt + QR Rank DOF Diagnosis Solver
     static SketchSolveReport solve(Sketch& sketch, const ExpressionTable* expressions = nullptr);
 

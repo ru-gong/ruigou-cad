@@ -2,11 +2,16 @@
 #include "ugnx/drafting/pmi_gdt.h"
 
 #include "ugnx/kernel/analysis_ops.h"
+#include "ugnx/core/standards_db.h"
 
+#include <nlohmann/json.hpp>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Section.hxx>
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRep_Builder.hxx>
+#include <TopoDS_Compound.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
 #include <GCPnts_UniformDeflection.hxx>
@@ -30,7 +35,6 @@
 #include <gp_Pnt2d.hxx>
 
 #include <QColor>
-#include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QMarginsF>
@@ -39,6 +43,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPdfWriter>
+#include <QSaveFile>
 #include <QPen>
 #include <QPolygonF>
 #include <QRectF>
@@ -46,15 +51,133 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <span>
 #include <unordered_map>
 
 namespace ugnx {
+
+static void to_json(nlohmann::json& j, const Vec2& p) { j = {p.x, p.y}; }
+static void from_json(const nlohmann::json& j, Vec2& p) {
+    p = {j.at(0).get<double>(), j.at(1).get<double>()};
+}
+static void to_json(nlohmann::json& j, const Vec3& p) { j = {p.x, p.y, p.z}; }
+static void from_json(const nlohmann::json& j, Vec3& p) {
+    p = {j.at(0).get<double>(), j.at(1).get<double>(), j.at(2).get<double>()};
+}
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CoordinateSystem, origin, xAxis, yAxis, zAxis)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(BoundingBox3D, minPt, maxPt)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TitleBlockInfo, companyName, drawingTitle, drawingNumber,
+    materialText, massText, scaleText, designer, checker, dateText, technicalRequirements)
+static void to_json(nlohmann::json& j, const ProjectedLine2D& p) {
+    j = {{"role",p.role}, {"polylinePaperMm",p.polylinePaperMm}, {"isCircleOrArc",p.isCircleOrArc},
+         {"arcCenterLocalMm",p.arcCenterLocalMm}, {"arcRadiusModelMm",p.arcRadiusModelMm},
+         {"startAngleRad",p.startAngleRad}, {"endAngleRad",p.endAngleRad}};
+    if (p.unbrokenModelEndpoints) j["unbrokenModelEndpoints"] = *p.unbrokenModelEndpoints;
+}
+static void from_json(const nlohmann::json& j, ProjectedLine2D& p) {
+    j.at("role").get_to(p.role);
+    j.at("polylinePaperMm").get_to(p.polylinePaperMm);
+    j.at("isCircleOrArc").get_to(p.isCircleOrArc);
+    j.at("arcCenterLocalMm").get_to(p.arcCenterLocalMm);
+    j.at("arcRadiusModelMm").get_to(p.arcRadiusModelMm);
+    j.at("startAngleRad").get_to(p.startAngleRad);
+    j.at("endAngleRad").get_to(p.endAngleRad);
+    if (j.contains("unbrokenModelEndpoints")) p.unbrokenModelEndpoints = j.at("unbrokenModelEndpoints").get<std::pair<Vec2,Vec2>>();
+    else p.unbrokenModelEndpoints.reset();
+}
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DraftingView, viewId, name, orientation, parentViewId,
+    sheetPositionMm, scale, showHiddenLines, showSmoothEdges, showAutoCenterlines, sectionLabel,
+    sectionPlane, hatchPattern, hatchPitchMm, sectionCutLineSheetMm, detailLabel,
+    detailCenterInParentMm, detailCaptureRadiusMm, localBounds2D, lines, viewNotes,
+    lockOrthographicAlignment, breakOutCenterLocalMm, breakOutRadiusMm, breakOutDepthMm,
+    hasAxisBreak, breakGapStartModelMm, breakGapEndModelMm, breakVisualGapPaperMm, breakAlongY, useMaterialHatch)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DraftingDimension2D, id, ownerViewId, kind, p1SheetMm,
+    p2SheetMm, textSheetMm, modelValue, prefix, fitCode, upperTol, lowerTol, overrideText, angularVertexSheetMm)
+
+static void to_json(nlohmann::json& j, const FeatureControlFrame& f) {
+    j = {{"characteristic", f.characteristic}, {"diameterZone", f.diameterZone},
+         {"toleranceValueMm", f.toleranceValueMm}, {"materialCondition", f.modifier},
+         {"primaryDatum", f.primaryDatum}, {"secondaryDatum", f.secondaryDatum},
+         {"tertiaryDatum", f.tertiaryDatum}};
+}
+static void from_json(const nlohmann::json& j, FeatureControlFrame& f) {
+    j.at("characteristic").get_to(f.characteristic);
+    j.at("diameterZone").get_to(f.diameterZone);
+    j.at("toleranceValueMm").get_to(f.toleranceValueMm);
+    j.at("materialCondition").get_to(f.modifier);
+    j.at("primaryDatum").get_to(f.primaryDatum);
+    j.at("secondaryDatum").get_to(f.secondaryDatum);
+    j.at("tertiaryDatum").get_to(f.tertiaryDatum);
+}
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DraftingSymbol2D, id, ownerViewId, kind, attachSheetMm,
+    elbowSheetMm, text, balloonNumber, fcf, weldVGroove)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(BomRow, itemNumber, partNumber, partName, materialName,
+    quantity, unitMassKg, totalMassKg)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DrawingSheet, sheetId, sheetName, size, standard,
+    titleBlock, views, dimensions, symbols, bomRows)
+
+// JSON numbers cannot represent infinity or NaN. Keep their binary64 bits
+// (including NaN payloads) when an unevaluated drawing contains such a value.
+static void encodeNonFiniteNumbers(nlohmann::json& value) {
+    if (value.is_structured()) {
+        for (auto& child : value) encodeNonFiniteNumbers(child);
+    } else if (value.is_number_float()) {
+        const double number = value.get<double>();
+        if (!std::isfinite(number)) value = {{"ieee754", std::bit_cast<std::uint64_t>(number)}};
+    }
+}
+
+std::string DrawingSheet::serializeToJsonString() const {
+    nlohmann::json root = *this;
+    encodeNonFiniteNumbers(root);
+    root["format"] = "UGNX_DRAWING_SHEET_V4";
+    return root.dump();
+}
+
+bool DrawingSheet::deserializeFromJsonString(const std::string& jsonText, std::string* errorOut) {
+    try {
+        auto root = nlohmann::json::parse(jsonText, [](int, nlohmann::json::parse_event_t event,
+                                                             nlohmann::json& value) {
+            if (event == nlohmann::json::parse_event_t::object_end && value.size() == 1 && value.contains("ieee754")) {
+                value = std::bit_cast<double>(value.at("ieee754").get<std::uint64_t>());
+            }
+            return true;
+        });
+        if (root.at("format") != "UGNX_DRAWING_SHEET_V4") {
+            throw std::runtime_error("Unsupported drawing sheet format");
+        }
+        const nlohmann::json viewDefaults = DraftingView{};
+        for (auto& view : root.at("views")) {
+            for (const char* key : {"lockOrthographicAlignment", "breakOutCenterLocalMm", "breakOutRadiusMm",
+                                    "breakOutDepthMm", "hasAxisBreak", "breakGapStartModelMm", "breakGapEndModelMm",
+                                    "breakVisualGapPaperMm", "breakAlongY", "useMaterialHatch"}) {
+                if (!view.contains(key)) view[key] = viewDefaults.at(key);
+            }
+        }
+        for (auto& dim : root.at("dimensions")) {
+            if (!dim.contains("angularVertexSheetMm")) dim["angularVertexSheetMm"] = Vec2{};
+        }
+        for (auto& sym : root.at("symbols")) {
+            if (!sym.contains("weldVGroove")) sym["weldVGroove"] = false;
+        }
+        *this = root.get<DrawingSheet>();
+        if (errorOut) errorOut->clear();
+        return true;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = ex.what();
+        return false;
+    }
+}
 
 namespace {
 
@@ -141,6 +264,7 @@ gp_Ax2 buildViewProjectorAx2(
     const gp_Pnt loc(center.x, center.y, center.z);
     switch (orient) {
     case StandardViewOrientation::Front:
+    case StandardViewOrientation::BrokenShaftView:
     case StandardViewOrientation::SheetMetalFlatPattern:
         // Observer at -Y looking toward +Y; +X right, +Z up
         return gp_Ax2(loc, gp_Dir(0.0, -1.0, 0.0), gp_Dir(1.0, 0.0, 0.0));
@@ -164,7 +288,9 @@ gp_Ax2 buildViewProjectorAx2(
         return gp_Ax2(loc, gp_Dir(1.0, -1.0, 1.0), gp_Dir(1.0, 1.0, 0.0));
     case StandardViewOrientation::Trimetric:
         return gp_Ax2(loc, gp_Dir(1.25, -1.65, 0.95), gp_Dir(1.65, 1.25, 0.0));
-    case StandardViewOrientation::SectionAA: {
+    case StandardViewOrientation::SectionAA:
+    case StandardViewOrientation::BreakOutSection:
+    case StandardViewOrientation::HalfSectionAA: {
         const Vec3 n = sectionPlane.zAxis.normalized();
         Vec3 vx = sectionPlane.xAxis.normalized();
         if (std::abs(n.dot(vx)) > 0.98) {
@@ -696,7 +822,8 @@ std::string formatDimensionLabel(const DraftingDimension2D& dim) {
 }
 
 // Shared high-precision QPainter renderer used by exportSheetToPdf
-void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, const QRectF& paperRectPx) {
+void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, const QRectF& paperRectPx,
+                                  size_t pageNumber, size_t pageCount) {
     const Vec2 paperMm = sheet.paperDimensionsMm();
     const double W = paperMm.x;
     const double H = paperMm.y;
@@ -826,7 +953,8 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
     painter.drawText(toRect(tbX + 2.0, tbY + 49.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("标准: GB/T 14689 (第一角投影)"));
     painter.drawText(toRect(tbX + 2.0, tbY + 42.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("单位: 毫米 (mm)"));
     painter.drawText(toRect(tbX + 2.0, tbY + 35.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("状态: 正式工程图"));
-    painter.drawText(toRect(tbX + 2.0, tbY + 28.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("页码: 第 1 页 / 共 1 页"));
+    painter.drawText(toRect(tbX + 2.0, tbY + 28.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignVCenter | Qt::AlignLeft,
+                     QStringLiteral("第 %1 页 / 共 %2 页").arg(pageNumber).arg(pageCount));
 
     // Material / Mass / Scale cells
     painter.setFont(makeFontMm(2.2, false));
@@ -1005,7 +1133,7 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
         }
 
         // Section / Detail / Scaled view header & caption
-        if (view.orientation == StandardViewOrientation::SectionAA) {
+        if (view.orientation == StandardViewOrientation::SectionAA || view.orientation == StandardViewOrientation::HalfSectionAA) {
             const std::string lbl = view.sectionLabel.empty() ? "A" : view.sectionLabel;
             std::string cap = lbl + "-" + lbl;
             if (std::abs(view.scale - 1.0) > 1e-3) {
@@ -1045,7 +1173,7 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
             painter.restore();
         };
 
-        if (view.orientation == StandardViewOrientation::SectionAA) {
+        if (view.orientation == StandardViewOrientation::SectionAA || view.orientation == StandardViewOrientation::HalfSectionAA) {
             Vec2 cutA{0.0, 0.0};
             Vec2 cutB{0.0, 0.0};
             bool hasCutLine = false;
@@ -1135,6 +1263,11 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
 
     for (const DraftingDimension2D& dim : sheet.dimensions) {
         painter.setPen(makeMmPen(QColor(10, 14, 18), 0.25));
+        if (auto g = drafting_detail::annotationGeometry(dim)) {
+            painter.setFont(makeFontMm(3.2));
+            g->paint(painter,QTransform(sx,0,0,-sy,paperRectPx.left(),paperRectPx.bottom()));
+            continue;
+        }
         const std::string mainTxt = formatDimensionLabel(dim);
         const QString qMainTxt = QString::fromUtf8(mainTxt.c_str());
         const QString qUpper = QString::fromUtf8(dim.upperTol.c_str());
@@ -1205,7 +1338,7 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
                 drawIsoArrow(d2, (d1 - d2).normalized());
             }
 
-            const Vec2 mid = (d1 + d2) * 0.5 + extDir * 2.4;
+            const Vec2 mid = dim.textSheetMm + extDir * 2.4;
             const QPointF midPx = toPt(mid.x, mid.y);
             double deg = std::atan2(measureDir.y, measureDir.x) * (180.0 / kPi);
             if (deg > 90.0) deg -= 180.0;
@@ -1230,6 +1363,11 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
     // 8. Render GD&T Frames, Surface Roughness, Datum Triangles & Balloons
     for (const DraftingSymbol2D& sym : sheet.symbols) {
         painter.setPen(makeMmPen(QColor(10, 14, 18), 0.25));
+        if (auto g = drafting_detail::annotationGeometry(sym)) {
+            painter.setFont(makeFontMm(3.2));
+            g->paint(painter,QTransform(sx,0,0,-sy,paperRectPx.left(),paperRectPx.bottom()));
+            continue;
+        }
         switch (sym.kind) {
         case DraftingSymbolKind::BalloonCallout: {
             const double rBalloon = 3.6;
@@ -1279,7 +1417,8 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
             break;
         }
         case DraftingSymbolKind::SurfaceRoughness: {
-            const Vec2 tip = sym.attachSheetMm;
+            const Vec2 tip = sym.elbowSheetMm;
+            painter.drawLine(toPt(sym.attachSheetMm.x,sym.attachSheetMm.y),toPt(tip.x,tip.y));
             const double h1 = 3.6;
             const double h2 = 7.4;
             const double tan30 = 0.57735026919;
@@ -1305,26 +1444,7 @@ void renderDrawingSheetToQPainter(QPainter& painter, const DrawingSheet& sheet, 
                 QString::fromUtf8(sym.text.c_str()));
             break;
         }
-        case DraftingSymbolKind::DatumTriangle: {
-            const Vec2 base = sym.attachSheetMm;
-            QPolygonF tri;
-            tri << toPt(base.x - 2.2, base.y) << toPt(base.x + 2.2, base.y) << toPt(base.x, base.y + 3.6);
-            painter.save();
-            painter.setBrush(QColor(10, 14, 18));
-            painter.drawPolygon(tri);
-            painter.restore();
-            painter.drawLine(toPt(base.x, base.y + 3.6), toPt(base.x, base.y + 8.0));
-            painter.fillRect(toRect(base.x - 3.2, base.y + 8.0, 6.4, 6.4), Qt::white);
-            painter.drawRect(toRect(base.x - 3.2, base.y + 8.0, 6.4, 6.4));
-            painter.setFont(makeFontMm(3.1, true));
-            painter.drawText(
-                toRect(base.x - 3.2, base.y + 8.0, 6.4, 6.4),
-                Qt::AlignCenter,
-                QString::fromUtf8(sym.text.empty() ? "A" : sym.text.c_str()));
-            break;
-        }
-        case DraftingSymbolKind::LeaderNote:
-        case DraftingSymbolKind::WeldSymbol: {
+        case DraftingSymbolKind::LeaderNote: {
             painter.drawLine(toPt(sym.attachSheetMm.x, sym.attachSheetMm.y), toPt(sym.elbowSheetMm.x, sym.elbowSheetMm.y));
             painter.drawLine(toPt(sym.elbowSheetMm.x, sym.elbowSheetMm.y), toPt(sym.elbowSheetMm.x + 16.0, sym.elbowSheetMm.y));
             drawIsoArrow(sym.attachSheetMm, (sym.elbowSheetMm - sym.attachSheetMm).normalized());
@@ -1408,10 +1528,294 @@ Vec2 DrawingSheet::paperDimensionsMm() const noexcept {
 // DraftingEngine Implementation
 // ============================================================================
 
-ErrorCode DraftingEngine::computeViewProjection(
+Vec2 DraftingView::sheetToModelPoint(Vec2 sheetPoint) const {
+    const double factor = std::max(0.02, scale);
+    Vec2 local = (sheetPoint - sheetPositionMm) / factor;
+    if (hasAxisBreak) {
+        double& coord = breakAlongY ? local.y : local.x;
+        const double midpoint = (breakGapStartModelMm + breakGapEndModelMm) * 0.5;
+        const double shift = (breakGapEndModelMm - breakGapStartModelMm - breakVisualGapPaperMm / factor) * 0.5;
+        coord += (coord < midpoint ? -shift : shift);
+    }
+    return local;
+}
+
+Vec2 DraftingView::modelToSheetPoint(Vec2 modelPoint) const {
+    const double factor = std::max(0.02,scale);
+    Vec2 local = modelPoint * factor;
+    if (hasAxisBreak) {
+        double& coord = breakAlongY ? local.y : local.x;
+        const double midpoint = (breakGapStartModelMm + breakGapEndModelMm)*factor*0.5;
+        const double shift = ((breakGapEndModelMm-breakGapStartModelMm)*factor-breakVisualGapPaperMm)*0.5;
+        coord += coord < midpoint ? shift : -shift;
+    }
+    return sheetPositionMm + local;
+}
+
+namespace drafting_detail {
+static void addArrow(AnnotationGeometry& g, Vec2 tip, Vec2 towardsTail) {
+    const Vec2 u = towardsTail.normalized(), n{-u.y, u.x};
+    g.strokes.push_back({tip + u*2.5 + n*0.5, tip, tip + u*2.5 - n*0.5});
+}
+
+std::optional<AnnotationGeometry> annotationGeometry(const DraftingDimension2D& dim) {
+    AnnotationGeometry g;
+    const Vec2 text = dim.textSheetMm;
+    std::string label = formatDimensionLabel(dim);
+    if (dim.kind == Dimension2DKind::Angular && dim.overrideText.empty()) label += "°";
+    if (!dim.upperTol.empty() || !dim.lowerTol.empty()) label += " (" + dim.upperTol + "/" + dim.lowerTol + ")";
+    switch (dim.kind) {
+    case Dimension2DKind::Angular: {
+        const Vec2 vertex = dim.angularVertexSheetMm;
+        Vec2 u = (dim.p1SheetMm-vertex).normalized(), v = (dim.p2SheetMm-vertex).normalized();
+        if (u.cross(v) < 0) std::swap(u,v);
+        const double radius = std::max(2.0, (text-vertex).length());
+        g.arc = AnnotationGeometry::Arc{vertex, radius, std::atan2(u.y,u.x), std::atan2(u.cross(v),u.dot(v))};
+        for (Vec2 dir : {u,v}) g.strokes.push_back({vertex, vertex + dir*(radius+1.2)});
+        addArrow(g, vertex+u*radius, {-u.y,u.x});
+        addArrow(g, vertex+v*radius, {v.y,-v.x});
+        g.labels.emplace_back(text + Vec2{0,1}, label);
+        break;
+    }
+    case Dimension2DKind::OrdinateX:
+    case Dimension2DKind::OrdinateY: {
+        const Vec2 p = dim.p2SheetMm;
+        const Vec2 corner = dim.kind == Dimension2DKind::OrdinateX ? Vec2{p.x,text.y} : Vec2{text.x,p.y};
+        g.strokes.push_back({p, corner, text});
+        g.strokes.push_back({p - Vec2{1,1}, p + Vec2{1,1}});
+        const Vec2 origin = dim.p1SheetMm;
+        g.strokes.push_back({origin-Vec2{1.4,0}, origin+Vec2{1.4,0}});
+        g.strokes.push_back({origin-Vec2{0,1.4}, origin+Vec2{0,1.4}});
+        g.labels.emplace_back(text+Vec2{0,0.8}, label);
+        break;
+    }
+    case Dimension2DKind::ChamferC:
+    case Dimension2DKind::HoleThreadCallout: {
+        const auto split = label.find(" / ");
+        const std::string first = label.substr(0,split);
+        const std::string second = split == std::string::npos ? "" : label.substr(split+3);
+        const auto width = [](const std::string& s) { return QString::fromStdString(s).size()*2.7; };
+        const double shelf = std::max({12.0, width(first)+2.0, width(second)+2.0});
+        const double sign = text.x < dim.p1SheetMm.x ? -1 : 1;
+        g.strokes.push_back({dim.p1SheetMm, text, text+Vec2{sign*shelf,0}});
+        addArrow(g, dim.p1SheetMm, text-dim.p1SheetMm);
+        const Vec2 left{text.x + (sign < 0 ? -shelf : 0) + 0.8, text.y};
+        g.labels.emplace_back(left+Vec2{0,0.8},first);
+        if (!second.empty()) g.labels.emplace_back(left-Vec2{0,3.8},second);
+        break;
+    }
+    default: return std::nullopt;
+    }
+    return g;
+}
+
+std::optional<AnnotationGeometry> annotationGeometry(const DraftingSymbol2D& sym) {
+    AnnotationGeometry g;
+    const Vec2 a = sym.attachSheetMm, e = sym.elbowSheetMm;
+    if (sym.kind == DraftingSymbolKind::DatumTriangle) {
+        const Vec2 u = (e-a).normalized(), n{-u.y,u.x};
+        const Vec2 tip = a + u*3.8;
+        g.strokes.push_back({a-n*2.2, a+n*2.2, tip, a-n*2.2});
+        g.strokes.push_back({tip,e});
+        const double w = std::max(6.5, 2.6 * QString::fromStdString(sym.text).size()+2);
+        g.strokes.push_back({e+Vec2{0,-3}, e+Vec2{w,-3}, e+Vec2{w,3}, e+Vec2{0,3}, e+Vec2{0,-3}});
+        g.labels.emplace_back(e+Vec2{1.4,-1.1}, sym.text.empty() ? "A" : sym.text);
+    } else if (sym.kind == DraftingSymbolKind::WeldSymbol) {
+        g.strokes.push_back({a,e,e+Vec2{20,0}});
+        addArrow(g,a,e-a);
+        for (int x=0; x<20; x+=4) g.strokes.push_back({e+Vec2{double(x),-1.5}, e+Vec2{double(x+2),-1.5}});
+        if (sym.weldVGroove) g.strokes.push_back({e+Vec2{8,3.6},e+Vec2{10,0},e+Vec2{12,3.6}});
+        else g.strokes.push_back({e+Vec2{9,0},e+Vec2{9,3.6},e+Vec2{12.6,0}});
+        g.labels.emplace_back(e+Vec2{0.8,0.8},sym.text);
+    } else {
+        return std::nullopt;
+    }
+    return g;
+}
+
+void AnnotationGeometry::paint(QPainter& painter, const QTransform& paperToDevice) const {
+    auto point = [&](Vec2 p){ return paperToDevice.map(QPointF(p.x,p.y)); };
+    for (const auto& stroke : strokes) {
+        QPolygonF polygon;
+        for (Vec2 p : stroke) polygon << point(p);
+        painter.drawPolyline(polygon);
+    }
+    if (arc) {
+        const Vec2 r{arc->radius,arc->radius};
+        const QRectF rect(point(arc->center-r),point(arc->center+r));
+        QPainterPath path;
+        const double start = arc->startRad*180/kPi, sweep = arc->sweepRad*180/kPi;
+        path.arcMoveTo(rect.normalized(),start);
+        path.arcTo(rect.normalized(),start,sweep);
+        painter.strokePath(path,painter.pen());
+    }
+    for (const auto& [p,label] : labels) painter.drawText(point(p),QString::fromStdString(label));
+}
+} // namespace drafting_detail
+
+namespace {
+using Layer = ProjectedLine2D::LayerRole;
+
+// Split segments at every boundary crossing before classifying the open intervals.
+// Joining adjacent intervals preserves the polylines and uncut analytic circles.
+template<class Crossings, class Contains>
+void appendClippedLines(const std::vector<ProjectedLine2D>& lines, Crossings crossings, Contains contains,
+                        Vec2 shift, std::vector<ProjectedLine2D>& output) {
+    for (const auto& src : lines) {
+        std::vector<Vec2> strip;
+        auto flush = [&] {
+            if (strip.size() < 2) return;
+            ProjectedLine2D piece;
+            piece.role = src.role;
+            piece.unbrokenModelEndpoints = src.unbrokenModelEndpoints;
+            piece.isCircleOrArc = src.isCircleOrArc;
+            piece.arcRadiusModelMm = src.arcRadiusModelMm;
+            piece.arcCenterLocalMm = src.arcCenterLocalMm + shift;
+            piece.startAngleRad = src.startAngleRad;
+            piece.endAngleRad = src.endAngleRad;
+            if (src.isCircleOrArc && (strip.front() - strip.back()).lengthSq() > 1e-10) {
+                const Vec2 first = strip.front() - piece.arcCenterLocalMm, last = strip.back() - piece.arcCenterLocalMm;
+                piece.startAngleRad = std::atan2(first.y, first.x);
+                piece.endAngleRad = std::atan2(last.y, last.x);
+            }
+            piece.polylinePaperMm.swap(strip);
+            output.push_back(std::move(piece));
+        };
+        for (size_t i = 1; i < src.polylinePaperMm.size(); ++i) {
+            const Vec2 a = src.polylinePaperMm[i-1], delta = src.polylinePaperMm[i] - a;
+            if (delta.lengthSq() < 1e-14) continue;
+            std::vector<double> cuts{0, 1};
+            crossings(a, delta, cuts);
+            std::sort(cuts.begin(), cuts.end());
+            for (size_t j = 1; j < cuts.size(); ++j) {
+                const double lo = cuts[j-1], hi = cuts[j];
+                if (hi - lo < 1e-9) continue;
+                if (!contains(a + delta * ((lo + hi) * 0.5))) { flush(); continue; }
+                if (strip.empty()) strip.push_back(a + delta * lo + shift);
+                strip.push_back(a + delta * hi + shift);
+            }
+        }
+        flush();
+    }
+}
+
+void appendHalfPlane(const std::vector<ProjectedLine2D>& lines, Vec2 normal, double limit, Vec2 shift,
+                     std::vector<ProjectedLine2D>& output) {
+    appendClippedLines(lines, [&](Vec2 a, Vec2 delta, auto& cuts) {
+        if (std::abs(delta.dot(normal)) < 1e-12) return;
+        const double t = (limit - a.dot(normal)) / delta.dot(normal);
+        if (t > 0 && t < 1) cuts.push_back(t);
+    }, [&](Vec2 point) { return point.dot(normal) <= limit; }, shift, output);
+}
+
+bool shortenProjection(DraftingView& view) {
+    updateViewLocalBounds(view);
+    BoundingBox3D box;
+    for (const auto& line : view.lines) {
+        if (line.role != Layer::VisibleOuter) continue;
+        for (Vec2 p : line.polylinePaperMm) box.expand(Vec3{p.x,p.y,0.0});
+    }
+    if (!box.valid()) return false;
+    view.breakAlongY = box.size().y > box.size().x;
+    const Vec2 axis = view.breakAlongY ? Vec2{0,1} : Vec2{1,0};
+    const Vec2 across{axis.y, axis.x};
+    const double scale = std::max(0.02, view.scale);
+    const double start = view.breakGapStartModelMm * scale, end = view.breakGapEndModelMm * scale;
+    const double shift = (end - start - view.breakVisualGapPaperMm) * 0.5;
+    if (start <= (view.breakAlongY ? box.minPt.y : box.minPt.x) ||
+        end >= (view.breakAlongY ? box.maxPt.y : box.maxPt.x) || shift <= 0 || view.breakVisualGapPaperMm <= 0)
+        return false;
+    auto original = std::move(view.lines);
+    view.lines.clear();
+    for (auto& line : original) {
+        if (line.isCircleOrArc || line.polylinePaperMm.size()!=2) continue;
+        const Vec2 a=line.polylinePaperMm.front(), b=line.polylinePaperMm.back();
+        if (std::min(a.dot(axis),b.dot(axis))<start && std::max(a.dot(axis),b.dot(axis))>end)
+            line.unbrokenModelEndpoints = std::make_pair(a/scale,b/scale);
+    }
+    for (int side : {1, -1}) {
+        const double cut = side == 1 ? start : end;
+        const Vec2 offset = axis * (side * shift);
+        appendHalfPlane(original, axis * side, cut * side, offset, view.lines);
+        double low = std::numeric_limits<double>::infinity(), high = -low;
+        for (const auto& line : original) {
+            if (line.role != Layer::VisibleOuter) continue;
+            for (size_t i = 1; i < line.polylinePaperMm.size(); ++i) {
+                const Vec2 a = line.polylinePaperMm[i-1], d = line.polylinePaperMm[i] - a;
+                if (std::abs(d.dot(axis)) < 1e-10) continue;
+                const double t = (cut - a.dot(axis)) / d.dot(axis);
+                if (t < 0 || t > 1) continue;
+                const double v = (a + d*t).dot(across);
+                low = std::min(low, v); high = std::max(high, v);
+            }
+        }
+        if (low < high) {
+            ProjectedLine2D wave;
+            wave.role = Layer::VisibleSmooth;
+            const double amplitude = std::min({2.5, (high-low)*0.16, view.breakVisualGapPaperMm*0.3});
+            for (int i = 0; i <= 40; ++i) {
+                const double t = i / 40.0;
+                wave.polylinePaperMm.push_back(axis*(cut + amplitude*std::sin(2*kPi*t)) + offset +
+                                               across*(low + (high-low)*t));
+            }
+            view.lines.push_back(std::move(wave));
+        }
+    }
+    view.hasAxisBreak = true;
+    return true;
+}
+
+void combineLocalSection(DraftingView& view, const std::vector<ProjectedLine2D>& outside,
+                         const std::vector<ProjectedLine2D>& inside) {
+    if (view.orientation == StandardViewOrientation::HalfSectionAA) {
+        appendHalfPlane(outside, {1,0}, 0, {}, view.lines);
+        appendHalfPlane(inside, {-1,0}, 0, {}, view.lines);
+        updateViewLocalBounds(view);
+        view.lines.push_back({Layer::Centerline, {{0, view.localBounds2D.minPt.y-2}, {0, view.localBounds2D.maxPt.y+2}}});
+        return;
+    }
+    ProjectedLine2D wave;
+    wave.role = Layer::VisibleSmooth;
+    QPolygonF polygon;
+    for (int i = 0; i <= 144; ++i) {
+        const double a = i * (2*kPi/144);
+        const double r = view.breakOutRadiusMm * (1 + 0.035*std::sin(9*a) + 0.018*std::sin(13*a));
+        const Vec2 p = view.breakOutCenterLocalMm + Vec2{std::cos(a),std::sin(a)}*r;
+        wave.polylinePaperMm.push_back(p);
+        polygon << QPointF(p.x,p.y);
+    }
+    auto crossings = [&](Vec2 p, Vec2 delta, std::vector<double>& cuts) {
+        for (size_t i = 1; i < wave.polylinePaperMm.size(); ++i) {
+            const Vec2 a = wave.polylinePaperMm[i-1], edge = wave.polylinePaperMm[i] - a;
+            const double det = delta.cross(edge);
+            if (std::abs(det) < 1e-12) continue;
+            const double t = (a-p).cross(edge)/det, u = (a-p).cross(delta)/det;
+            if (t>0 && t<1 && u>=0 && u<=1) cuts.push_back(t);
+        }
+    };
+    auto within = [&](Vec2 p) { return polygon.containsPoint({p.x,p.y}, Qt::OddEvenFill); };
+    appendClippedLines(outside, crossings, [&](Vec2 p){ return !within(p); }, {}, view.lines);
+    appendClippedLines(inside, crossings, within, {}, view.lines);
+    view.lines.push_back(std::move(wave));
+}
+
+bool isNonSectionedComponent(const AssemblyComponent& component) {
+    if (component.isStandardFastenerOrShaft) return true;
+    QString name = QString::fromStdString(component.instanceName + " " + component.part->partName()).toUpper();
+    name.remove(' ').replace("GB/T", "GB");
+    for (const char* key : {"GB5783","GB70","GB6170","GB97","GB93","GB119","GB1096","GB894",
+                            "螺栓","螺钉","螺母","垫圈","销","键","挡圈"}) {
+        if (name.contains(QString::fromUtf8(key))) return true;
+    }
+    return false;
+}
+
+ErrorCode projectBodies(
     DraftingView& viewInOut,
     const std::vector<BrepBody>& modelBodies,
-    const DraftingView* parentView) {
+    const DraftingView* parentView,
+    const std::vector<BrepBody>& nonSectioned,
+    bool exteriorOnly = false) {
     viewInOut.lines.clear();
     viewInOut.viewNotes.clear();
     const double viewScale = std::max(0.02, viewInOut.scale);
@@ -1524,9 +1928,14 @@ ErrorCode DraftingEngine::computeViewProjection(
     occ::handle<HLRBRep_Algo> hlr = new HLRBRep_Algo();
     std::vector<BrepBody> bodiesForCenterlines;
 
-    if (viewInOut.orientation == StandardViewOrientation::SectionAA) {
-        const Vec3 secOrig = viewInOut.sectionPlane.origin;
+    const bool half = viewInOut.orientation == StandardViewOrientation::HalfSectionAA;
+    const bool breakout = viewInOut.orientation == StandardViewOrientation::BreakOutSection;
+    if (breakout && !(viewInOut.breakOutRadiusMm > 0)) return ErrorCode::InvalidInput;
+    const bool section = !exteriorOnly && (half || breakout || viewInOut.orientation == StandardViewOrientation::SectionAA);
+    const bool hideEdges = viewInOut.showHiddenLines && !half;
+    if (section) {
         const Vec3 secNorm = viewInOut.sectionPlane.zAxis.normalized();
+        const Vec3 secOrig = viewInOut.sectionPlane.origin - secNorm * (breakout ? viewInOut.breakOutDepthMm : 0.0);
         const gp_Pln cutPln(
             gp_Pnt(secOrig.x, secOrig.y, secOrig.z),
             gp_Dir(secNorm.x, secNorm.y, secNorm.z));
@@ -1536,6 +1945,13 @@ ErrorCode DraftingEngine::computeViewProjection(
 
         int bodyHatchIdx = 0;
         for (const BrepBody& srcBody : validBodies) {
+            if (std::any_of(nonSectioned.begin(), nonSectioned.end(), [&](const BrepBody& other) {
+                    return other.shape().IsSame(srcBody.shape());
+                })) {
+                hlr->Add(srcBody.shape());
+                bodiesForCenterlines.push_back(srcBody);
+                continue;
+            }
             // 1. Exact cut loops via BRepAlgoAPI_Section + 45-degree hatch generation
             NCollection_List<TopoDS_Shape> secArgs;
             NCollection_List<TopoDS_Shape> secTools;
@@ -1581,10 +1997,36 @@ ErrorCode DraftingEngine::computeViewProjection(
                     }
                 }
             }
-            if (!addedHalfSolid) {
+            if (!addedHalfSolid && (srcBody.boundingBox().center() - secOrig).dot(secNorm) <= 1e-3) {
                 hlr->Add(srcBody.shape());
                 bodiesForCenterlines.push_back(srcBody);
             }
+        }
+        // Put the hatch strokes back on their exact cutting plane for OCCT visibility
+        // testing. Through holes and gaps between fasteners consequently retain hatch.
+        if (!nonSectioned.empty() && !viewInOut.lines.empty()) {
+            TopoDS_Compound hatchEdges;
+            BRep_Builder builder;
+            builder.MakeCompound(hatchEdges);
+            const gp_Pnt planeCenter = ax2.Location().Translated(
+                gp_Vec(ax2.Direction()) * (secOrig - modelCenter).dot(secNorm));
+            auto toWorld = [&](Vec2 p) {
+                return planeCenter.Translated(gp_Vec(ax2.XDirection()) * (p.x/viewScale) +
+                                              gp_Vec(ax2.YDirection()) * (p.y/viewScale));
+            };
+            for (const auto& hatch : viewInOut.lines) {
+                builder.Add(hatchEdges, BRepBuilderAPI_MakeEdge(toWorld(hatch.polylinePaperMm.front()),
+                                                                toWorld(hatch.polylinePaperMm.back())).Edge());
+            }
+            occ::handle<HLRBRep_Algo> mask = new HLRBRep_Algo;
+            for (const auto& body : nonSectioned) mask->Add(body.shape());
+            mask->Add(hatchEdges);
+            mask->Projector(projector);
+            mask->Update();
+            mask->Hide();
+            viewInOut.lines.clear();
+            extractHlrCompoundEdges(HLRBRep_HLRToShape(mask).VCompound(hatchEdges), Layer::SectionHatch,
+                                    viewScale, viewInOut.lines);
         }
     } else {
         for (const BrepBody& srcBody : validBodies) {
@@ -1593,50 +2035,97 @@ ErrorCode DraftingEngine::computeViewProjection(
         }
     }
 
-    hlr->Projector(projector);
-    hlr->Update();
-    hlr->Hide();
+    if (!bodiesForCenterlines.empty()) {
+        hlr->Projector(projector);
+        hlr->Update();
+        hlr->Hide();
 
-    HLRBRep_HLRToShape hlrShapes(hlr);
+        HLRBRep_HLRToShape hlrShapes(hlr);
 
-    extractHlrCompoundEdges(
-        hlrShapes.VCompound(),
-        ProjectedLine2D::LayerRole::VisibleOuter,
-        viewScale,
-        viewInOut.lines);
-    extractHlrCompoundEdges(
-        hlrShapes.OutLineVCompound(),
-        ProjectedLine2D::LayerRole::VisibleOuter,
-        viewScale,
-        viewInOut.lines);
-
-    if (viewInOut.showSmoothEdges) {
         extractHlrCompoundEdges(
-            hlrShapes.Rg1LineVCompound(),
-            ProjectedLine2D::LayerRole::VisibleSmooth,
+            hlrShapes.VCompound(),
+            ProjectedLine2D::LayerRole::VisibleOuter,
             viewScale,
             viewInOut.lines);
+        extractHlrCompoundEdges(
+            hlrShapes.OutLineVCompound(),
+            ProjectedLine2D::LayerRole::VisibleOuter,
+            viewScale,
+            viewInOut.lines);
+
+        if (viewInOut.showSmoothEdges) {
+            extractHlrCompoundEdges(
+                hlrShapes.Rg1LineVCompound(),
+                ProjectedLine2D::LayerRole::VisibleSmooth,
+                viewScale,
+                viewInOut.lines);
+        }
+
+        if (hideEdges && section && !nonSectioned.empty()) {
+            for (const auto& solid : bodiesForCenterlines) {
+                if (std::any_of(nonSectioned.begin(),nonSectioned.end(),[&](const auto& body){
+                    return body.shape().IsSame(solid.shape());
+                })) continue;
+                extractHlrCompoundEdges(hlrShapes.HCompound(solid.shape()),Layer::HiddenDashed,viewScale,viewInOut.lines);
+                extractHlrCompoundEdges(hlrShapes.OutLineHCompound(solid.shape()),Layer::HiddenDashed,viewScale,viewInOut.lines);
+            }
+        } else if (hideEdges) {
+            extractHlrCompoundEdges(
+                hlrShapes.HCompound(),
+                ProjectedLine2D::LayerRole::HiddenDashed,
+                viewScale,
+                viewInOut.lines);
+            extractHlrCompoundEdges(
+                hlrShapes.OutLineHCompound(),
+                ProjectedLine2D::LayerRole::HiddenDashed,
+                viewScale,
+                viewInOut.lines);
+        }
+
+        if (viewInOut.showAutoCenterlines) {
+            emitAutoCenterlines(bodiesForCenterlines, hlr->Projector(), viewScale, viewInOut.lines);
+        }
     }
 
-    if (viewInOut.showHiddenLines) {
-        extractHlrCompoundEdges(
-            hlrShapes.HCompound(),
-            ProjectedLine2D::LayerRole::HiddenDashed,
-            viewScale,
-            viewInOut.lines);
-        extractHlrCompoundEdges(
-            hlrShapes.OutLineHCompound(),
-            ProjectedLine2D::LayerRole::HiddenDashed,
-            viewScale,
-            viewInOut.lines);
+    if (section && (half || breakout)) {
+        auto cut = std::move(viewInOut.lines);
+        const auto result = projectBodies(viewInOut, modelBodies, parentView, nonSectioned, true);
+        if (result != ErrorCode::Ok) return result;
+        auto exterior = std::move(viewInOut.lines);
+        viewInOut.lines.clear();
+        combineLocalSection(viewInOut, exterior, cut);
     }
-
-    if (viewInOut.showAutoCenterlines) {
-        emitAutoCenterlines(bodiesForCenterlines, hlr->Projector(), viewScale, viewInOut.lines);
+    if (!exteriorOnly && (viewInOut.orientation == StandardViewOrientation::BrokenShaftView || viewInOut.hasAxisBreak)) {
+        if (!shortenProjection(viewInOut)) {
+            viewInOut.hasAxisBreak = false;
+            return ErrorCode::InvalidInput;
+        }
     }
 
     updateViewLocalBounds(viewInOut);
     return ErrorCode::Ok;
+}
+} // namespace
+
+ErrorCode DraftingEngine::computeViewProjection(DraftingView& view, const std::vector<BrepBody>& bodies,
+                                               const DraftingView* parentView) {
+    return projectBodies(view, bodies, parentView, {});
+}
+
+ErrorCode DraftingEngine::computeAssemblyViewProjection(DraftingView& view, const AssemblyDocument& assy,
+                                                       const DraftingView* parentView) {
+    std::vector<BrepBody> bodies, nonSectioned;
+    for (const auto& comp : assy.components()) {
+        if (!comp.visible || comp.suppressed || !comp.part) continue;
+        const auto transform = assy.effectiveTransform(comp);
+        const bool keepWhole = isNonSectionedComponent(comp);
+        for (const auto& sb : comp.part->activeBodies()) {
+            if (sb.isCurve || sb.brep.isNull()) continue;
+            bodies.push_back(sb.brep.transformed(transform));
+            if (keepWhole) nonSectioned.push_back(bodies.back());
+        }
+    }
+    return projectBodies(view, bodies, parentView, nonSectioned);
 }
 
 ErrorCode DraftingEngine::populateFlatPatternView(
@@ -1761,7 +2250,7 @@ void DraftingEngine::updateSheetFromPart(DrawingSheet& sheet, const PartDocument
 
     // Pass 1: Non-detail views
     for (DraftingView& view : sheet.views) {
-        if (view.hatchPattern != HatchPatternKind::None) {
+        if (view.useMaterialHatch && view.hatchPattern != HatchPatternKind::None) {
             view.hatchPattern = matHatch;
         }
         if (view.orientation == StandardViewOrientation::DetailMagnified) {
@@ -1789,10 +2278,7 @@ void DraftingEngine::updateSheetFromPart(DrawingSheet& sheet, const PartDocument
                 break;
             }
         }
-        if (!parent && !sheet.views.empty() && &sheet.views.front() != &view) {
-            parent = &sheet.views.front();
-        }
-        computeViewProjection(view, bodies, parent);
+        if (parent) computeViewProjection(view, bodies, parent);
     }
 
     // Single-part summary BOM row
@@ -1808,11 +2294,141 @@ void DraftingEngine::updateSheetFromPart(DrawingSheet& sheet, const PartDocument
     sheet.bomRows.push_back(std::move(row));
 }
 
+std::string DraftingEngine::buildHoleAndThreadCalloutText(const PartDocument* part, double radius) {
+    if (!std::isfinite(radius) || radius <= 0) return {};
+    const double pickedDia = 2 * radius;
+    const std::string diameterOnly = "Φ" + formatCleanNum(pickedDia);
+    if (!part) return diameterOnly;
+    auto matches = [&](double diameter){ return std::abs(diameter-pickedDia) <= 0.015; };
+    std::map<std::string, size_t> holes, threads;
+    struct Seed { std::string label; size_t count; bool thread; };
+    std::map<SafeTag, Seed> seeds;
+    for (const auto& feature : part->features()) {
+        if (feature.suppressed || feature.failed ||
+            (feature.kind != FeatureKind::Hole && feature.kind != FeatureKind::HelicalThread &&
+             feature.kind != FeatureKind::Pattern)) continue;
+        if (!feature.suppressExpression.empty()) {
+            const auto value = part->expressions().evaluateFormula(feature.suppressExpression);
+            if (!value.ok() || *value.value>0.5) continue;
+        }
+        const auto params = nlohmann::json::parse(feature.paramsJson, nullptr, false);
+        if (!params.is_object()) continue;
+        auto number = [&](const char* key, double fallback) {
+            const auto it = params.find(key);
+            if (it == params.end()) return fallback;
+            if (it->is_number()) return it->get<double>();
+            if (it->is_string()) {
+                const auto r = part->expressions().evaluateFormula(it->get<std::string>());
+                if (r.ok()) return *r.value;
+            }
+            return fallback;
+        };
+        try {
+            if (feature.kind == FeatureKind::Pattern) {
+                std::vector<SafeTag> sources = params.value("featureTags",std::vector<SafeTag>{});
+                const SafeTag source = params.value("sourceFeatureTag",kNullTag);
+                if (source != kNullTag) sources.push_back(source);
+                if (params.value("patternScope",sources.empty() ? std::string("body") : std::string("feature")) != "feature") continue;
+                if (sources.empty() && feature.topoRefs.empty() && !params.contains("faceIndices")) {
+                    for (SafeTag tag : feature.parentTags) if (tag!=params.value("targetBodyTag",kNullTag)) sources.push_back(tag);
+                }
+                std::sort(sources.begin(),sources.end());
+                sources.erase(std::unique(sources.begin(),sources.end()),sources.end());
+                const auto type = static_cast<PatternParams::Type>(params.value("patternType",0));
+                auto count = [&](const char* key, int fallback) {
+                    return static_cast<size_t>(std::max(1.0,std::trunc(number(key,fallback))));
+                };
+                size_t instances = 1;
+                switch (type) {
+                case PatternParams::Type::Linear: instances=count("count1",3)*count("count2",1); break;
+                case PatternParams::Type::Circular: instances=count("circularCount",6); break;
+                case PatternParams::Type::AlongCurve: instances=count("pathCount",5); break;
+                }
+                for (SafeTag tag : sources) {
+                    const auto it=seeds.find(tag);
+                    if (it==seeds.end()) continue;
+                    const auto& seed=it->second;
+                    (seed.thread ? threads : holes)[seed.label] += (instances-1)*seed.count;
+                }
+                continue;
+            }
+            if (feature.kind == FeatureKind::HelicalThread) {
+                double defaultDiameter = 12.0;
+                if (!params.contains("csys") && !feature.topoRefs.empty()) {
+                    const auto& ref = feature.topoRefs.front();
+                    if (ref.surfKind == AnalyticSurfaceKind::Cylinder && ref.radius>0) defaultDiameter = 2*ref.radius;
+                }
+                const double nominal = number("nominalDiaMm",defaultDiameter), pitch = number("pitchMm",1.75);
+                const auto spec = StandardsDb::findClosestMetricCoarse(nominal);
+                if (!matches(nominal) && !matches(nominal-1.08253175*pitch) &&
+                    !matches(nominal-pitch) && !(std::abs(spec.nominalDiaMm-nominal)<0.01 && matches(spec.tapDrillDiaMm))) continue;
+                std::string designation = "M" + formatCleanNum(nominal);
+                if (std::abs(pitch-spec.pitchMm)>0.001) designation += "×" + formatCleanNum(pitch);
+                const bool internal = params.value("internalThread",false);
+                const std::string fit = params.value("threadToleranceClass",std::string(internal ? "6H" : "6g"));
+                const std::string label = designation + "-" + fit + (internal ? " ↧" : " 长") + formatCleanNum(number("lengthMm",20));
+                ++threads[label];
+                seeds[feature.tag] = {label,1,true};
+                continue;
+            }
+            const auto type = static_cast<HoleType>(params.value("holeType",0));
+            const double dia = number("diameterMm",10);
+            std::string label;
+            bool match = matches(dia);
+            if (type == HoleType::TappedMetric) {
+                const std::string designation = params.value("threadDesignation",std::string("M8"));
+                const QString metric = QString::fromStdString(designation).toUpper().trimmed().replace("×","X").replace('*','X');
+                const QStringList fields = metric.mid(metric.startsWith('M') ? 1 : 0).split('X');
+                bool validDia = false;
+                const double parsed = fields.front().toDouble(&validDia);
+                const double nominal = validDia && parsed>0 ? parsed : dia;
+                const double pitch = fields.size()>1 ? fields[1].toDouble() : number("threadPitchMm",1.25);
+                const auto spec = StandardsDb::findThread("M"+formatCleanNum(nominal)+"x"+formatCleanNum(pitch));
+                match = (match && params.contains("diameterMm")) || matches(nominal) || matches(nominal-1.08253175*pitch) ||
+                        (std::abs(nominal-spec.nominalDiaMm)<0.01 && std::abs(pitch-spec.pitchMm)<0.001 &&
+                         (matches(spec.tapDrillDiaMm) || matches(spec.minorDiaMm)));
+                label = "M"+formatCleanNum(nominal);
+                if (std::abs(StandardsDb::findClosestMetricCoarse(nominal).pitchMm-pitch)>0.001)
+                    label += "×"+formatCleanNum(pitch);
+                label += "-" + params.value("threadToleranceClass",std::string("6H")) +
+                         " ↧" + formatCleanNum(number("threadDepthMm",16));
+            } else {
+                label = "Φ" + formatCleanNum(dia) +
+                        (params.value("throughAll",false) ? " 贯通" : " ↧" + formatCleanNum(number("depthMm",20)));
+                if (type == HoleType::Counterbore) {
+                    const double head = number("cboreDiameterMm",16);
+                    match = match || matches(head);
+                    label += " / ⌴Φ" + formatCleanNum(head) + " ↧" + formatCleanNum(number("cboreDepthMm",6));
+                } else if (type == HoleType::Countersink) {
+                    const double head = number("csinkDiameterMm",18);
+                    match = match || matches(head);
+                    label += " / ⌵Φ" + formatCleanNum(head) + "×" + formatCleanNum(number("csinkAngleDeg",90)) + "°";
+                }
+            }
+            if (match) {
+                const auto centers = params.find("centers");
+                const size_t count = centers != params.end() && centers->is_array() ? std::max<size_t>(1,centers->size()) : 1;
+                holes[label] += count;
+                seeds[feature.tag] = {label,count,false};
+            }
+        } catch (const nlohmann::json::exception&) {
+            continue;
+        }
+    }
+    // A radius shared by unlike features cannot identify a manufacturing specification.
+    if (holes.size()>1 || threads.size()>1) return diameterOnly;
+    const auto& candidates = threads.empty() ? holes : threads;
+    if (candidates.size() != 1) return diameterOnly;
+    const auto& [label,count] = *candidates.begin();
+    return (count > 1 ? std::to_string(count) + "×" : "") + label;
+}
+
 void DraftingEngine::updateSheetFromAssembly(
     DrawingSheet& sheet,
     const AssemblyDocument& assy,
     bool generateAutoBalloons) {
     std::vector<BrepBody> worldBodies;
+    std::vector<BrepBody> nonSectioned;
     BoundingBox3D assyWorldBox;
 
     struct BomAccumulator {
@@ -1829,13 +2445,14 @@ void DraftingEngine::updateSheetFromAssembly(
     double sumAssemblyMassKg = 0.0;
 
     for (const AssemblyComponent& comp : assy.components()) {
-        if (!comp.visible || !comp.part) {
+        if (!comp.visible || comp.suppressed || !comp.part) {
             continue;
         }
         const RigidTransform xf = assy.effectiveTransform(comp);
         const EngineeringMaterial& mat = comp.part->material();
         const std::string key = comp.part->partName().empty() ? comp.instanceName : comp.part->partName();
 
+        const bool keepWhole = isNonSectionedComponent(comp);
         double compMassKg = 0.0;
         Vec3 compWorldCentroid = xf.trans;
         bool hasSolid = false;
@@ -1855,6 +2472,7 @@ void DraftingEngine::updateSheetFromAssembly(
                     hasSolid = true;
                 }
                 worldBodies.push_back(std::move(wb));
+                if (keepWhole) nonSectioned.push_back(worldBodies.back());
             }
         }
 
@@ -1915,13 +2533,15 @@ void DraftingEngine::updateSheetFromAssembly(
 
     for (DraftingView& view : sheet.views) {
         if (view.orientation != StandardViewOrientation::DetailMagnified) {
-            computeViewProjection(view, worldBodies, nullptr);
+            projectBodies(view, worldBodies, nullptr, nonSectioned);
         }
     }
     for (DraftingView& view : sheet.views) {
         if (view.orientation == StandardViewOrientation::DetailMagnified) {
-            const DraftingView* parent = !sheet.views.empty() ? &sheet.views.front() : nullptr;
-            computeViewProjection(view, worldBodies, parent);
+            const auto it = std::find_if(sheet.views.begin(), sheet.views.end(),
+                                         [&](const auto& v) { return v.viewId == view.parentViewId; });
+            const DraftingView* parent = it != sheet.views.end() ? &*it : nullptr;
+            if (parent) computeViewProjection(view, worldBodies, parent);
         }
     }
 
@@ -2387,7 +3007,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
     const DrawingSheet& sheet,
     const std::string& filePath,
     std::string* errorOut) {
-    std::ofstream out(filePath, std::ios::out | std::ios::trunc);
+    std::ofstream out(std::filesystem::u8path(filePath), std::ios::out | std::ios::trunc);
     if (!out.is_open()) {
         if (errorOut) *errorOut = "Cannot open DXF output file: " + filePath;
         return ErrorCode::IoError;
@@ -2399,7 +3019,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
     const double H = paper.y;
 
     auto writeLine = [&](const char* layer, double x1, double y1, double x2, double y2) {
-        out << "0\nLINE\n8\n" << layer
+        out << "0\nLINE\n100\nAcDbEntity\n8\n" << layer << "\n100\nAcDbLine"
             << "\n10\n" << x1 << "\n20\n" << y1 << "\n30\n0.0"
             << "\n11\n" << x2 << "\n21\n" << y2 << "\n31\n0.0\n";
     };
@@ -2410,12 +3030,12 @@ ErrorCode DraftingEngine::exportSheetToDxf(
         writeLine(layer, x, y + h, x, y);
     };
     auto writeCircle = [&](const char* layer, double cx, double cy, double r) {
-        out << "0\nCIRCLE\n8\n" << layer
+        out << "0\nCIRCLE\n100\nAcDbEntity\n8\n" << layer << "\n100\nAcDbCircle"
             << "\n10\n" << cx << "\n20\n" << cy << "\n30\n0.0\n40\n" << r << "\n";
     };
     auto writeText = [&](const char* layer, double x, double y, double height, const std::string& txt) {
         if (txt.empty()) return;
-        out << "0\nTEXT\n8\n" << layer
+        out << "0\nTEXT\n100\nAcDbEntity\n8\n" << layer << "\n100\nAcDbText"
             << "\n10\n" << x << "\n20\n" << y << "\n30\n0.0"
             << "\n40\n" << height << "\n1\n" << sanitizeDxfText(txt) << "\n";
     };
@@ -2425,7 +3045,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
             writeLine(layer, offset.x + pts[0].x, offset.y + pts[0].y, offset.x + pts[1].x, offset.y + pts[1].y);
             return;
         }
-        out << "0\nLWPOLYLINE\n8\n" << layer
+        out << "0\nLWPOLYLINE\n100\nAcDbEntity\n8\n" << layer << "\n100\nAcDbPolyline"
             << "\n90\n" << pts.size() << "\n70\n0\n";
         for (const Vec2& p : pts) {
             out << "10\n" << (offset.x + p.x) << "\n20\n" << (offset.y + p.y) << "\n";
@@ -2434,7 +3054,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
 
     // HEADER
     out << "0\nSECTION\n2\nHEADER\n"
-        << "9\n$ACADVER\n1\nAC1015\n"
+        << "9\n$ACADVER\n1\nAC1021\n"
         << "9\n$INSUNITS\n70\n4\n"
         << "9\n$MEASUREMENT\n70\n1\n"
         << "9\n$EXTMIN\n10\n0.0\n20\n0.0\n30\n0.0\n"
@@ -2552,7 +3172,8 @@ ErrorCode DraftingEngine::exportSheetToDxf(
             case ProjectedLine2D::LayerRole::SectionHatch: layer = "HATCH"; break;
             case ProjectedLine2D::LayerRole::BendLine: layer = "BEND"; break;
             }
-            if (line.isCircleOrArc &&
+            if (line.isCircleOrArc && line.polylinePaperMm.size()>2 &&
+                (line.polylinePaperMm.front()-line.polylinePaperMm.back()).lengthSq()<1e-8 &&
                 std::abs(line.endAngleRad - line.startAngleRad) >= 2.0 * kPi - 1e-2 &&
                 line.arcRadiusModelMm * view.scale > 1e-4) {
                 writeCircle(
@@ -2569,8 +3190,20 @@ ErrorCode DraftingEngine::exportSheetToDxf(
         }
     }
 
+    auto writeAnnotation = [&](const drafting_detail::AnnotationGeometry& g) {
+        for (const auto& stroke : g.strokes) writePolyline("DIMENSIONS", stroke, {});
+        if (g.arc) {
+            const auto& arc = *g.arc;
+            const double start = std::fmod(arc.startRad*180/kPi + 360,360);
+            out << "0\nARC\n100\nAcDbEntity\n8\nDIMENSIONS\n100\nAcDbCircle\n10\n" << arc.center.x << "\n20\n" << arc.center.y
+                << "\n30\n0\n40\n" << arc.radius << "\n100\nAcDbArc\n50\n" << start << "\n51\n"
+                << std::fmod(start + arc.sweepRad*180/kPi,360) << "\n";
+        }
+        for (const auto& [p,label] : g.labels) writeText("TEXT",p.x,p.y,3.2,label);
+    };
     // Dimensions
     for (const DraftingDimension2D& dim : sheet.dimensions) {
+        if (auto g = drafting_detail::annotationGeometry(dim)) { writeAnnotation(*g); continue; }
         const std::string lbl = formatDimensionLabel(dim);
         if (dim.kind == Dimension2DKind::Diameter || dim.kind == Dimension2DKind::Radius ||
             dim.kind == Dimension2DKind::HoleThreadCallout) {
@@ -2589,7 +3222,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
             writeLine("DIMENSIONS", dim.p1SheetMm.x, dim.p1SheetMm.y, d1.x, d1.y);
             writeLine("DIMENSIONS", dim.p2SheetMm.x, dim.p2SheetMm.y, d2.x, d2.y);
             writeLine("DIMENSIONS", d1.x, d1.y, d2.x, d2.y);
-            const Vec2 mid = (d1 + d2) * 0.5 + eDir * 1.2;
+            const Vec2 mid = dim.textSheetMm + eDir * 1.2;
             std::string fullLbl = lbl;
             if (!dim.upperTol.empty() || !dim.lowerTol.empty()) {
                 fullLbl += " (" + dim.upperTol + "/" + dim.lowerTol + ")";
@@ -2600,6 +3233,7 @@ ErrorCode DraftingEngine::exportSheetToDxf(
 
     // Symbols (GD&T, Roughness, Balloons, Datums)
     for (const DraftingSymbol2D& sym : sheet.symbols) {
+        if (auto g = drafting_detail::annotationGeometry(sym)) { writeAnnotation(*g); continue; }
         switch (sym.kind) {
         case DraftingSymbolKind::BalloonCallout:
             writeLine("DIMENSIONS", sym.attachSheetMm.x, sym.attachSheetMm.y, sym.elbowSheetMm.x, sym.elbowSheetMm.y);
@@ -2612,7 +3246,8 @@ ErrorCode DraftingEngine::exportSheetToDxf(
             writeText("TEXT", sym.elbowSheetMm.x + 1.2, sym.elbowSheetMm.y - 1.4, 2.8, sym.fcf.formattedSummary());
             break;
         case DraftingSymbolKind::SurfaceRoughness: {
-            const Vec2 p = sym.attachSheetMm;
+            const Vec2 p = sym.elbowSheetMm;
+            writeLine("DIMENSIONS",sym.attachSheetMm.x,sym.attachSheetMm.y,p.x,p.y);
             writeLine("DIMENSIONS", p.x - 2.08, p.y + 3.6, p.x, p.y);
             writeLine("DIMENSIONS", p.x, p.y, p.x + 4.27, p.y + 7.4);
             writeLine("DIMENSIONS", p.x + 4.27, p.y + 7.4, p.x + 13.5, p.y + 7.4);
@@ -2706,7 +3341,7 @@ ErrorCode DraftingEngine::exportSheetToSvg(
     const DrawingSheet& sheet,
     const std::string& filePath,
     std::string* errorOut) {
-    std::ofstream out(filePath, std::ios::out | std::ios::trunc);
+    std::ofstream out(std::filesystem::u8path(filePath), std::ios::out | std::ios::trunc);
     if (!out.is_open()) {
         if (errorOut) *errorOut = "Cannot open SVG output file: " + filePath;
         return ErrorCode::IoError;
@@ -2818,7 +3453,8 @@ ErrorCode DraftingEngine::exportSheetToSvg(
             case ProjectedLine2D::LayerRole::BendLine:
                 stroke = "#7B2CBF"; sw = 0.22; dash = " stroke-dasharray=\"4.0,1.2,1.0,1.2,1.0,1.2\""; break;
             }
-            if (line.isCircleOrArc &&
+            if (line.isCircleOrArc && line.polylinePaperMm.size()>2 &&
+                (line.polylinePaperMm.front()-line.polylinePaperMm.back()).lengthSq()<1e-8 &&
                 std::abs(line.endAngleRad - line.startAngleRad) >= 2.0 * kPi - 1e-2 &&
                 line.arcRadiusModelMm * view.scale > 1e-4) {
                 out << "    <circle cx=\"" << (view.sheetPositionMm.x + line.arcCenterLocalMm.x)
@@ -2850,9 +3486,27 @@ ErrorCode DraftingEngine::exportSheetToSvg(
     }
     out << "  </g>\n";
 
+    auto writeAnnotation = [&](const drafting_detail::AnnotationGeometry& g) {
+        for (const auto& stroke : g.strokes) {
+            out << "    <polyline fill=\"none\" stroke=\"#0D1117\" stroke-width=\"0.25\" points=\"";
+            for (Vec2 p : stroke) out << p.x << ',' << sy(p.y) << ' ';
+            out << "\"/>\n";
+        }
+        if (g.arc) {
+            const auto& arc = *g.arc;
+            auto point = [&](double angle) { return arc.center + Vec2{std::cos(angle),std::sin(angle)}*arc.radius; };
+            const Vec2 a = point(arc.startRad), b = point(arc.startRad+arc.sweepRad);
+            out << "    <path fill=\"none\" stroke=\"#0D1117\" stroke-width=\"0.25\" d=\"M "
+                << a.x << ' ' << sy(a.y) << " A " << arc.radius << ' ' << arc.radius
+                << " 0 0 0 " << b.x << ' ' << sy(b.y) << "\"/>\n";
+        }
+        for (const auto& [p,label] : g.labels)
+            out << "    <text x=\"" << p.x << "\" y=\"" << sy(p.y) << "\" font-size=\"3.2\">" << xmlEscape(label) << "</text>\n";
+    };
     // Dimensions & Symbols
     out << "  <g id=\"annotations\" font-family=\"Microsoft YaHei, sans-serif\" fill=\"#0D1117\">\n";
     for (const DraftingDimension2D& dim : sheet.dimensions) {
+        if (auto g = drafting_detail::annotationGeometry(dim)) { writeAnnotation(*g); continue; }
         const std::string lbl = formatDimensionLabel(dim);
         if (dim.kind == Dimension2DKind::Diameter || dim.kind == Dimension2DKind::Radius ||
             dim.kind == Dimension2DKind::HoleThreadCallout) {
@@ -2870,7 +3524,7 @@ ErrorCode DraftingEngine::exportSheetToSvg(
             const double off = (dim.textSheetMm - dim.p1SheetMm).dot(eDir);
             const Vec2 d1 = dim.p1SheetMm + eDir * off;
             const Vec2 d2 = d1 + mDir * (dim.p2SheetMm - dim.p1SheetMm).dot(mDir);
-            const Vec2 mid = (d1 + d2) * 0.5 + eDir * 1.5;
+            const Vec2 mid = dim.textSheetMm + eDir * 1.5;
             out << "    <line x1=\"" << dim.p1SheetMm.x << "\" y1=\"" << sy(dim.p1SheetMm.y)
                 << "\" x2=\"" << d1.x << "\" y2=\"" << sy(d1.y) << "\" stroke=\"#0D1117\" stroke-width=\"0.22\"/>\n"
                 << "    <line x1=\"" << dim.p2SheetMm.x << "\" y1=\"" << sy(dim.p2SheetMm.y)
@@ -2883,6 +3537,7 @@ ErrorCode DraftingEngine::exportSheetToSvg(
     }
 
     for (const DraftingSymbol2D& sym : sheet.symbols) {
+        if (auto g = drafting_detail::annotationGeometry(sym)) { writeAnnotation(*g); continue; }
         if (sym.kind == DraftingSymbolKind::BalloonCallout) {
             out << "    <line x1=\"" << sym.attachSheetMm.x << "\" y1=\"" << sy(sym.attachSheetMm.y)
                 << "\" x2=\"" << sym.elbowSheetMm.x << "\" y2=\"" << sy(sym.elbowSheetMm.y)
@@ -2912,52 +3567,82 @@ ErrorCode DraftingEngine::exportSheetToSvg(
     return out.good() ? ErrorCode::Ok : ErrorCode::IoError;
 }
 
-ErrorCode DraftingEngine::exportSheetToPdf(
-    const DrawingSheet& sheet,
-    const std::string& filePath,
-    std::string* errorOut) {
-    QPdfWriter pdfWriter(QString::fromUtf8(filePath.c_str()));
-    pdfWriter.setResolution(600);
-    pdfWriter.setTitle(QString::fromUtf8(sheet.titleBlock.drawingTitle.c_str()));
-    pdfWriter.setCreator(QStringLiteral("UG NX Studio Engineering Drafting Engine"));
-
-    QPageSize::PageSizeId pageId = QPageSize::A3;
-    QPageLayout::Orientation orient = QPageLayout::Landscape;
-    switch (sheet.size) {
-    case DrawingSheetSize::A4_Landscape:
-        pageId = QPageSize::A4; orient = QPageLayout::Landscape; break;
-    case DrawingSheetSize::A4_Portrait:
-        pageId = QPageSize::A4; orient = QPageLayout::Portrait; break;
-    case DrawingSheetSize::A3_Landscape:
-        pageId = QPageSize::A3; orient = QPageLayout::Landscape; break;
-    case DrawingSheetSize::A2_Landscape:
-        pageId = QPageSize::A2; orient = QPageLayout::Landscape; break;
-    case DrawingSheetSize::A1_Landscape:
-        pageId = QPageSize::A1; orient = QPageLayout::Landscape; break;
-    case DrawingSheetSize::A0_Landscape:
-        pageId = QPageSize::A0; orient = QPageLayout::Landscape; break;
-    }
-
-    QPageLayout layout(QPageSize(pageId), orient, QMarginsF(0.0, 0.0, 0.0, 0.0), QPageLayout::Millimeter);
-    layout.setMode(QPageLayout::FullPageMode);
-    pdfWriter.setPageLayout(layout);
-
-    QPainter painter;
-    if (!painter.begin(&pdfWriter)) {
-        if (errorOut) *errorOut = "Failed to initialize QPdfWriter for: " + filePath;
+ErrorCode DraftingEngine::exportBomToCsv(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut) {
+    QSaveFile file(QString::fromStdString(filePath));
+    auto fail = [&] {
+        if (errorOut) *errorOut = file.errorString().toStdString();
         return ErrorCode::IoError;
+    };
+    if (!file.open(QIODevice::WriteOnly)) return fail();
+    auto quote = [](const std::string& value) {
+        QByteArray bytes = QByteArray::fromStdString(value);
+        if (bytes.contains(',') || bytes.contains('"') || bytes.contains('\r') || bytes.contains('\n')) {
+            bytes.replace("\"", "\"\"");
+            return '"' + bytes + '"';
+        }
+        return bytes;
+    };
+    const QByteArray header = "\xEF\xBB\xBF序号,代号/标准号,名称,材料,数量,单件质量(kg),总质量(kg)\r\n";
+    if (file.write(header) != header.size()) return fail();
+    for (const auto& row : sheet.bomRows) {
+        const QByteArray record = QByteArray::number(row.itemNumber) + ',' + quote(row.partNumber) + ',' +
+            quote(row.partName) + ',' + quote(row.materialName) + ',' + QByteArray::number(row.quantity) + ',' +
+            QByteArray::number(row.unitMassKg,'g',15) + ',' + QByteArray::number(row.totalMassKg,'g',15) + "\r\n";
+        if (file.write(record) != record.size()) return fail();
     }
-
-    const QRectF pageRectPx(0.0, 0.0, static_cast<double>(pdfWriter.width()), static_cast<double>(pdfWriter.height()));
-    renderDrawingSheetToQPainter(painter, sheet, pageRectPx);
-    painter.end();
-
-    const QFileInfo fi(QString::fromUtf8(filePath.c_str()));
-    if (!fi.exists() || fi.size() <= 0) {
-        if (errorOut) *errorOut = "PDF output file was empty: " + filePath;
-        return ErrorCode::IoError;
-    }
+    if (!file.commit()) return fail();
+    if (errorOut) errorOut->clear();
     return ErrorCode::Ok;
+}
+
+namespace {
+ErrorCode writePdfPages(std::span<const DrawingSheet> sheets, const std::string& path, std::string* errorOut) {
+    if (sheets.empty()) {
+        if (errorOut) *errorOut = "A PDF needs at least one drawing sheet";
+        return ErrorCode::InvalidInput;
+    }
+    QSaveFile file(QString::fromStdString(path));
+    auto fail = [&](const QString& reason) {
+        if (errorOut) *errorOut = reason.toStdString();
+        return ErrorCode::IoError;
+    };
+    if (!file.open(QIODevice::WriteOnly)) return fail(file.errorString());
+    {
+        QPdfWriter writer(&file);
+        writer.setResolution(600);
+        writer.setTitle(QString::fromStdString(sheets.front().titleBlock.drawingTitle));
+        writer.setCreator(QStringLiteral("UG NX Studio Engineering Drafting Engine"));
+        QPainter painter;
+        for (const DrawingSheet& sheet : sheets) {
+            const Vec2 paper = sheet.paperDimensionsMm();
+            const QPageSize size(QSizeF(std::min(paper.x,paper.y),std::max(paper.x,paper.y)), QPageSize::Millimeter);
+            QPageLayout layout(size, paper.x>paper.y ? QPageLayout::Landscape : QPageLayout::Portrait,
+                               QMarginsF(), QPageLayout::Millimeter);
+            layout.setMode(QPageLayout::FullPageMode);
+            if (!writer.setPageLayout(layout)) return fail(QStringLiteral("Invalid PDF sheet layout"));
+            if (painter.isActive()) {
+                if (!writer.newPage()) return fail(QStringLiteral("Cannot add PDF page"));
+            } else if (!painter.begin(&writer)) {
+                return fail(QStringLiteral("Cannot start PDF writer"));
+            }
+            renderDrawingSheetToQPainter(painter, sheet, QRectF(0,0,writer.width(),writer.height()),
+                                         size_t(&sheet-sheets.data())+1,sheets.size());
+        }
+        if (!painter.end()) return fail(QStringLiteral("Cannot finish PDF document"));
+    }
+    if (file.error() != QFileDevice::NoError || !file.commit()) return fail(file.errorString());
+    if (errorOut) errorOut->clear();
+    return ErrorCode::Ok;
+}
+} // namespace
+
+ErrorCode DraftingEngine::exportSheetToPdf(const DrawingSheet& sheet, const std::string& path, std::string* errorOut) {
+    return writePdfPages({&sheet,1},path,errorOut);
+}
+
+ErrorCode DraftingEngine::exportMultiSheetToPdf(const std::vector<DrawingSheet>& sheets, const std::string& path,
+                                               std::string* errorOut) {
+    return writePdfPages(sheets,path,errorOut);
 }
 
 } // namespace ugnx

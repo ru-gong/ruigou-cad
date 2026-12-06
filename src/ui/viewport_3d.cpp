@@ -1,11 +1,21 @@
 #include "ugnx/ui/viewport_3d.h"
 
+#include "ugnx/ui/block_ui_panel.h"
+#include <BRep_Tool.hxx>
+#include <TopExp.hxx>
+#include <TopoDS_Shape.hxx>
+#include <TopoDS_Vertex.hxx>
+#include <TopLoc_Location.hxx>
+#include <bit>
+#include <limits>
 #include <QAction>
 #include <QCursor>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFont>
 #include <QFontMetricsF>
 #include <QGenericMatrix>
+#include <QGuiApplication>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLineF>
@@ -14,9 +24,12 @@
 #include <QMenu>
 #include <QMetaMethod>
 #include <QMouseEvent>
+#include <QOpenGLFramebufferObject>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
+#include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSurfaceFormat>
 #include <QVariant>
@@ -29,6 +42,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace ugnx::ui {
@@ -37,6 +51,24 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kFovDeg = 32.0;
+
+struct RadialItem { const char* label; const char* command; };
+constexpr std::array<RadialItem, 8> sketchRadial{{
+    {"轮廓线", "UG_SKETCH_PROFILE"}, {"直线", "UG_SKETCH_LINE"}, {"圆", "UG_SKETCH_CIRCLE"},
+    {"矩形", "UG_SKETCH_RECTANGLE"}, {"完成草图", "UG_SKETCH_FINISH"}, {"快速修剪", "UG_SKETCH_QUICK_TRIM"},
+    {"快速尺寸", "UG_SKETCH_DIMENSION"}, {"几何约束", "UG_SKETCH_CONSTRAINTS"}
+}};
+constexpr std::array<RadialItem, 8> modelRadial{{
+    {"适合窗口", "UG_VIEW_FIT"}, {"带边着色", "UG_VIEW_SHADED_EDGES"}, {"淡化线框", "UG_VIEW_WIREFRAME_DIMMED"},
+    {"测量", "UG_ANALYSIS_MEASURE"}, {"正三轴测", "UG_VIEW_TRIMETRIC"}, {"动态剖切", "UG_VIEW_SECTIONING"},
+    {"隐藏所选", "UG_EDIT_BLANK_SELECTED"}, {"撤销", "UG_EDIT_UNDO"}
+}};
+
+int radialSector(QPoint offset) {
+    if (std::hypot(offset.x(), offset.y()) < 22) return -1;
+    const double angle = std::atan2(double(offset.x()), double(-offset.y()));
+    return (int(std::floor(angle / (kPi / 4) + 0.5)) + 8) % 8;
+}
 
 struct CameraBasis {
     Vec3 eye;
@@ -107,12 +139,6 @@ QMatrix4x4 rigidTransformToMatrix(const RigidTransform& xf) {
         static_cast<float>(xf.rot[3]), static_cast<float>(xf.rot[4]), static_cast<float>(xf.rot[5]), static_cast<float>(xf.trans.y),
         static_cast<float>(xf.rot[6]), static_cast<float>(xf.rot[7]), static_cast<float>(xf.rot[8]), static_cast<float>(xf.trans.z),
         0.0f, 0.0f, 0.0f, 1.0f);
-}
-
-Vec3 rotateAroundAxis(const Vec3& v, const Vec3& unitAxis, double angleRad) {
-    const double c = std::cos(angleRad);
-    const double s = std::sin(angleRad);
-    return v * c + unitAxis.cross(v) * s + unitAxis * (unitAxis.dot(v) * (1.0 - c));
 }
 
 double distancePointToSegment2D(const QPointF& p, const QPointF& a, const QPointF& b) {
@@ -187,15 +213,110 @@ bool refMatchesBodyOwner(const TopoRef& r, SafeTag compInstTag, SafeTag bodyTag,
     return (r.bodyFeatureTag == bodyTag) || (r.bodyFeatureTag == featTag);
 }
 
-bool hoverMatchesBodyOwner(const PickHit& h, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag) {
-    if (compInstTag != kNullTag) {
-        if (h.componentInstanceTag != compInstTag) return false;
-        return (h.objectTag == bodyTag) || (h.objectTag == featTag) || (h.objectTag == compInstTag);
+bool hoverMatchesBodyOwner(const PickHit& hit, SafeTag component, SafeTag body) {
+    return hit.componentInstanceTag == component && hit.objectTag == body;
+}
+
+SafeTag displayTag(const PartDocument& doc, const SceneBodyObject& body) {
+    return doc.layers().allObjectProps().contains(body.bodyTag) ? body.bodyTag : body.ownerFeatureTag;
+}
+
+bool componentVisible(const AssemblyDocument& doc, const AssemblyComponent& comp) {
+    if (!comp.part || comp.isSubAssemblyNode) return false;
+    const AssemblyComponent* node = &comp;
+    for (size_t depth = 0; node && depth < doc.components().size(); ++depth) {
+        if (!node->visible || node->suppressed) return false;
+        if (node->parentComponentTag == kNullTag) return true;
+        node = doc.findComponent(node->parentComponentTag);
     }
-    if (h.componentInstanceTag != kNullTag) {
-        return false;
+    return false;
+}
+
+const AssemblyComponent* contextWorkComponent(const PartDocument* part, const AssemblyDocument* assembly,
+                                             const AssemblyDocument* context, SafeTag workTag) {
+    if (!part || assembly || !context || workTag == kNullTag) return nullptr;
+    return context->findComponent(workTag);
+}
+
+template<class Visitor>
+void visitContextBodies(const AssemblyDocument* context, const AssemblyComponent* work, Visitor visit) {
+    if (!work) return;
+    const auto workInverse = context->effectiveTransform(*work).inverse();
+    for (const auto& peer : context->components()) {
+        if (peer.instanceTag == work->instanceTag || !componentVisible(*context, peer)) continue;
+        const auto placement = workInverse.compose(context->effectiveTransform(peer));
+        for (const auto& body : peer.part->activeBodies()) {
+            if (peer.part->layers().isObjectVisible(displayTag(*peer.part, body))) visit(body, placement);
+        }
     }
-    return (h.objectTag == bodyTag) || (h.objectTag == featTag);
+}
+
+void expandPlacedBounds(BoundingBox3D& scene, const BoundingBox3D& bounds, const RigidTransform& xf) {
+    if (!bounds.valid()) return;
+    const auto& mn = bounds.minPt;
+    const auto& mx = bounds.maxPt;
+    for (double x : {mn.x, mx.x})
+        for (double y : {mn.y, mx.y})
+            for (double z : {mn.z, mx.z}) scene.expand(xf.applyPoint({x, y, z}));
+}
+
+BoundingBox3D visibleSceneBounds(const PartDocument* part, const AssemblyDocument* assembly,
+                                 SafeTag movingBody, const RigidTransform& moveXf) {
+    BoundingBox3D scene;
+    if (assembly) {
+        for (const auto& comp : assembly->components()) {
+            if (!componentVisible(*assembly, comp)) continue;
+            const auto xf = assembly->effectiveTransform(comp);
+            for (const auto& body : comp.part->activeBodies()) {
+                if (comp.part->layers().isObjectVisible(displayTag(*comp.part, body)))
+                    expandPlacedBounds(scene, body.mesh.bounds, xf);
+            }
+        }
+    } else if (part) {
+        for (const auto& body : part->activeBodies()) {
+            if (part->layers().isObjectVisible(displayTag(*part, body)))
+                expandPlacedBounds(scene, body.mesh.bounds, body.bodyTag == movingBody ? moveXf : RigidTransform{});
+        }
+    }
+    return scene;
+}
+
+template<class Visitor>
+void visitSectionComponents(const AssemblyDocument& assembly, Visitor visit) {
+    static constexpr std::array palette{
+        ColorRgba::fromRgb8(0xE0, 0x7A, 0x5F), ColorRgba::fromRgb8(0x3D, 0x85, 0xC6),
+        ColorRgba::fromRgb8(0x81, 0xB2, 0x9A), ColorRgba::fromRgb8(0xF2, 0xCC, 0x8F),
+        ColorRgba::fromRgb8(0x9B, 0x5D, 0xE5), ColorRgba::fromRgb8(0x00, 0xBB, 0xF9),
+        ColorRgba::fromRgb8(0xF1, 0x5B, 0xB5), ColorRgba::fromRgb8(0x6C, 0x75, 0x7D)
+    };
+    const auto& steel = MaterialLibrary::defaultMaterial();
+    auto usesDefaultSteel = [&](const AssemblyComponent& comp) {
+        if (!comp.part || comp.useOverrideColor) return false;
+        const auto& mat = comp.part->material();
+        return mat.id == steel.id && mat.baseColor.r == steel.baseColor.r &&
+               mat.baseColor.g == steel.baseColor.g && mat.baseColor.b == steel.baseColor.b;
+    };
+    const auto& components = assembly.components();
+    const bool sharedSteel = std::count_if(components.begin(), components.end(), usesDefaultSteel) > 1;
+    size_t steelIndex = 0;
+    std::map<std::array<float, 3>, size_t> occurrences;
+    for (const auto& comp : components) {
+        if (!comp.part) continue;
+        const auto& base = comp.useOverrideColor ? comp.overrideColor : comp.part->material().baseColor;
+        ColorRgba color{std::lerp(base.r, 1.f, .23f), std::lerp(base.g, .92f, .18f),
+                        std::lerp(base.b, .76f, .12f), 1.f};
+        if (sharedSteel && usesDefaultSteel(comp)) {
+            color = palette[steelIndex++ % palette.size()];
+        } else {
+            const size_t repeat = occurrences[{base.r, base.g, base.b}]++;
+            if (repeat > 0) {
+                const auto& accent = palette[(repeat - 1) % palette.size()];
+                color = {std::lerp(color.r, accent.r, .38f), std::lerp(color.g, accent.g, .38f),
+                         std::lerp(color.b, accent.b, .38f), 1.f};
+            }
+        }
+        if (componentVisible(assembly, comp)) visit(comp, color);
+    }
 }
 
 Vec3 componentLocalCenter(const AssemblyComponent& comp) {
@@ -238,9 +359,11 @@ std::uint64_t computeSectionSceneSignature(
     if (assyDoc != nullptr) {
         hashCombineU64(h, 0xA551ULL);
         hashCombineU64(h, assyDoc->isExplodedViewActive() ? 1ULL : 0ULL);
-        for (const auto& comp : assyDoc->components()) {
-            if (!comp.visible || !comp.part) continue;
+        visitSectionComponents(*assyDoc, [&](const AssemblyComponent& comp, ColorRgba capColor) {
             hashCombineU64(h, comp.instanceTag);
+            hashCombineDouble(h, capColor.r);
+            hashCombineDouble(h, capColor.g);
+            hashCombineDouble(h, capColor.b);
             const RigidTransform xf = assyDoc->effectiveTransform(comp);
             for (double r : xf.rot) hashCombineDouble(h, r);
             hashCombineDouble(h, xf.trans.x);
@@ -248,25 +371,25 @@ std::uint64_t computeSectionSceneSignature(
             hashCombineDouble(h, xf.trans.z);
             for (const auto& b : comp.part->activeBodies()) {
                 if (b.isCurve || b.isSheet) continue;
-                const bool vis = comp.part->layers().isObjectVisible(b.bodyTag) ||
-                                 comp.part->layers().isObjectVisible(b.ownerFeatureTag);
+                const bool vis = comp.part->layers().isObjectVisible(displayTag(*comp.part, b));
                 if (!vis) continue;
                 hashCombineU64(h, b.bodyTag);
+                hashCombineU64(h, std::hash<TopoDS_Shape>{}(b.brep.shape()));
                 hashCombineU64(h, b.mesh.vertices.size());
                 hashCombineU64(h, b.mesh.indices.size());
                 hashCombineDouble(h, b.mesh.bounds.minPt.x);
                 hashCombineDouble(h, b.mesh.bounds.maxPt.x);
                 hashCombineDouble(h, b.mesh.bounds.maxPt.z);
             }
-        }
+        });
     } else if (partDoc != nullptr) {
         hashCombineU64(h, 0xFA27ULL);
         for (const auto& b : partDoc->activeBodies()) {
             if (b.isCurve || b.isSheet) continue;
-            const bool vis = partDoc->layers().isObjectVisible(b.bodyTag) ||
-                             partDoc->layers().isObjectVisible(b.ownerFeatureTag);
+            const bool vis = partDoc->layers().isObjectVisible(displayTag(*partDoc, b));
             if (!vis) continue;
             hashCombineU64(h, b.bodyTag);
+            hashCombineU64(h, std::hash<TopoDS_Shape>{}(b.brep.shape()));
             hashCombineU64(h, b.mesh.vertices.size());
             hashCombineU64(h, b.mesh.indices.size());
             hashCombineDouble(h, b.mesh.bounds.minPt.x);
@@ -513,6 +636,7 @@ struct GpuSolidVertex {
 struct GpuLineVertex {
     float px, py, pz;
     float r, g, b, a;
+    float distancePx = 0;
 };
 
 constexpr const char* kSolidVertSrc = R"(#version 330 core
@@ -575,11 +699,15 @@ vec3 evalRainbow(float t) {
 
 void main() {
     if (uSectionEnabled != 0) {
-        if (dot(vWorldPos - uSectionOrigin, uSectionNormal) > 0.0) {
+        if ((uSectionEnabled == 2 ? -1.0 : 1.0) * dot(vWorldPos - uSectionOrigin, uSectionNormal) > 0.0) {
             discard;
         }
     }
 
+    if (uRenderMode == 4) {
+        FragColor = vec4(vColor, uAlpha);
+        return;
+    }
     vec3 N = normalize(vNormal);
     bool backFace = !gl_FrontFacing;
     if (backFace) {
@@ -646,6 +774,8 @@ void main() {
 constexpr const char* kLineVertSrc = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec4 aColor;
+layout(location = 2) in float aDistancePx;
+noperspective out float vDistancePx;
 
 uniform mat4 uModel;
 uniform mat4 uMVP;
@@ -655,6 +785,7 @@ out vec3 vWorldPos;
 out vec4 vColor;
 
 void main() {
+    vDistancePx = aDistancePx;
     if (uScreenSpaceNdc != 0) {
         vWorldPos = vec3(0.0);
         vColor = aColor;
@@ -671,6 +802,11 @@ void main() {
 constexpr const char* kLineFragSrc = R"(#version 330 core
 in vec3 vWorldPos;
 in vec4 vColor;
+noperspective in float vDistancePx;
+uniform int uDashDot;
+uniform int uStudioGround;
+uniform vec4 uGroundFootprint; // Center XY and shadow radii in world millimeters.
+uniform float uGridStep;
 
 uniform int uSectionEnabled;
 uniform vec3 uSectionOrigin;
@@ -678,11 +814,36 @@ uniform vec3 uSectionNormal;
 
 out vec4 FragColor;
 
+float gridCoverage(vec2 xy, float pitch) {
+    vec2 cell = xy / pitch;
+    vec2 pixel = max(fwidth(cell), vec2(0.0001));
+    vec2 distancePx = abs(fract(cell + 0.5) - 0.5) / pixel;
+    vec2 line = (1.0 - smoothstep(vec2(0.1), vec2(1.15), distancePx))
+              * (1.0 - smoothstep(vec2(0.15), vec2(0.5), pixel));
+    return max(line.x, line.y);
+}
+
 void main() {
+    if (uStudioGround != 0) {
+        vec2 delta = vWorldPos.xy - uGroundFootprint.xy;
+        float radius = length(delta / uGroundFootprint.zw);
+        float shadow = 0.25 * (1.0 - smoothstep(0.12, 1.45, radius));
+        float fade = 1.0 - smoothstep(12.0, 20.0, length(delta) / uGridStep);
+        float grid = fade * (0.12 * gridCoverage(vWorldPos.xy, uGridStep)
+                           + 0.13 * gridCoverage(vWorldPos.xy, 5.0 * uGridStep));
+        float alpha = shadow + grid * (1.0 - shadow);
+        vec3 color = mix(vColor.rgb, vec3(0.055, 0.075, 0.10), shadow / max(alpha, 0.0001));
+        FragColor = vec4(color, alpha);
+        return;
+    }
     if (uSectionEnabled != 0) {
-        if (dot(vWorldPos - uSectionOrigin, uSectionNormal) > 0.001) {
+        if ((uSectionEnabled == 2 ? -1.0 : 1.0) * dot(vWorldPos - uSectionOrigin, uSectionNormal) > 0.001) {
             discard;
         }
+    }
+    if (uDashDot != 0) {
+        float phase = mod(vDistancePx, 16.0);
+        if ((phase > 8.0 && phase < 11.0) || phase > 13.0) discard;
     }
     FragColor = vColor;
 }
@@ -724,6 +885,67 @@ void drawHudArrow(QPainter& p, const QPointF& from, const QPointF& to, const QCo
     p.setPen(Qt::NoPen);
     p.setBrush(col);
     p.drawPolygon(tri);
+}
+
+template<class Project>
+QPainterPath regionPath(const SketchClosedRegion& region, Project project) {
+    QPainterPath path;
+    path.setFillRule(Qt::OddEvenFill);
+    auto add = [&](const std::vector<Vec2>& polygon) {
+        if (polygon.size() < 3) return;
+        path.moveTo(project(polygon.front()));
+        for (size_t i = 1; i < polygon.size(); ++i) path.lineTo(project(polygon[i]));
+        path.closeSubpath();
+    };
+    add(region.outerPolygonUV);
+    for (const auto& hole : region.holePolygonsUV) add(hole);
+    return path;
+}
+
+int regionAtUV(const std::vector<SketchClosedRegion>& regions, const Vec2& uv, double boundaryTol) {
+    int nearest = 0;
+    double distance = boundaryTol;
+    for (const auto& r : regions) {
+        if (regionPath(r, [](Vec2 p) { return QPointF(p.x, p.y); }).contains({uv.x, uv.y})) return r.regionId;
+        auto test = [&](const std::vector<Vec2>& loop) {
+            for (size_t i = 0; i < loop.size(); ++i) {
+                double d = distanceVec2ToSegment(uv, loop[i], loop[(i+1) % loop.size()]);
+                if (d < distance) { nearest = r.regionId; distance = d; }
+            }
+        };
+        test(r.outerPolygonUV);
+        for (const auto& hole : r.holePolygonsUV) test(hole);
+    }
+    return nearest;
+}
+
+std::uint64_t sketchGeometrySignature(const Sketch& sk) {
+    std::uint64_t h = 0;
+    auto real = [&](double v) { hashCombineU64(h, std::bit_cast<std::uint64_t>(v)); };
+    const auto& pl = sk.plane();
+    for (Vec3 v : {pl.origin, pl.xAxis, pl.yAxis, pl.zAxis}) { real(v.x); real(v.y); real(v.z); }
+    for (const auto& p : sk.points()) { hashCombineU64(h, p.id); real(p.pos.x); real(p.pos.y); }
+    for (const auto& c : sk.curves()) {
+        for (int k : {c.id, int(c.type), c.p1, c.p2, c.p3, int(c.construction)}) hashCombineU64(h, k);
+        for (int id : c.splinePoints) hashCombineU64(h, id);
+        real(c.radius); real(c.minorRadius); real(c.rotationRad);
+    }
+    return h;
+}
+
+RenderMesh sketchCurveMesh(const Sketch& sketch, bool construction) {
+    Sketch subset = sketch;
+    std::erase_if(subset.curvesMut(), [&](const auto& c) { return c.construction != construction; });
+    RenderMesh mesh;
+    for (const auto& [a, b] : SketchSolverAndTools::sampleCurveSegmentsForDisplay(subset, 96)) {
+        const Vec3 start = sketch.plane().toWorld(a), end = sketch.plane().toWorld(b);
+        if (mesh.edges.empty() || (mesh.edges.back().points.back() - start).lengthSq() > 1e-14) {
+            mesh.edges.emplace_back();
+            mesh.edges.back().points.push_back(start);
+        }
+        mesh.edges.back().points.push_back(end);
+    }
+    return mesh;
 }
 
 int findNearestSketchCurve(const Sketch& sk, const Vec2& uv, double maxTolMm, bool linesOnly = false) {
@@ -799,22 +1021,60 @@ int findNearestSketchCurve(const Sketch& sk, const Vec2& uv, double maxTolMm, bo
     return bestId;
 }
 
-std::vector<const BrepBody*> collectVisibleBackgroundBodies(const PartDocument* partDoc) {
+std::vector<const BrepBody*> collectVisibleBackgroundBodies(
+    const PartDocument* partDoc, const AssemblyDocument* assembly, const AssemblyDocument* context,
+    SafeTag workTag, std::vector<BrepBody>& placedPeers) {
     std::vector<const BrepBody*> out;
     if (!partDoc) return out;
     for (const auto& b : partDoc->activeBodies()) {
         if (b.brep.isNull() || b.isCurve) continue;
-        if (!partDoc->layers().isObjectVisible(b.bodyTag) &&
-            !partDoc->layers().isObjectVisible(b.ownerFeatureTag)) {
+        if (!partDoc->layers().isObjectVisible(displayTag(*partDoc, b))) {
             continue;
         }
         out.push_back(&b.brep);
     }
+    const auto* work = contextWorkComponent(partDoc, assembly, context, workTag);
+    visitContextBodies(context, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+        if (body.brep.isNull()) return;
+        // Locate the shared B-rep without copying its geometry on each cursor event.
+        gp_Trsf placement;
+        placement.SetValues(xf.rot[0], xf.rot[1], xf.rot[2], xf.trans.x,
+                            xf.rot[3], xf.rot[4], xf.rot[5], xf.trans.y,
+                            xf.rot[6], xf.rot[7], xf.rot[8], xf.trans.z);
+        placedPeers.emplace_back(body.brep.shape().Moved(TopLoc_Location(placement)));
+    });
+    for (const auto& body : placedPeers) out.push_back(&body);
     return out;
+}
+
+struct AngularDimensionGeometry {
+    Vec2 vertex, dirA, dirB;
+    double sweep = 0;
+};
+
+std::optional<AngularDimensionGeometry> angularGeometry(const Sketch& sketch, const SketchDimension& dim) {
+    const auto* a = sketch.findCurve(dim.entityA);
+    const auto* b = sketch.findCurve(dim.entityB);
+    if (!a || !b || a->type != SketchCurveType::LineSegment || b->type != SketchCurveType::LineSegment) return {};
+    const Vec2 p = sketch.findPoint(a->p1)->pos, q = sketch.findPoint(b->p1)->pos;
+    Vec2 da = (sketch.findPoint(a->p2)->pos - p).normalized();
+    Vec2 db = (sketch.findPoint(b->p2)->pos - q).normalized();
+    const double cross = da.cross(db);
+    if (std::abs(cross) < 1e-8) return {};
+    Vec2 vertex = p + da * ((q-p).cross(db) / cross);
+    if (da.dot(db) * std::cos(dim.value * kPi / 180.0) < 0) db = -db;
+    if ((da + db).dot(dim.labelOffsetUV) < 0) { da = -da; db = -db; }
+    return AngularDimensionGeometry{vertex, da, db, std::atan2(da.cross(db), da.dot(db))};
 }
 
 bool computeDimensionAnchors(const Sketch& sk, const SketchDimension& dim, Vec2& anchorA, Vec2& anchorB, bool& hasTwo) {
     hasTwo = false;
+    if (dim.kind == SketchDimensionKind::Angular) {
+        if (auto arc = angularGeometry(sk, dim)) {
+            anchorA = anchorB = arc->vertex;
+            return true;
+        }
+    }
     if (dim.kind == SketchDimensionKind::Radius || dim.kind == SketchDimensionKind::Diameter) {
         const auto* cv = sk.findCurve(dim.entityA);
         if (!cv) return false;
@@ -845,6 +1105,24 @@ bool computeDimensionAnchors(const Sketch& sk, const SketchDimension& dim, Vec2&
         return true;
     }
     return false;
+}
+
+bool createThreePointGeometry(SketchInteractiveTool tool, Sketch& sk, Vec2 a, Vec2 b, Vec2 c) {
+    const Vec2 axis = b - a;
+    if (axis.length() < 1e-7) return false;
+    switch (tool) {
+    case SketchInteractiveTool::Arc3Point: return sk.addArc3Points(a, b, c) != 0;
+    case SketchInteractiveTool::Circle3Point: return sk.addCircle3Points(a, b, c) != 0;
+    case SketchInteractiveTool::RotatedRectangle3Pt: return !sk.addRotatedRectangle3Point(a, b, c).empty();
+    case SketchInteractiveTool::EllipseCenter:
+        return sk.addEllipse(a, axis.length(), std::abs(axis.normalized().cross(c-a)), std::atan2(axis.y, axis.x)) != 0;
+    case SketchInteractiveTool::ArcCenterEndpoints: {
+        if ((c-a).length() < 1e-7) return false;
+        const Vec2 end = a + (c-a).normalized() * axis.length();
+        return (end-b).length() > 1e-7 && sk.addArcCenterEndpoints(a, b, end) != 0;
+    }
+    default: return false;
+    }
 }
 
 bool isDynamicInputSketchTool(SketchInteractiveTool tool) {
@@ -999,6 +1277,10 @@ Viewport3D::Viewport3D(QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(320, 240);
+    quickPickHoldTimer_ = new QTimer(this);
+    quickPickHoldTimer_->setSingleShot(true);
+    quickPickHoldTimer_->setInterval(450);
+    connect(quickPickHoldTimer_, &QTimer::timeout, this, &Viewport3D::quickPickHeld);
 
     onCanvasInput_ = new QLineEdit(this);
     onCanvasInput_->setFixedSize(94, 24);
@@ -1358,6 +1640,21 @@ Viewport3D::~Viewport3D() {
 // ============================================================================
 
 void Viewport3D::setPartDocument(PartDocument* doc) {
+    if (partDoc_ != doc) {
+        defectMarkers_.clear();
+        if (contextAssyDoc_) {
+            const auto* work = contextAssyDoc_->findComponent(contextWorkCompTag_);
+            if (!work || work->part.get() != doc) clearContextAssemblyForWorkPart();
+        }
+        clearNurbsPoleCage();
+        modelSketches_.clear();
+        selectedSketchRegions_.clear();
+        hoveredSketchRegion_.reset();
+        setPartMoveBodyTag(kNullTag);
+        wcsDynamicsActive_ = false;
+        triadHandle_ = 0;
+        quickPickHoldTimer_->stop();
+    }
     partDoc_ = doc;
     hoverHit_.reset();
     hoverSnapBadge_.clear();
@@ -1366,14 +1663,53 @@ void Viewport3D::setPartDocument(PartDocument* doc) {
 }
 
 void Viewport3D::setAssemblyDocument(AssemblyDocument* assyDoc) {
+    if (assyDoc_ != assyDoc) {
+        clearNurbsPoleCage();
+        selectedSketchRegions_.clear();
+        hoveredSketchRegion_.reset();
+        displayedDof_.reset();
+        defectMarkers_.clear();
+    }
+    if (assyDoc && contextAssyDoc_) clearContextAssemblyForWorkPart();
     assyDoc_ = assyDoc;
     hoverHit_.reset();
     hoverSnapBadge_.clear();
     if (assyDoc_ == nullptr) {
         assyMoveCompTag_ = kNullTag;
-        activeAssyTriadAxis_ = 0;
+        triadHandle_ = 0;
     }
     sectionCapDirty_ = true;
+    update();
+}
+
+void Viewport3D::setContextAssemblyForWorkPart(AssemblyDocument* contextAssy, SafeTag workCompInstanceTag) {
+    const auto* work = contextAssy ? contextAssy->findComponent(workCompInstanceTag) : nullptr;
+    contextAssyDoc_ = work && work->part ? contextAssy : nullptr;
+    contextWorkCompTag_ = contextAssyDoc_ ? workCompInstanceTag : kNullTag;
+    currentSnap_ = {};
+    update();
+}
+
+void Viewport3D::clearContextAssemblyForWorkPart() {
+    setContextAssemblyForWorkPart(nullptr, kNullTag);
+}
+
+void Viewport3D::setDisplayedComponentDof(const std::optional<ComponentDofInfo>& dofInfo) {
+    displayedDof_ = dofInfo;
+    update();
+}
+
+void Viewport3D::clearDisplayedComponentDof() {
+    setDisplayedComponentDof(std::nullopt);
+}
+
+void Viewport3D::setGeometryDefectMarkers(const std::vector<GeometryDefectItem>& defects) {
+    defectMarkers_ = defects;
+    update();
+}
+
+void Viewport3D::clearGeometryDefectMarkers() {
+    defectMarkers_.clear();
     update();
 }
 
@@ -1393,6 +1729,7 @@ void Viewport3D::setDynamicSectionEnabled(bool enabled, const CoordinateSystem& 
     sectionCapDirty_ = true;
     if (!sectionEnabled_) {
         sectionCapMeshes_.clear();
+        sectionCapColors_.clear();
     }
     update();
 }
@@ -1407,40 +1744,40 @@ void Viewport3D::setSectionOffset(double offsetMm) {
 
 void Viewport3D::rebuildSectionCapCache() {
     sectionCapMeshes_.clear();
+    sectionCapColors_.clear();
     sectionCapDirty_ = false;
     if (!sectionEnabled_) {
         return;
     }
 
     if (assyDoc_ != nullptr) {
-        for (const auto& comp : assyDoc_->components()) {
-            if (!comp.visible || !comp.part) continue;
+        visitSectionComponents(*assyDoc_, [&](const AssemblyComponent& comp, ColorRgba color) {
             const RigidTransform xf = assyDoc_->effectiveTransform(comp);
             for (const auto& b : comp.part->activeBodies()) {
                 if (b.isCurve || b.isSheet || b.brep.isNull()) continue;
-                if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
-                    !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
+                if (!comp.part->layers().isObjectVisible(displayTag(*comp.part, b))) {
                     continue;
                 }
                 RenderMesh cap = Tessellator::computeSectionCapMesh(b.brep, sectionPlane_, xf);
                 if (!cap.empty()) {
                     ensureSectionCapHatchLines(cap, sectionPlane_);
                     sectionCapMeshes_.push_back(std::move(cap));
+                    sectionCapColors_.push_back(color);
                 }
             }
-        }
+        });
     } else if (partDoc_ != nullptr) {
         for (const auto& b : partDoc_->activeBodies()) {
             if (b.isCurve || b.isSheet || b.brep.isNull()) continue;
-            if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
-                !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
+            if (!partDoc_->layers().isObjectVisible(displayTag(*partDoc_, b))) {
                 continue;
             }
             RenderMesh cap = Tessellator::computeSectionCapMesh(
-                b.brep, sectionPlane_, RigidTransform::identity());
+                b.brep, sectionPlane_, partPlacement(b.bodyTag));
             if (!cap.empty()) {
                 ensureSectionCapHatchLines(cap, sectionPlane_);
                 sectionCapMeshes_.push_back(std::move(cap));
+                sectionCapColors_.push_back({0.86f, 0.74f, 0.52f, 1.0f});
             }
         }
     }
@@ -1477,37 +1814,7 @@ void Viewport3D::fitViewToScene() {
         return;
     }
 
-    BoundingBox3D sceneBox;
-    if (assyDoc_ != nullptr) {
-        for (const auto& comp : assyDoc_->components()) {
-            if (!comp.visible || !comp.part) continue;
-            const RigidTransform xf = assyDoc_->effectiveTransform(comp);
-            for (const auto& b : comp.part->activeBodies()) {
-                if (b.mesh.bounds.valid()) {
-                    const Vec3 mn = b.mesh.bounds.minPt;
-                    const Vec3 mx = b.mesh.bounds.maxPt;
-                    for (int ix = 0; ix < 2; ++ix) {
-                        for (int iy = 0; iy < 2; ++iy) {
-                            for (int iz = 0; iz < 2; ++iz) {
-                                sceneBox.expand(xf.applyPoint(Vec3{
-                                    ix ? mx.x : mn.x,
-                                    iy ? mx.y : mn.y,
-                                    iz ? mx.z : mn.z}));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if (partDoc_) {
-        for (const auto& b : partDoc_->activeBodies()) {
-            if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
-                !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
-                continue;
-            }
-            sceneBox.expand(b.mesh.bounds);
-        }
-    }
+    auto sceneBox = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
 
     if (hasPreview_ && previewMesh_.bounds.valid()) {
         sceneBox.expand(previewMesh_.bounds);
@@ -1528,6 +1835,61 @@ void Viewport3D::fitViewToScene() {
 void Viewport3D::setStandardView(const Vec3& forwardDir, const Vec3& upDir) {
     camForward_ = forwardDir.normalized();
     camUp_ = upDir.normalized();
+    update();
+}
+
+void Viewport3D::setTrimetricView() {
+    setStandardView({-0.45, 0.78, -0.43}, {0, 0, 1});
+}
+
+void Viewport3D::setIsometricView() {
+    setStandardView({-1, 1, -1}, {0, 0, 1});
+}
+
+void Viewport3D::setWcsVisible(bool visible) {
+    wcsVisible_ = visible;
+    if (partDoc_) partDoc_->setWcsVisible(visible);
+    if (!visible) setWcsDynamicsActive(false);
+    update();
+}
+
+bool Viewport3D::isWcsVisible() const noexcept {
+    return partDoc_ ? partDoc_->isWcsVisible() : wcsVisible_;
+}
+
+void Viewport3D::setWcsDynamicsActive(bool active) {
+    wcsDynamicsActive_ = active;
+    if (active && !isWcsVisible()) setWcsVisible(true);
+    if (!active && dragTarget_ == TriadTarget::Wcs) triadHandle_ = 0;
+    update();
+}
+
+CoordinateSystem Viewport3D::wcsFrame() const noexcept {
+    return partDoc_ ? partDoc_->wcs() : wcs_;
+}
+
+void Viewport3D::setWcsFrame(const CoordinateSystem& frame) {
+    wcs_ = frame;
+    if (partDoc_) partDoc_->setWcs(frame);
+    emit wcsFrameChanged(frame);
+    update();
+}
+
+void Viewport3D::setPartMoveBodyTag(SafeTag tag) {
+    if (partMoveBodyTag_ != tag) {
+        partMoveBodyTag_ = tag;
+        resetPartMovePreviewTransform();
+    }
+}
+
+RigidTransform Viewport3D::partPlacement(SafeTag bodyTag) const {
+    return bodyTag == partMoveBodyTag_ ? partMoveDeltaXf_ : RigidTransform::identity();
+}
+
+void Viewport3D::resetPartMovePreviewTransform() {
+    sectionCapDirty_ = true;
+    partMoveDeltaXf_ = RigidTransform::identity();
+    if (dragTarget_ == TriadTarget::Part) triadHandle_ = 0;
     update();
 }
 
@@ -1607,6 +1969,34 @@ void Viewport3D::setCurvatureComb(const std::vector<CurvatureCombTooth>& comb) {
     update();
 }
 
+void Viewport3D::setNurbsPoleCage(const std::optional<NurbsControlGrid>& grid, SafeTag targetBodyTag, int faceIndex) {
+    if (!grid || grid->uCount <= 0 || grid->vCount <= 0 ||
+        grid->poles.size() != static_cast<size_t>(grid->uCount) * grid->vCount ||
+        grid->poles.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        clearNurbsPoleCage();
+        return;
+    }
+    // A live preview may refresh this same grid from a signal handler mid-drag.
+    if (!nurbsCage_ || targetBodyTag != nurbsTargetBodyTag_ || faceIndex != nurbsFaceIndex_ ||
+        grid->uCount != nurbsCage_->uCount || grid->vCount != nurbsCage_->vCount) {
+        if (draggingPoleIndex_ >= 0) unsetCursor();
+        hoveredPoleIndex_ = draggingPoleIndex_ = -1;
+    }
+    nurbsTargetBodyTag_ = targetBodyTag;
+    nurbsFaceIndex_ = faceIndex;
+    nurbsCage_ = grid;
+    update();
+}
+
+void Viewport3D::clearNurbsPoleCage() {
+    if (draggingPoleIndex_ >= 0) unsetCursor();
+    draggingPoleIndex_ = hoveredPoleIndex_ = -1;
+    nurbsCage_.reset();
+    nurbsTargetBodyTag_ = kNullTag;
+    nurbsFaceIndex_ = 1;
+    update();
+}
+
 void Viewport3D::setHeatmapLegend(const QString& title, const ScalarFieldStats& stats) {
     heatmapTitle_ = title;
     heatmapStats_ = stats;
@@ -1660,13 +2050,14 @@ void Viewport3D::setDualSlotHighlights(
 }
 
 void Viewport3D::clearSelection() {
+    selectedSketchRegions_.clear();
     selectedRefs_.clear();
     update();
 }
 
 void Viewport3D::setAssemblyMoveComponentTag(SafeTag instanceTag) {
     assyMoveCompTag_ = instanceTag;
-    activeAssyTriadAxis_ = 0;
+    triadHandle_ = 0;
     update();
 }
 
@@ -1675,6 +2066,10 @@ void Viewport3D::setAssemblyMoveComponentTag(SafeTag instanceTag) {
 // ============================================================================
 
 void Viewport3D::enterSketchTask(Sketch* activeSketch, SafeTag sketchFeatureTag) {
+    setPartMoveBodyTag(kNullTag);
+    quickPickHoldTimer_->stop();
+    pendingSketchCurveId_ = 0;
+    hoveredSketchRegion_.reset();
     activeSketch_ = activeSketch;
     activeSketchFeatTag_ = sketchFeatureTag;
     strokePointsUV_.clear();
@@ -1697,6 +2092,10 @@ void Viewport3D::enterSketchTask(Sketch* activeSketch, SafeTag sketchFeatureTag)
 }
 
 void Viewport3D::exitSketchTask() {
+    activeSketchRegions_.clear();
+    openSketchEnds_.clear();
+    hoveredSketchRegion_.reset();
+    pendingSketchCurveId_ = 0;
     activeSketch_ = nullptr;
     activeSketchFeatTag_ = kNullTag;
     strokePointsUV_.clear();
@@ -1712,6 +2111,7 @@ void Viewport3D::exitSketchTask() {
 }
 
 void Viewport3D::setSketchTool(SketchInteractiveTool tool) {
+    pendingSketchCurveId_ = 0;
     sketchTool_ = tool;
     strokePointsUV_.clear();
     draggingSketchPointId_ = 0;
@@ -1725,8 +2125,126 @@ void Viewport3D::reSolveActiveSketch() {
     if (!activeSketch_) return;
     const ExpressionTable* exprs = partDoc_ ? &partDoc_->expressions() : nullptr;
     lastSolveReport_ = SketchSolverAndTools::solve(*activeSketch_, exprs);
+    activeSketchRegions_ = SketchSolverAndTools::extractClosedRegions(*activeSketch_);
+    if (showOpenEndsDiag_) openSketchEnds_ = SketchSolverAndTools::findOpenProfileEnds(*activeSketch_);
+    std::erase_if(selectedSketchRegions_, [&](RegionKey key) {
+        return key.first == activeSketchFeatTag_ && key.second > int(activeSketchRegions_.size());
+    });
     emit sketchModified(lastSolveReport_);
     update();
+}
+
+void Viewport3D::setSketchSliceActive(bool sliceOn) {
+    sketchSliceActive_ = sliceOn;
+    update();
+}
+
+void Viewport3D::setShowOpenEndsDiagnostic(bool show) {
+    showOpenEndsDiag_ = show;
+    openSketchEnds_ = show && activeSketch_ ? SketchSolverAndTools::findOpenProfileEnds(*activeSketch_)
+                                            : std::vector<SketchOpenEndDiagnostic>{};
+    update();
+}
+
+void Viewport3D::togglePickedSketchConstruction() {
+    if (!activeSketch_ || pickedSketchEntities_.empty()) return;
+    if (partDoc_) partDoc_->pushUndoMark("切换草图参考几何");
+    for (const auto& [id, isPoint] : pickedSketchEntities_) activeSketch_->toggleCurveConstruction(id);
+    reSolveActiveSketch();
+}
+
+void Viewport3D::clearSelectedSketchRegions() {
+    selectedSketchRegions_.clear();
+    update();
+}
+
+void Viewport3D::selectSketchRegion(RegionKey region, bool additive) {
+    if (!additive) {
+        selectedSketchRegions_.clear();
+        selectedRefs_.clear();
+    }
+    const auto it = std::find(selectedSketchRegions_.begin(), selectedSketchRegions_.end(), region);
+    if (it != selectedSketchRegions_.end()) selectedSketchRegions_.erase(it);
+    else selectedSketchRegions_.push_back(region);
+    emit sketchRegionPicked(region.first, region.second, additive);
+    update();
+}
+
+QColor Viewport3D::regionColor(RegionKey key) const {
+    if (std::find(selectedSketchRegions_.begin(), selectedSketchRegions_.end(), key) != selectedSketchRegions_.end())
+        return QColor(245, 124, 0, 110);
+    return hoveredSketchRegion_ == key ? QColor(56, 189, 248, 95) : QColor(56, 189, 248, 46);
+}
+
+bool Viewport3D::profileCommandActive() const {
+    const auto* panel = window()->findChild<BlockUiDialogPanel*>();
+    return panel && panel->isVisible() && (panel->activeCommandId() == QStringLiteral("UG_MODELING_EXTRUDED_FEATURE") ||
+                                          panel->activeCommandId() == QStringLiteral("UG_MODELING_REVOLVED_FEATURE"));
+}
+
+void Viewport3D::refreshModelSketchCache() {
+    if (!partDoc_ || assyDoc_) { modelSketches_.clear(); return; }
+    std::set<SafeTag> visible;
+    const auto& features = partDoc_->features();
+    for (size_t i = 0; i < features.size(); ++i) {
+        if (partDoc_->rollbackIndex() >= 0 && i > size_t(partDoc_->rollbackIndex())) break;
+        const auto& f = features[i];
+        if (f.kind != FeatureKind::Sketch || f.suppressed || f.failed || !f.ownedSketch ||
+            !partDoc_->layers().isObjectVisible(f.tag)) continue;
+        if (!f.suppressExpression.empty()) {
+            const auto value = partDoc_->expressions().evaluateFormula(f.suppressExpression);
+            if (!value.ok() || *value.value > 0.5) continue;
+        }
+        visible.insert(f.tag);
+        const auto& sketch = *f.ownedSketch;
+        const auto signature = sketchGeometrySignature(sketch);
+        auto [it, fresh] = modelSketches_.try_emplace(f.tag);
+        auto& cache = it->second;
+        if (!fresh && signature == cache.signature) continue;
+        cache.signature = signature;
+        cache.plane = sketch.plane();
+        cache.regions = SketchSolverAndTools::extractClosedRegions(sketch);
+        cache.regionMeshes.clear();
+        for (const auto& region : cache.regions) cache.regionMeshes.push_back(Tessellator::tessellate(region.planarFace));
+        cache.curves = sketchCurveMesh(sketch, false);
+        cache.constructionCurves = sketchCurveMesh(sketch, true);
+    }
+    std::erase_if(modelSketches_, [&](const auto& entry) { return !visible.contains(entry.first); });
+    std::erase_if(selectedSketchRegions_, [&](RegionKey key) {
+        const auto it = modelSketches_.find(key.first);
+        return it == modelSketches_.end() || key.second > int(it->second.regions.size());
+    });
+}
+
+std::optional<Viewport3D::RegionKey> Viewport3D::modelSketchRegionAt(const QPoint& pos) {
+    if (!partDoc_ || assyDoc_ || activeSketch_) return {};
+    const bool through = profileCommandActive();
+    if (!through && selectionFilter_ != SelectionFilterKind::NoFilter) return {};
+    refreshModelSketchCache();
+    const auto ray = screenToWorldRay(pos);
+    std::optional<RegionKey> result;
+    double closest = std::numeric_limits<double>::infinity();
+    for (const auto& [tag, cache] : modelSketches_) {
+        const auto& pl = cache.plane;
+        const double denom = pl.zAxis.dot(ray.direction);
+        if (std::abs(denom) < 1e-9) continue;
+        const double t = (pl.origin - ray.origin).dot(pl.zAxis) / denom;
+        if (t < 0 || t >= closest) continue;
+        const Vec3 hit = ray.origin + ray.direction * t;
+        if (sectionEnabled_ && (hit - sectionPlane_.origin).dot(sectionPlane_.zAxis) > 0.001) continue;
+        const int id = regionAtUV(cache.regions, pl.projectToUV(hit), 4 * camDistance_ / std::max(1, height()));
+        if (id) { result = RegionKey{tag, id}; closest = t; }
+    }
+    if (result && !through && renderStyle_ != RenderStyleMode::Wireframe &&
+        renderStyle_ != RenderStyleMode::TranslucentXRay) {
+        for (const auto& hit : hitsAt(pos, true)) {
+            if (hit.kind != SubshapeKind::Face || hit.distanceAlongRay >= closest - 1e-4) continue;
+            const auto* body = partDoc_->findBody(hit.objectTag);
+            if (body && !body->isCurve && partDoc_->layers().objectProps(displayTag(*partDoc_, *body)).translucencyPercent == 0)
+                return {};
+        }
+    }
+    return result;
 }
 
 void Viewport3D::clearPickedSketchEntities() {
@@ -1759,7 +2277,7 @@ Ray3D Viewport3D::screenToWorldRay(const QPoint& logicalPos) const {
 
 QPointF Viewport3D::worldToScreen(const Vec3& worldPt, bool* inFrontOut) const {
     const CameraBasis cb = computeCameraBasis(
-        camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
     const Vec3 rel = worldPt - cb.eye;
     const double zCam = rel.dot(cb.fwd);
     const double xCam = rel.dot(cb.right);
@@ -1782,8 +2300,8 @@ QPointF Viewport3D::worldToScreen(const Vec3& worldPt, bool* inFrontOut) const {
     }
 
     return QPointF(
-        (ndcX + 1.0) * 0.5 * width(),
-        (1.0 - ndcY) * 0.5 * height());
+        (ndcX + 1.0) * 0.5 * renderWidth(),
+        (1.0 - ndcY) * 0.5 * renderHeight());
 }
 
 Vec2 Viewport3D::screenToSketchUV(const QPoint& logicalPos) const {
@@ -1828,10 +2346,49 @@ void Viewport3D::resizeGL(int w, int h) {
     glViewport(0, 0, std::max(1, qRound(w * dpr)), std::max(1, qRound(h * dpr)));
 }
 
+QImage Viewport3D::captureHighResImage(int widthPx, int heightPx, bool transparentBackground) {
+    const QSize size(widthPx, heightPx);
+    if (size.isEmpty()) return {};
+    auto* previousContext = QOpenGLContext::currentContext();
+    auto* previousSurface = previousContext ? previousContext->surface() : nullptr;
+    auto restoreContext = qScopeGuard([&] {
+        if (previousContext && previousSurface) previousContext->makeCurrent(previousSurface);
+        else if (context() && QOpenGLContext::currentContext() == context()) doneCurrent();
+    });
+    if (context() && isValid() && glReady_) {
+        if (previousContext != context()) makeCurrent();
+        if (QOpenGLContext::currentContext() == context()) {
+            GLint previousRead = 0, previousDraw = 0, viewport[4]{};
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousRead);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDraw);
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            auto restoreFbo = qScopeGuard([&] {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, previousRead);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDraw);
+                glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            });
+            QOpenGLFramebufferObjectFormat format;
+            format.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+            format.setInternalTextureFormat(GL_RGBA8);
+            QOpenGLFramebufferObject fbo(size, format);
+            if (fbo.isValid() && fbo.bind()) {
+                QScopedValueRollback<QSize> dimensions(captureSize_, size);
+                QScopedValueRollback<bool> background(transparentCapture_, transparentBackground);
+                paintGL();
+                auto image = fbo.toImage();
+                if (!image.isNull()) return image;
+            }
+        }
+    }
+    const auto image = grabFramebuffer();
+    return image.isNull() ? image : image.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
 void Viewport3D::paintGL() {
     if (!glReady_) return;
 
-    if (sectionEnabled_) {
+    const bool slicing = activeSketch_ && sketchSliceActive_;
+    if (sectionEnabled_ && !slicing) {
         auto& sigMap = sectionSignatureMap();
         const std::uint64_t curSig = computeSectionSceneSignature(partDoc_, assyDoc_, sectionPlane_);
         const auto it = sigMap.find(this);
@@ -1841,17 +2398,19 @@ void Viewport3D::paintGL() {
         }
     }
 
-    const qreal dpr = devicePixelRatioF();
-    glViewport(0, 0, std::max(1, qRound(width() * dpr)), std::max(1, qRound(height() * dpr)));
+    const qreal dpr = captureSize_.isValid() ? 1.0 : devicePixelRatioF();
+    glViewport(0, 0, std::max(1, qRound(renderWidth() * dpr)), std::max(1, qRound(renderHeight() * dpr)));
 
     const ThemeTokens theme = HorizonTheme::tokens(themeMode_);
     const CameraBasis cb = computeCameraBasis(
-        camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
     const QMatrix4x4 viewMat = makeViewMatrix(cb, camTarget_);
     const QMatrix4x4 projMat = makeProjMatrix(cb, camDistance_, orthographic_);
     const QMatrix4x4 vpMat = projMat * viewMat;
+    const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
 
-    glClearColor(theme.viewportTopGrad.redF(), theme.viewportTopGrad.greenF(), theme.viewportTopGrad.blueF(), 1.0f);
+    if (transparentCapture_) glClearColor(0, 0, 0, 0);
+    else glClearColor(theme.viewportTopGrad.redF(), theme.viewportTopGrad.greenF(), theme.viewportTopGrad.blueF(), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glBindVertexArray(vao_);
@@ -1859,7 +2418,7 @@ void Viewport3D::paintGL() {
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_);
 
     // 1. Smooth Vertical Studio Background Gradient Pass
-    {
+    if (!transparentCapture_) {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         glDisable(GL_BLEND);
@@ -1902,11 +2461,56 @@ void Viewport3D::paintGL() {
     glDepthFunc(GL_LEQUAL);
     glDisable(GL_CULL_FACE);
 
-    const Vec3 secN = sectionPlane_.zAxis.normalized();
-    const QVector3D glSecOrig(
-        static_cast<float>(sectionPlane_.origin.x),
-        static_cast<float>(sectionPlane_.origin.y),
-        static_cast<float>(sectionPlane_.origin.z));
+    // The studio floor uses the scene projection and sits behind the model and all HUD passes.
+    if (renderStyle_ == RenderStyleMode::ShadedOnly && !activeSketch_ && !transparentCapture_) {
+        auto bounds = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
+        visitContextBodies(contextAssyDoc_, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+            expandPlacedBounds(bounds, body.mesh.bounds, xf);
+        });
+        if (hasPreview_) bounds.expand(previewMesh_.bounds);
+        if (bounds.valid()) {
+            const Vec3 center = bounds.center(), size = bounds.size();
+            const double span = std::max({size.x, size.y, size.z * .25, 1.0});
+            const double decade = std::pow(10.0, std::floor(std::log10(span / 10.0)));
+            const double units = span / (10.0 * decade);
+            const double pitch = decade * (units <= 1.0 ? 1.0 : units <= 2.0 ? 2.0 : units <= 5.0 ? 5.0 : 10.0);
+            const float z = float(bounds.minPt.z - span * 0.001);
+            const ColorRgba grid = themeMode_ == ThemeMode::HorizonDark
+                ? ColorRgba::fromRgb8(152, 176, 193) : ColorRgba::fromRgb8(72, 95, 113);
+            auto corner = [&](int x, int y) -> GpuLineVertex {
+                return {float(center.x + x * 20.0 * pitch), float(center.y + y * 20.0 * pitch),
+                        z, grid.r, grid.g, grid.b, 1.0f};
+            };
+            const std::array floor{corner(-1, -1), corner(1, -1), corner(-1, 1), corner(1, 1)};
+            lineShader_->bind();
+            lineShader_->setUniformValue("uScreenSpaceNdc", 0);
+            lineShader_->setUniformValue("uModel", QMatrix4x4{});
+            lineShader_->setUniformValue("uMVP", vpMat);
+            lineShader_->setUniformValue("uStudioGround", 1);
+            lineShader_->setUniformValue("uGridStep", float(pitch));
+            lineShader_->setUniformValue("uGroundFootprint", QVector4D(float(center.x), float(center.y),
+                float(std::max(size.x * .58, span * .08)), float(std::max(size.y * .58, span * .08))));
+            glBufferData(GL_ARRAY_BUFFER, sizeof(floor), floor.data(), GL_STREAM_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), nullptr);
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<void*>(3 * sizeof(float)));
+            glDisableVertexAttribArray(2);
+            glDisableVertexAttribArray(3);
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, GLsizei(floor.size()));
+            glDepthMask(GL_TRUE);
+            lineShader_->setUniformValue("uStudioGround", 0);
+            lineShader_->release();
+        }
+    }
+
+    const auto& clipPlane = slicing ? activeSketch_->plane() : sectionPlane_;
+    const Vec3 secN = slicing ? -clipPlane.zAxis.normalized() : clipPlane.zAxis.normalized();
+    const int clipMode = slicing ? 2 : int(sectionEnabled_);
+    const QVector3D glSecOrig(float(clipPlane.origin.x), float(clipPlane.origin.y), float(clipPlane.origin.z));
     const QVector3D glSecNorm(
         static_cast<float>(secN.x),
         static_cast<float>(secN.y),
@@ -1940,8 +2544,8 @@ void Viewport3D::paintGL() {
         if (slot1OrangeRefs_.empty() && faceMatchesRefs(selectedRefs_, compInstTag, bodyTag, featTag, faceIdx)) {
             return 1;
         }
-        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag, featTag)) {
-            if (hoverHit_->kind == SubshapeKind::Solid ||
+        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag)) {
+            if (hoverHit_->kind == SubshapeKind::Solid || hoverHit_->kind == SubshapeKind::Shell ||
                 (hoverHit_->kind == SubshapeKind::Face && hoverHit_->subshapeIndex == faceIdx)) {
                 return 3;
             }
@@ -1959,7 +2563,7 @@ void Viewport3D::paintGL() {
         if (slot1OrangeRefs_.empty() && edgeMatchesRefs(selectedRefs_, compInstTag, bodyTag, featTag, edgeIdx)) {
             return 1;
         }
-        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag, featTag) &&
+        if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compInstTag, bodyTag) &&
             hoverHit_->kind == SubshapeKind::Edge && hoverHit_->subshapeIndex == edgeIdx) {
             return 3;
         }
@@ -1977,15 +2581,22 @@ void Viewport3D::paintGL() {
         SafeTag compInstTag,
         SafeTag bodyTag,
         SafeTag featTag,
-        bool enableSectionClip = true) {
+        bool enableSectionClip = true,
+        const std::map<int, ColorRgba>* faceColors = nullptr,
+        const std::vector<std::uint32_t>* subset = nullptr) {
         if (mesh.vertices.empty() || mesh.indices.empty()) return;
 
         std::vector<GpuSolidVertex> gpuVerts;
         gpuVerts.reserve(mesh.vertices.size());
         for (const auto& v : mesh.vertices) {
-            float cr = baseCol.r;
-            float cg = baseCol.g;
-            float cbCol = baseCol.b;
+            ColorRgba color = baseCol;
+            if (faceColors && !faceColors->empty()) {
+                const auto it = faceColors->find(v.faceIndex);
+                if (it != faceColors->end()) color = it->second;
+            }
+            float cr = color.r;
+            float cg = color.g;
+            float cbCol = color.b;
             if (shaderMode != 3 && (compInstTag != kNullTag || bodyTag != kNullTag || featTag != kNullTag)) {
                 const int hl = classifyFaceHighlight(compInstTag, bodyTag, featTag, v.faceIndex);
                 if (hl == 1) {
@@ -2020,18 +2631,18 @@ void Viewport3D::paintGL() {
         solidShader_->setUniformValue("uRenderMode", shaderMode);
         solidShader_->setUniformValue("uMetallic", metallic);
         solidShader_->setUniformValue("uRoughness", roughness);
-        solidShader_->setUniformValue("uSectionEnabled", (enableSectionClip && sectionEnabled_) ? 1 : 0);
+        solidShader_->setUniformValue("uSectionEnabled", enableSectionClip ? clipMode : 0);
         solidShader_->setUniformValue("uSectionOrigin", glSecOrig);
         solidShader_->setUniformValue("uSectionNormal", glSecNorm);
         solidShader_->setUniformValue("uScalarMin", static_cast<float>(heatmapStats_.minValue));
         solidShader_->setUniformValue("uScalarMax", static_cast<float>(heatmapStats_.maxValue));
 
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.0f, 1.0f);
+        glPolygonOffset(1.2f, 1.2f);
 
         if (alpha < 0.99f) {
             glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         } else {
             glDisable(GL_BLEND);
         }
@@ -2041,10 +2652,11 @@ void Viewport3D::paintGL() {
             static_cast<GLsizeiptr>(gpuVerts.size() * sizeof(GpuSolidVertex)),
             gpuVerts.data(),
             GL_STREAM_DRAW);
+        const auto& indices = subset ? *subset : mesh.indices;
         glBufferData(
             GL_ELEMENT_ARRAY_BUFFER,
-            static_cast<GLsizeiptr>(mesh.indices.size() * sizeof(std::uint32_t)),
-            mesh.indices.data(),
+            static_cast<GLsizeiptr>(indices.size() * sizeof(std::uint32_t)),
+            indices.data(),
             GL_STREAM_DRAW);
 
         glEnableVertexAttribArray(0);
@@ -2056,7 +2668,7 @@ void Viewport3D::paintGL() {
         glEnableVertexAttribArray(3);
         glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(GpuSolidVertex), reinterpret_cast<const void*>(9 * sizeof(float)));
 
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, nullptr);
 
         glDisable(GL_POLYGON_OFFSET_FILL);
         solidShader_->release();
@@ -2069,16 +2681,25 @@ void Viewport3D::paintGL() {
         bool drawAllEdges,
         SafeTag compInstTag,
         SafeTag bodyTag,
-        SafeTag featTag) {
-        if (mesh.edges.empty()) return;
+        SafeTag featTag, bool dashDot = false, const BrepBody* curve = nullptr) {
+        const bool pointsOnly = mesh.edges.empty() && curve && curve->edgeCount() == 0;
+        if (mesh.edges.empty() && !pointsOnly) return;
 
         std::vector<GpuLineVertex> lineVerts;
+        if (pointsOnly) {
+            const auto& c = defaultEdgeCol;
+            for (int i = 1; i <= curve->vertexCount(); ++i) {
+                const auto p = curve->vertexPoint(i);
+                lineVerts.push_back({float(p.x), float(p.y), float(p.z), c.r, c.g, c.b, c.a, 0});
+            }
+        }
         for (const auto& ep : mesh.edges) {
             const int hl = (compInstTag != kNullTag || bodyTag != kNullTag || featTag != kNullTag)
                 ? classifyEdgeHighlight(compInstTag, bodyTag, featTag, ep.edgeIndex)
                 : 0;
             if (!drawAllEdges && hl == 0) continue;
-            if (!ep.isSharpOrBoundary && renderStyle_ != RenderStyleMode::Wireframe && hl == 0) continue;
+            if (!ep.isSharpOrBoundary && renderStyle_ != RenderStyleMode::Wireframe &&
+                renderStyle_ != RenderStyleMode::WireframeDimmedHidden && hl == 0) continue;
             if (ep.points.size() < 2) continue;
 
             ColorRgba c = defaultEdgeCol;
@@ -2090,15 +2711,13 @@ void Viewport3D::paintGL() {
                 c = ColorRgba{0.18f, 0.80f, 1.0f, 1.0f};     // Hover Cyan
             }
 
+            double distancePx = 0;
             for (std::size_t i = 0; i + 1 < ep.points.size(); ++i) {
                 const Vec3& a = ep.points[i];
                 const Vec3& b = ep.points[i + 1];
-                lineVerts.push_back(GpuLineVertex{
-                    static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z),
-                    c.r, c.g, c.b, c.a});
-                lineVerts.push_back(GpuLineVertex{
-                    static_cast<float>(b.x), static_cast<float>(b.y), static_cast<float>(b.z),
-                    c.r, c.g, c.b, c.a});
+                lineVerts.push_back({float(a.x), float(a.y), float(a.z), c.r, c.g, c.b, c.a, float(distancePx)});
+                if (dashDot) distancePx += QLineF(worldToScreen(a), worldToScreen(b)).length();
+                lineVerts.push_back({float(b.x), float(b.y), float(b.z), c.r, c.g, c.b, c.a, float(distancePx)});
             }
         }
 
@@ -2108,12 +2727,12 @@ void Viewport3D::paintGL() {
         lineShader_->setUniformValue("uScreenSpaceNdc", 0);
         lineShader_->setUniformValue("uModel", modelMat);
         lineShader_->setUniformValue("uMVP", vpMat * modelMat);
-        lineShader_->setUniformValue("uSectionEnabled", sectionEnabled_ ? 1 : 0);
+        lineShader_->setUniformValue("uSectionEnabled", clipMode);
         lineShader_->setUniformValue("uSectionOrigin", glSecOrig);
         lineShader_->setUniformValue("uSectionNormal", glSecNorm);
 
         glEnable(GL_BLEND);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glLineWidth(1.0f);
 
         glBufferData(
@@ -2125,10 +2744,15 @@ void Viewport3D::paintGL() {
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(0));
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(3 * sizeof(float)));
-        glDisableVertexAttribArray(2);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GpuLineVertex), reinterpret_cast<const void*>(offsetof(GpuLineVertex, distancePx)));
         glDisableVertexAttribArray(3);
-
-        glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lineVerts.size()));
+        lineShader_->setUniformValue("uDashDot", int(dashDot));
+        if (pointsOnly) glPointSize(static_cast<float>(5.0 * devicePixelRatioF()));
+        glDrawArrays(pointsOnly ? GL_POINTS : GL_LINES, 0, static_cast<GLsizei>(lineVerts.size()));
+        if (pointsOnly) glPointSize(1.0f);
+        glDisableVertexAttribArray(2);
+        lineShader_->setUniformValue("uDashDot", 0);
         lineShader_->release();
     };
 
@@ -2145,70 +2769,109 @@ void Viewport3D::paintGL() {
                               (renderStyle_ == RenderStyleMode::Wireframe) ||
                               (renderStyle_ == RenderStyleMode::TranslucentXRay);
 
-    if (assyDoc_ != nullptr) {
-        for (const auto& comp : assyDoc_->components()) {
-            if (!comp.visible || !comp.part) continue;
-            const QMatrix4x4 modelMat = rigidTransformToMatrix(assyDoc_->effectiveTransform(comp));
-            const auto& mat = comp.part->material();
-            const ColorRgba col = comp.useOverrideColor ? comp.overrideColor : mat.baseColor;
-            const float alpha = (renderStyle_ == RenderStyleMode::TranslucentXRay) ? 0.36f
-                              : (isInSketchTask() ? 0.48f : 1.0f);
+    auto drawContextPeers = [&] {
+        struct GhostBody { const SceneBodyObject* body; RigidTransform placement; double depth; };
+        std::vector<GhostBody> ghosts;
+        visitContextBodies(contextAssyDoc_, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+            ghosts.push_back({&body, xf, (xf.applyPoint(body.mesh.bounds.center()) - cb.eye).dot(cb.fwd)});
+        });
+        std::stable_sort(ghosts.begin(), ghosts.end(), [](const GhostBody& a, const GhostBody& b) {
+            return a.depth > b.depth;
+        });
+        glDepthMask(GL_FALSE);
+        for (const auto& ghost : ghosts) {
+            const auto& body = *ghost.body;
+            const auto model = rigidTransformToMatrix(ghost.placement);
+            if (!body.isCurve) {
+                if (!body.isSheet) glEnable(GL_CULL_FACE);
+                drawRenderMeshSolid(body.mesh, model, {.43f, .56f, .65f}, .12f, .7f, .24f,
+                                    0, kNullTag, kNullTag, kNullTag);
+                glDisable(GL_CULL_FACE);
+            }
+            drawRenderMeshEdges(body.mesh, model, {.32f, .64f, .70f, .38f}, true,
+                                kNullTag, kNullTag, kNullTag, false, body.isCurve ? &body.brep : nullptr);
+        }
+        glDepthMask(GL_TRUE);
+    };
+    // In sketch and X-ray views the work part is translucent too. Composite it over the references.
+    const bool ghostFirst = isInSketchTask() || renderStyle_ == RenderStyleMode::TranslucentXRay;
+    if (work && ghostFirst) drawContextPeers();
 
-            for (const auto& b : comp.part->activeBodies()) {
-                if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
-                    !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
-                    continue;
+    auto visitBodies = [&](auto&& draw) {
+        if (assyDoc_) {
+            for (const auto& comp : assyDoc_->components()) {
+                if (!componentVisible(*assyDoc_, comp)) continue;
+                const auto model = rigidTransformToMatrix(assyDoc_->effectiveTransform(comp));
+                for (const auto& b : comp.part->activeBodies()) {
+                    if (comp.part->layers().isObjectVisible(displayTag(*comp.part, b)))
+                        draw(*comp.part, b, model, &comp);
                 }
-                if (renderStyle_ != RenderStyleMode::Wireframe && !b.isCurve) {
-                    if (alpha < 0.99f) glDepthMask(GL_FALSE);
-                    drawRenderMeshSolid(b.mesh, modelMat, col, mat.metallic, mat.roughness, alpha, solidMode,
-                                        comp.instanceTag, b.bodyTag, b.ownerFeatureTag);
-                    if (alpha < 0.99f) glDepthMask(GL_TRUE);
-                }
-                drawRenderMeshEdges(b.mesh, modelMat, sharpEdgeCol, showAllEdges || b.isCurve,
-                                    comp.instanceTag, b.bodyTag, b.ownerFeatureTag);
+            }
+        } else if (partDoc_) {
+            for (const auto& b : partDoc_->activeBodies()) {
+                if (hasPreview_ && nurbsCage_ && b.bodyTag == nurbsTargetBodyTag_ &&
+                    renderStyle_ == RenderStyleMode::ZebraAnalysis) continue;
+                if (partDoc_->layers().isObjectVisible(displayTag(*partDoc_, b)))
+                    draw(*partDoc_, b, rigidTransformToMatrix(partPlacement(b.bodyTag)), static_cast<const AssemblyComponent*>(nullptr));
             }
         }
-    } else if (partDoc_) {
-        const auto& mat = partDoc_->material();
-        const QMatrix4x4 identityMat;
-
-        for (const auto& b : partDoc_->activeBodies()) {
-            if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
-                !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
-                continue;
-            }
-            const ObjectDisplayProps props = partDoc_->layers().objectProps(b.bodyTag);
+    };
+    const bool dimmed = renderStyle_ == RenderStyleMode::WireframeDimmedHidden;
+    if (dimmed) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent*) {
+            if (!b.isCurve) drawRenderMeshSolid(b.mesh, model, {}, 0, 1, 1, 0, kNullTag, kNullTag, kNullTag);
+        });
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_FALSE);
+        auto drawEdges = [&](ColorRgba color) {
+            visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent* comp) {
+                drawRenderMeshEdges(b.mesh, model, color, true, comp ? comp->instanceTag : kNullTag, b.bodyTag, b.ownerFeatureTag,
+                                    false, b.isCurve ? &b.brep : nullptr);
+            });
+        };
+        glDepthFunc(GL_GREATER);
+        drawEdges({0.46f, 0.54f, 0.62f, themeMode_ == ThemeMode::HorizonDark ? 0.32f : 0.28f});
+        glDepthFunc(GL_LEQUAL);
+        drawEdges({sharpEdgeCol.r, sharpEdgeCol.g, sharpEdgeCol.b, 0.96f});
+        glDepthMask(GL_TRUE);
+    } else {
+        visitBodies([&](const PartDocument& doc, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent* comp) {
+            const auto& mat = doc.material();
+            const auto props = doc.layers().objectProps(displayTag(doc, b));
             ColorRgba col = props.hasCustomColor ? props.color : mat.baseColor;
-            if (!props.hasCustomColor && b.isSheet) {
-                col = ColorRgba{0.44f, 0.72f, 0.88f, 0.90f};
-            }
-
-            float alpha = std::clamp(1.0f - props.translucencyPercent / 100.0f, 0.1f, 1.0f);
-            if (renderStyle_ == RenderStyleMode::TranslucentXRay) alpha = 0.36f;
-            else if (isInSketchTask()) alpha = std::min(alpha, 0.52f);
-
+            if (!comp && !props.hasCustomColor && b.isSheet) col = {0.44f, 0.72f, 0.88f, 0.90f};
+            if (comp && comp->useOverrideColor) col = comp->overrideColor;
+            float alpha = std::clamp(1.0f - props.translucencyPercent / 100.0f, 0.0f, 1.0f);
+            if (renderStyle_ == RenderStyleMode::TranslucentXRay) alpha = std::min(alpha, 0.36f);
+            if (isInSketchTask()) alpha = std::min(alpha, comp ? 0.48f : 0.52f);
+            const SafeTag compTag = comp ? comp->instanceTag : kNullTag;
             if (renderStyle_ != RenderStyleMode::Wireframe && !b.isCurve) {
+                const auto* colors = &props.faceColors;
+                if (colors->empty() && b.ownerFeatureTag != b.bodyTag) {
+                    const auto& all = doc.layers().allObjectProps();
+                    if (auto it = all.find(b.ownerFeatureTag); it != all.end()) colors = &it->second.faceColors;
+                }
                 if (alpha < 0.99f) glDepthMask(GL_FALSE);
-                drawRenderMeshSolid(b.mesh, identityMat, col, mat.metallic, mat.roughness, alpha, solidMode,
-                                    kNullTag, b.bodyTag, b.ownerFeatureTag);
+                drawRenderMeshSolid(b.mesh, model, col, mat.metallic, mat.roughness, alpha, solidMode,
+                                    compTag, b.bodyTag, b.ownerFeatureTag, true, solidMode == 0 ? colors : nullptr);
                 if (alpha < 0.99f) glDepthMask(GL_TRUE);
             }
-
-            const ColorRgba edgeCol = b.isCurve ? ColorRgba{0.0f, 0.58f, 0.78f, 1.0f} : sharpEdgeCol;
-            drawRenderMeshEdges(b.mesh, identityMat, edgeCol, showAllEdges || b.isCurve,
-                                kNullTag, b.bodyTag, b.ownerFeatureTag);
-        }
+            const ColorRgba edgeCol = !comp && b.isCurve ? ColorRgba{0, 0.58f, 0.78f, 1} : sharpEdgeCol;
+            drawRenderMeshEdges(b.mesh, model, edgeCol, showAllEdges || b.isCurve, compTag, b.bodyTag, b.ownerFeatureTag,
+                                false, b.isCurve ? &b.brep : nullptr);
+        });
     }
 
-    // 2B. True Solid Dynamic Section Cap Pass (Machined Warm Steel-Amber + Orange-Red Contour + 45° Hatch)
-    if (sectionEnabled_ && !sectionCapMeshes_.empty()) {
+    // 2B. Solid section caps with component-specific fills, cut contours and 45° hatching.
+    if (sectionEnabled_ && !slicing && !sectionCapMeshes_.empty()) {
         const QMatrix4x4 identityMat;
-        const ColorRgba capFillCol{0.86f, 0.74f, 0.52f, 1.0f};
         const Vec3 diag45 = (sectionPlane_.xAxis + sectionPlane_.yAxis).normalized();
 
-        for (const auto& cap : sectionCapMeshes_) {
-            if (renderStyle_ != RenderStyleMode::Wireframe && !cap.vertices.empty() && !cap.indices.empty()) {
+        for (size_t i = 0; i < sectionCapMeshes_.size(); ++i) {
+            const auto& cap = sectionCapMeshes_[i];
+            const auto& capFillCol = sectionCapColors_[i];
+            if (!dimmed && renderStyle_ != RenderStyleMode::Wireframe && !cap.vertices.empty() && !cap.indices.empty()) {
                 drawRenderMeshSolid(
                     cap, identityMat, capFillCol, 0.30f, 0.48f,
                     (renderStyle_ == RenderStyleMode::TranslucentXRay) ? 0.58f : 1.0f,
@@ -2262,7 +2925,7 @@ void Viewport3D::paintGL() {
                     lineShader_->setUniformValue("uSectionEnabled", 0);
 
                     glEnable(GL_BLEND);
-                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                     glLineWidth(1.0f);
 
                     glBufferData(
@@ -2284,6 +2947,27 @@ void Viewport3D::paintGL() {
         }
     }
 
+    if (work && !ghostFirst) drawContextPeers();
+
+    if (!activeSketch_ && partDoc_ && !assyDoc_) {
+        refreshModelSketchCache();
+        const QMatrix4x4 identity;
+        const bool through = profileCommandActive();
+        if (through) glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        for (const auto& [tag, cache] : modelSketches_) {
+            for (size_t i = 0; i < cache.regionMeshes.size(); ++i) {
+                const QColor color = regionColor({tag, cache.regions[i].regionId});
+                drawRenderMeshSolid(cache.regionMeshes[i], identity, ColorRgba::fromRgb8(color.red(), color.green(), color.blue()),
+                                    0, 1, color.alphaF(), 4, kNullTag, kNullTag, kNullTag);
+            }
+            drawRenderMeshEdges(cache.curves, identity, ColorRgba::fromRgb8(3, 105, 161), true, 0, 0, 0);
+            drawRenderMeshEdges(cache.constructionCurves, identity, ColorRgba::fromRgb8(155, 122, 70), true, 0, 0, 0, true);
+        }
+        glDepthMask(GL_TRUE);
+        if (through) glEnable(GL_DEPTH_TEST);
+    }
+
     // 3. SIMPL Live Translucent Preview Body (Amber Add / Ruby Subtract)
     if (hasPreview_ && !previewMesh_.empty()) {
         const QMatrix4x4 identityMat;
@@ -2294,10 +2978,12 @@ void Viewport3D::paintGL() {
             ? ColorRgba{0.98f, 0.30f, 0.30f, 0.95f}
             : ColorRgba{0.95f, 0.48f, 0.0f, 0.95f};
 
-        glDepthMask(GL_FALSE);
-        drawRenderMeshSolid(previewMesh_, identityMat, prevCol, 0.3f, 0.4f, 0.48f, 3, kNullTag, kNullTag, kNullTag);
+        const bool zebraCage = nurbsCage_ && renderStyle_ == RenderStyleMode::ZebraAnalysis;
+        glDepthMask(zebraCage ? GL_TRUE : GL_FALSE);
+        drawRenderMeshSolid(previewMesh_, identityMat, prevCol, 0.3f, 0.4f, zebraCage ? 1.0f : 0.48f,
+                            zebraCage ? solidMode : 3, kNullTag, kNullTag, kNullTag);
         glDepthMask(GL_TRUE);
-        drawRenderMeshEdges(previewMesh_, identityMat, prevEdgeCol, true, kNullTag, kNullTag, kNullTag);
+        if (!zebraCage) drawRenderMeshEdges(previewMesh_, identityMat, prevEdgeCol, true, kNullTag, kNullTag, kNullTag);
     }
 
     // 4. Interference Volume Highlight Meshes (Vivid Crimson)
@@ -2348,11 +3034,33 @@ void Viewport3D::paintGL() {
         lineShader_->release();
     }
 
+    // Reveal Quick Pick candidates through occluding geometry.
+    if (quickPickOpen_ && hoverHit_ && (hoverHit_->kind == SubshapeKind::Face ||
+        hoverHit_->kind == SubshapeKind::Solid || hoverHit_->kind == SubshapeKind::Shell)) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent* comp) {
+            if (!hoverMatchesBodyOwner(*hoverHit_, comp ? comp->instanceTag : kNullTag, b.bodyTag)) return;
+            std::vector<std::uint32_t> subset;
+            if (hoverHit_->kind == SubshapeKind::Face) {
+                const auto& indices = b.mesh.indices;
+                for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+                    if (b.mesh.vertices[indices[i]].faceIndex == hoverHit_->subshapeIndex)
+                        subset.insert(subset.end(), indices.begin() + i, indices.begin() + i + 3);
+                }
+            }
+            drawRenderMeshSolid(b.mesh, model, {0.1f, 0.77f, 1}, 0, 0.5f, 0.55f, 3, 0, 0, 0,
+                                true, nullptr, hoverHit_->kind == SubshapeKind::Face ? &subset : nullptr);
+        });
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
+
     // 6. Composite Crisp HiDPI 2D HUD & Sketch Layer via OpenGL 3.3 Core Textured Quad
-    // (100% immune to QOpenGL2PaintEngineEx Core Profile issues & preserves FBO alpha = 1.0!)
+    // Paint to a premultiplied RGBA texture for both widget and transparent image capture.
     {
-        const int wPx = std::max(1, qRound(width() * dpr));
-        const int hPx = std::max(1, qRound(height() * dpr));
+        const int wPx = std::max(1, qRound(renderWidth() * dpr));
+        const int hPx = std::max(1, qRound(renderHeight() * dpr));
         QImage hudImg(wPx, hPx, QImage::Format_RGBA8888_Premultiplied);
         hudImg.setDevicePixelRatio(dpr);
         hudImg.fill(Qt::transparent);
@@ -2386,8 +3094,8 @@ void Viewport3D::paintGL() {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         glEnable(GL_BLEND);
-        // Premultiplied RGBA source over opaque FBO while keeping FBO alpha = 1.0
-        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        // Source-over blending preserves the exported alpha channel.
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, hudTex_);
@@ -2441,6 +3149,193 @@ void Viewport3D::paintGL() {
 // 2D QPainter Overlays (Datum CSYS, Multi-Slot Highlights, Snap, Measure, Box, Assy, Sketch)
 // ============================================================================
 
+namespace {
+void drawStatusPill(QPainter& painter, const QString& text, double y, int viewportWidth, QColor border) {
+    painter.save();
+    painter.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 8, QFont::DemiBold));
+    const QFontMetricsF metrics(painter.font());
+    const double width = std::clamp(metrics.horizontalAdvance(text) + 24.0, 24.0,
+                                    std::max(24.0, viewportWidth - 24.0));
+    const QRectF label = metrics.boundingRect(QRectF(0, 0, width - 20, 1000), Qt::TextWordWrap, text);
+    const QRectF pill(12, y, width, std::max(24.0, label.height() + 8.0));
+    painter.setPen(QPen(border, 1.2));
+    painter.setBrush(QColor(23, 43, 54, 235));
+    painter.drawRoundedRect(pill, 12, 12);
+    painter.setPen(Qt::white);
+    painter.drawText(pill.adjusted(10, 3, -10, -3), Qt::AlignCenter | Qt::TextWordWrap, text);
+    painter.restore();
+}
+} // namespace
+
+void Viewport3D::drawComponentDofOverlay(QPainter& painter) {
+    const auto& dof = *displayedDof_;
+    if (assyDoc_ && dof.instanceTag) {
+        const auto* comp = assyDoc_->findComponent(dof.instanceTag);
+        if (!comp || !componentVisible(*assyDoc_, *comp)) return;
+    }
+    const QColor translation("#10B981"), rotation("#F59E0B");
+    const auto cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
+    const auto& origin = dof.originWorld;
+    bool visible = false;
+    const QPointF center = worldToScreen(origin, &visible);
+    if (visible) {
+        const double depth = orthographic_ ? camDistance_ : (origin - cb.eye).dot(cb.fwd);
+        const double worldPerPixel = 2 * depth * cb.tanHalfFov / std::max(1, renderHeight());
+        painter.save();
+        for (const auto& axis : dof.freeTranslationAxesWorld) {
+            if (axis.lengthSq() < 1e-12) continue;
+            const Vec3 offset = axis.normalized() * (55 * worldPerPixel);
+            bool frontA, frontB;
+            const auto a = worldToScreen(origin - offset, &frontA);
+            const auto b = worldToScreen(origin + offset, &frontB);
+            if (!frontA || !frontB) continue;
+            if (QLineF(a, b).length() < 8) {
+                // A translation viewed end-on projects to a single point.
+                painter.setPen(QPen(translation, 2.8));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawEllipse(center, 6, 6);
+                painter.setBrush(translation);
+                painter.drawEllipse(center, 1.5, 1.5);
+            } else {
+                drawHudArrow(painter, center, a, translation, 3.2, 9);
+                drawHudArrow(painter, center, b, translation, 3.2, 9);
+            }
+        }
+        for (const auto& axis : dof.freeRotationAxesWorld) {
+            if (axis.lengthSq() < 1e-12) continue;
+            const Vec3 n = axis.normalized();
+            const Vec3 u = n.cross(std::abs(n.dot(cb.fwd)) < .95 ? cb.fwd : cb.up).normalized();
+            const Vec3 v = n.cross(u);
+            QPolygonF arc;
+            constexpr int segments = 40;
+            for (int i = 0; i <= segments; ++i) {
+                const double angle = (-200.0 + 290.0 * i / segments) * kPi / 180;
+                bool inFront;
+                arc << worldToScreen(origin + (u * std::cos(angle) + v * std::sin(angle)) * (33 * worldPerPixel), &inFront);
+                if (!inFront) { arc.clear(); break; }
+            }
+            if (arc.size() < 2) continue;
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(rotation, 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPolyline(arc);
+            drawHudArrow(painter, arc[arc.size() - 2], arc.back(), rotation, 2.8, 8);
+        }
+        painter.restore();
+    }
+    drawStatusPill(painter, QString::fromStdString(dof.summaryZh), 40, renderWidth(), translation);
+}
+
+void Viewport3D::drawGeometryDefectOverlay(QPainter& painter) {
+    const QColor crimson("#EF4444");
+    struct Subshapes { std::set<int> edges, faces; };
+    std::map<const SceneBodyObject*, Subshapes> highlights;
+    std::vector<std::pair<int, Vec3>> pins;
+    for (size_t i = 0; i < defectMarkers_.size(); ++i) {
+        const auto& d = defectMarkers_[i];
+        if (assyDoc_ || !partDoc_) {
+            if (i < 15) pins.emplace_back(int(i + 1), d.locationWorld);
+            else break;
+            continue;
+        }
+        const auto& bodies = partDoc_->activeBodies();
+        const SceneBodyObject* owner = bodies.size() == 1 ? &bodies.front() : nullptr;
+        // Report indices are body-local. The kernel records the edge midpoint or face centroid.
+        if (!owner && d.subshapeIndex > 0) {
+            for (const auto& b : bodies) {
+                if (b.brep.isNull()) continue;
+                Vec3 location;
+                if (d.subshapeKind == SubshapeKind::Face && d.subshapeIndex <= b.brep.faceCount())
+                    location = b.brep.inspectFace(d.subshapeIndex).centroid;
+                else if (d.subshapeKind == SubshapeKind::Edge && d.subshapeIndex <= b.brep.edgeCount()) {
+                    const auto& edge = b.brep.edgeAt(d.subshapeIndex);
+                    if (BRep_Tool::Degenerated(edge)) {
+                        const auto pole = TopExp::FirstVertex(edge);
+                        if (pole.IsNull()) continue;
+                        const auto p = BRep_Tool::Pnt(pole);
+                        location = {p.X(), p.Y(), p.Z()};
+                    } else location = b.brep.inspectEdge(d.subshapeIndex).midPt;
+                }
+                else continue;
+                if ((location - d.locationWorld).lengthSq() < 1e-10) { owner = &b; break; }
+            }
+        }
+        if (owner && !partDoc_->layers().isObjectVisible(displayTag(*partDoc_, *owner))) continue;
+        if (owner && d.subshapeIndex > 0) {
+            if (d.subshapeKind == SubshapeKind::Face) highlights[owner].faces.insert(d.subshapeIndex);
+            if (d.subshapeKind == SubshapeKind::Edge) highlights[owner].edges.insert(d.subshapeIndex);
+        }
+        if (i < 15) pins.emplace_back(int(i + 1), owner ? partPlacement(owner->bodyTag).applyPoint(d.locationWorld)
+                                                        : d.locationWorld);
+    }
+
+    painter.save();
+    for (const auto& [body, refs] : highlights) {
+        const auto& mesh = body->mesh;
+        const auto xf = partPlacement(body->bodyTag);
+        if (!refs.faces.empty()) {
+            QPainterPath faces;
+            faces.setFillRule(Qt::WindingFill);
+            for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                if (!refs.faces.contains(mesh.vertices[mesh.indices[i]].faceIndex)) continue;
+                std::array<QPointF, 3> tri;
+                bool visible = true;
+                for (int j = 0; j < 3 && visible; ++j) {
+                    const auto& v = mesh.vertices[mesh.indices[i + j]];
+                    tri[j] = worldToScreen(xf.applyPoint({v.px, v.py, v.pz}), &visible);
+                }
+                if (!visible) continue;
+                const QPointF ab = tri[1] - tri[0], ac = tri[2] - tri[0];
+                if (ab.x() * ac.y() < ab.y() * ac.x()) std::swap(tri[1], tri[2]);
+                faces.moveTo(tri[0]);
+                faces.lineTo(tri[1]);
+                faces.lineTo(tri[2]);
+                faces.closeSubpath();
+            }
+            painter.fillPath(faces, QColor(239, 68, 68, 185));
+        }
+        painter.setPen(QPen(crimson, 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        for (const auto& edge : mesh.edges) {
+            if (!refs.edges.contains(edge.edgeIndex)) continue;
+            QPainterPath path;
+            bool started = false;
+            for (const auto& point : edge.points) {
+                bool inFront;
+                const auto screen = worldToScreen(xf.applyPoint(point), &inFront);
+                if (inFront && started) path.lineTo(screen);
+                else if (inFront) path.moveTo(screen);
+                started = inFront;
+            }
+            painter.drawPath(path);
+        }
+    }
+    painter.setFont(QFont(QStringLiteral("Segoe UI"), 8, QFont::Bold));
+    std::vector<QPointF> labels;
+    for (const auto& [number, location] : pins) {
+        bool visible;
+        const QPointF target = worldToScreen(location, &visible);
+        if (!visible || !QRectF(0, 0, renderWidth(), renderHeight()).contains(target)) continue;
+        QPointF label;
+        for (int slot = 0; slot < 24; ++slot) {
+            const double angle = (slot % 8 - 1) * kPi / 4;
+            const double radius = 22 + 18 * (slot / 8);
+            label = target + QPointF(std::cos(angle), std::sin(angle)) * radius;
+            label.setX(std::clamp(label.x(), 10.0, std::max(10.0, renderWidth() - 10.0)));
+            label.setY(std::clamp(label.y(), 10.0, std::max(10.0, renderHeight() - 10.0)));
+            if (std::none_of(labels.begin(), labels.end(), [&](QPointF p) { return QLineF(label, p).length() < 20; })) break;
+        }
+        labels.push_back(label);
+        painter.setPen(QPen(crimson, 1.8));
+        painter.drawLine(target, label);
+        painter.setBrush(crimson);
+        painter.drawEllipse(target, 2.5, 2.5);
+        painter.setPen(QPen(Qt::white, 1.2));
+        painter.drawEllipse(label, 9.5, 9.5);
+        painter.drawText(QRectF(label - QPointF(10, 10), QSizeF(20, 20)), Qt::AlignCenter, QString::number(number));
+    }
+    painter.restore();
+}
+
 void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
 
@@ -2476,7 +3371,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
                     hl = 2;
                 } else if (slot1OrangeRefs_.empty() && edgeRefsMatch(selectedRefs_, compTag, b.bodyTag, b.ownerFeatureTag, ep.edgeIndex)) {
                     hl = 1;
-                } else if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag, b.ownerFeatureTag) &&
+                } else if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag) &&
                            hoverHit_->kind == SubshapeKind::Edge && hoverHit_->subshapeIndex == ep.edgeIndex) {
                     hl = 3;
                 }
@@ -2505,7 +3400,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
                     if (!refMatchesBodyOwner(r, compTag, b.bodyTag, b.ownerFeatureTag)) continue;
                     if (r.kind != SubshapeKind::Vertex) continue;
                     Vec3 wp = r.hasExactPickPoint ? r.exactPickPoint : xf.applyPoint(r.centroid);
-                    if (!r.hasExactPickPoint && !b.brep.isNull() &&
+                    if (!b.brep.isNull() &&
                         r.transientIndex >= 1 && r.transientIndex <= b.brep.vertexCount()) {
                         wp = xf.applyPoint(b.brep.vertexPoint(r.transientIndex));
                     }
@@ -2526,7 +3421,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             if (!slot2CyanRefs_.empty()) {
                 drawVertexSet(slot2CyanRefs_, QColor("#0284C7"));
             }
-            if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag, b.ownerFeatureTag) &&
+            if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag) &&
                 hoverHit_->kind == SubshapeKind::Vertex) {
                 bool inFront = false;
                 const QPointF sp = worldToScreen(hoverHit_->hitPoint, &inFront);
@@ -2540,20 +3435,19 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
 
         if (assyDoc_ != nullptr) {
             for (const auto& comp : assyDoc_->components()) {
-                if (!comp.visible || !comp.part) continue;
+                if (!componentVisible(*assyDoc_, comp)) continue;
                 const RigidTransform xf = assyDoc_->effectiveTransform(comp);
                 for (const auto& b : comp.part->activeBodies()) {
+                    if (!comp.part->layers().isObjectVisible(displayTag(*comp.part, b))) continue;
                     drawBodyHighlights(b, comp.instanceTag, xf);
                 }
             }
         } else if (partDoc_) {
-            const RigidTransform idXf = RigidTransform::identity();
             for (const auto& b : partDoc_->activeBodies()) {
-                if (!partDoc_->layers().isObjectVisible(b.bodyTag) &&
-                    !partDoc_->layers().isObjectVisible(b.ownerFeatureTag)) {
+                if (!partDoc_->layers().isObjectVisible(displayTag(*partDoc_, b))) {
                     continue;
                 }
-                drawBodyHighlights(b, kNullTag, idXf);
+                drawBodyHighlights(b, kNullTag, partPlacement(b.bodyTag));
             }
         }
     }
@@ -2607,8 +3501,8 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             painter.setFont(sFont);
             const double bw = std::max(36.0, QFontMetricsF(sFont).horizontalAdvance(badge) + 12.0);
             const QRectF tagRect(
-                std::clamp(sp.x() + 10.0, 4.0, std::max(4.0, width() - bw - 4.0)),
-                std::clamp(sp.y() - 20.0, 4.0, std::max(4.0, height() - 22.0)),
+                std::clamp(sp.x() + 10.0, 4.0, std::max(4.0, renderWidth() - bw - 4.0)),
+                std::clamp(sp.y() - 20.0, 4.0, std::max(4.0, renderHeight() - 22.0)),
                 bw, 17.0);
             painter.setPen(QPen(QColor("#FFFBEB"), 0.9));
             painter.setBrush(snapCol);
@@ -2678,19 +3572,24 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
 
     // 5. Assembly Explosion Trace Lines + 6-DOF Component Move Triad
     drawExplosionTracesAndTriad(painter);
+    drawTriad(painter, TriadTarget::Wcs);
+    drawTriad(painter, TriadTarget::Part);
 
     // 6. 3D Direct Manipulation Arrow Handle
     drawManipulatorOverlay(painter);
 
     // 7. 3D Engineering Measurement Callout Overlay
+    drawNurbsPoleCage(painter);
     drawMeasurementOverlay(painter);
+    if (!defectMarkers_.empty()) drawGeometryDefectOverlay(painter);
+    if (displayedDof_) drawComponentDofOverlay(painter);
 
     // 8. Rubber-Band Box Selection Rectangle
     drawBoxSelectionOverlay(painter);
 
     // 9. Scalar Heatmap Rainbow Colorbar Legend
     if (renderStyle_ == RenderStyleMode::ScalarHeatmap) {
-        const double barX = width() - 92.0;
+        const double barX = renderWidth() - 92.0;
         const double barY = 152.0;
         const double barW = 16.0;
         const double barH = 160.0;
@@ -2743,6 +3642,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             case RenderStyleMode::ShadedWithEdges: badgeText = QStringLiteral("带边着色 (Shaded)"); break;
             case RenderStyleMode::ShadedOnly:      badgeText = QStringLiteral("艺术外观 (Studio)"); break;
             case RenderStyleMode::Wireframe:       badgeText = QStringLiteral("静态线框 (Wireframe)"); break;
+            case RenderStyleMode::WireframeDimmedHidden: badgeText = QStringLiteral("淡化隐藏线"); break;
             case RenderStyleMode::TranslucentXRay: badgeText = QStringLiteral("半透明透视 (X-Ray)"); break;
             case RenderStyleMode::ZebraAnalysis:   badgeText = QStringLiteral("反射斑马纹 (Zebra)"); break;
             case RenderStyleMode::ScalarHeatmap:   badgeText = QStringLiteral("工程云图 (Heatmap)"); break;
@@ -2768,9 +3668,45 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             : (dark ? QColor("#CBD5E1") : QColor("#334155")));
         painter.drawText(pillRect, Qt::AlignCenter, badgeText);
     }
+    if (contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_)) {
+        drawStatusPill(painter, QStringLiteral("🔧 原位工作部件编辑中 — 双击总成或点【返回总成】退出"),
+                       displayedDof_ ? 70 : 40, renderWidth(), QColor("#67C5D1"));
+    }
 
     drawWcsTriadHud(painter);
     drawViewCubeHud(painter);
+    if (orbiting_ && !isInSketchTask()) {
+        const auto p = worldToScreen(orbitPivotWorld_);
+        painter.setPen(QPen(QColor("#76235D"), 2));
+        painter.setBrush(QColor("#FFC04A"));
+        painter.drawEllipse(p, 3.5, 3.5);
+        painter.drawLine(p - QPointF(8, 0), p - QPointF(4, 0));
+        painter.drawLine(p + QPointF(4, 0), p + QPointF(8, 0));
+        painter.drawLine(p - QPointF(0, 8), p - QPointF(0, 4));
+        painter.drawLine(p + QPointF(0, 4), p + QPointF(0, 8));
+    }
+    if (radialMenuActive_) {
+        painter.save();
+        painter.translate(rightPressPos_);
+        painter.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 8, QFont::DemiBold));
+        const auto& items = isInSketchTask() ? sketchRadial : modelRadial;
+        for (int i = 0; i < 8; ++i) {
+            const double start = 112.5 - i * 45.0;
+            QPainterPath wedge;
+            wedge.arcMoveTo(QRectF(-96, -96, 192, 192), start);
+            wedge.arcTo(QRectF(-96, -96, 192, 192), start, -45);
+            wedge.arcTo(QRectF(-28, -28, 56, 56), start - 45, 45);
+            wedge.closeSubpath();
+            painter.setPen(QPen(QColor(178, 220, 225, 150), 1));
+            painter.setBrush(i == radialHoverSector_ ? QColor(0, 125, 139, 242) : QColor(31, 47, 58, 220));
+            painter.drawPath(wedge);
+            const double angle = i * kPi / 4;
+            const QPointF label(65 * std::sin(angle), -65 * std::cos(angle));
+            painter.setPen(i == radialHoverSector_ ? QColor("#FFDF95") : Qt::white);
+            painter.drawText(QRectF(label.x()-27, label.y()-10, 54, 20), Qt::AlignCenter, QString::fromUtf8(items[i].label));
+        }
+        painter.restore();
+    }
 }
 
 void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
@@ -2823,6 +3759,7 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
     const double adaptiveAxisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
     if (assyDoc_ == nullptr && partDoc_ && !partDoc_->activeDatums().empty()) {
         for (const auto& d : partDoc_->activeDatums()) {
+            if (partDoc_ && d.featureTag != kNullTag && !partDoc_->layers().isObjectVisible(d.featureTag)) continue;
             if (d.kind == FeatureKind::DatumCsys) {
                 renderCsys(d.csys, adaptiveAxisLen);
             } else if (d.kind == FeatureKind::DatumPlane) {
@@ -2847,15 +3784,15 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
                 }
             }
         }
-    } else {
+    } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
         renderCsys(CoordinateSystem::worldXY(), adaptiveAxisLen);
     }
 }
 
 void Viewport3D::drawWcsTriadHud(QPainter& painter) {
     const CameraBasis cb = computeCameraBasis(
-        camTarget_, camDistance_, camForward_, camUp_, width(), height());
-    const QPointF origin(44.0, height() - 42.0);
+        camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
+    const QPointF origin(44.0, renderHeight() - 42.0);
     const double len = 28.0;
 
     auto projDir = [&](const Vec3& axis) -> QPointF {
@@ -2908,9 +3845,9 @@ constexpr std::array<ViewCubeFaceDef, 6> kViewCubeFaces{{
 void Viewport3D::drawViewCubeHud(QPainter& painter) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
     const CameraBasis cb = computeCameraBasis(
-        camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
 
-    const QPointF center(width() - 64.0, 62.0);
+    const QPointF center(renderWidth() - 64.0, 62.0);
     const double s = 23.0;
 
     auto projCubePt = [&](const Vec3& p) -> QPointF {
@@ -2977,7 +3914,7 @@ void Viewport3D::drawViewCubeHud(QPainter& painter) {
 }
 
 bool Viewport3D::handleViewCubeClick(const QPoint& pos) {
-    const QPointF center(width() - 64.0, 62.0);
+    const QPointF center(renderWidth() - 64.0, 62.0);
     const QRectF isoPill(center.x() - 38.0, center.y() + 40.0, 76.0, 20.0);
     if (isoPill.contains(pos)) {
         setStandardView(Vec3{-0.57735, 0.57735, -0.57735}, Vec3{0.0, 0.0, 1.0});
@@ -2986,7 +3923,7 @@ bool Viewport3D::handleViewCubeClick(const QPoint& pos) {
     }
 
     const CameraBasis cb = computeCameraBasis(
-        camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
     const double s = 23.0;
     auto projCubePt = [&](const Vec3& p) -> QPointF {
         return QPointF(center.x() + p.dot(cb.right) * s,
@@ -3066,9 +4003,9 @@ void Viewport3D::drawManipulatorOverlay(QPainter& painter) {
     painter.setBrush(draggingManipulator_ ? QColor("#FACC15") : QColor("#F59E0B"));
     painter.drawPolygon(cone);
 
-    if (onCanvasInput_) {
-        const int boxX = std::clamp(qRound(s1.x() + 16.0), 8, std::max(8, width() - onCanvasInput_->width() - 8));
-        const int boxY = std::clamp(qRound(s1.y() - 12.0), 8, std::max(8, height() - onCanvasInput_->height() - 8));
+    if (onCanvasInput_ && !captureSize_.isValid()) {
+        const int boxX = std::clamp(qRound(s1.x() + 16.0), 8, std::max(8, renderWidth() - onCanvasInput_->width() - 8));
+        const int boxY = std::clamp(qRound(s1.y() - 12.0), 8, std::max(8, renderHeight() - onCanvasInput_->height() - 8));
         onCanvasInput_->move(boxX, boxY);
         if (!onCanvasInput_->hasFocus()) {
             onCanvasInput_->setText(QString::number(manipulator_.currentValue, 'f', 2));
@@ -3119,8 +4056,8 @@ void Viewport3D::drawMeasurementOverlay(QPainter& painter) {
                                    hasSub ? (fmSub.horizontalAdvance(subTxt) + 22.0) : 0.0});
         const double h = hasSub ? 42.0 : 26.0;
 
-        const double left = std::clamp(anchor.x() - w * 0.5, 8.0, std::max(8.0, width() - w - 8.0));
-        const double top  = std::clamp(anchor.y() - h * 0.5, 8.0, std::max(8.0, height() - h - 8.0));
+        const double left = std::clamp(anchor.x() - w * 0.5, 8.0, std::max(8.0, renderWidth() - w - 8.0));
+        const double top  = std::clamp(anchor.y() - h * 0.5, 8.0, std::max(8.0, renderHeight() - h - 8.0));
         const QRectF rect(left, top, w, h);
 
         // Soft backdrop shadow + high-contrast pill
@@ -3150,8 +4087,8 @@ void Viewport3D::drawMeasurementOverlay(QPainter& painter) {
         if (!visA) return;
 
         const QPointF badgeCenter(
-            std::clamp(sA.x() + 72.0, 60.0, std::max(60.0, width() - 90.0)),
-            std::clamp(sA.y() - 48.0, 36.0, std::max(36.0, height() - 48.0)));
+            std::clamp(sA.x() + 72.0, 60.0, std::max(60.0, renderWidth() - 90.0)),
+            std::clamp(sA.y() - 48.0, 36.0, std::max(36.0, renderHeight() - 48.0)));
 
         drawHudArrow(painter, badgeCenter, sA, QColor("#F57C00"), 2.1, 7.0);
         painter.setPen(QPen(Qt::white, 1.6));
@@ -3330,117 +4267,130 @@ void Viewport3D::drawExplosionTracesAndTriad(QPainter& painter) {
         }
     }
 
-    // 2. 6-DOF Component Move Triad (3 RGB Translation Arrows + 3 Rotation Rings)
-    if (assyMoveCompTag_ != kNullTag) {
-        const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_);
-        if (!comp || !comp->visible || !comp->part) return;
-
-        const Vec3 center = componentWorldCenter(*assyDoc_, *comp);
-        bool visC = false;
-        const QPointF sC = worldToScreen(center, &visC);
-        if (!visC) return;
-
-        const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
-        const double ringRad = axisLen * 0.68;
-
-        struct TriadAxisDef {
-            int transId;
-            int rotId;
-            Vec3 axis;
-            Vec3 ringU;
-            Vec3 ringV;
-            QColor col;
-            const char* label;
-        };
-        const std::array<TriadAxisDef, 3> defs{{
-            {1, 4, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, QColor("#EF4444"), "+X"},
-            {2, 5, {0, 1, 0}, {0, 0, 1}, {1, 0, 0}, QColor("#16A34A"), "+Y"},
-            {3, 6, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, QColor("#2563EB"), "+Z"},
-        }};
-
-        // Rotation Ring Handles (4..6)
-        for (const auto& d : defs) {
-            const bool activeRing = (activeAssyTriadAxis_ == d.rotId);
-            const QColor ringCol = activeRing ? QColor("#FACC15") : d.col;
-            QPainterPath arcPath;
-            for (int i = 0; i <= 20; ++i) {
-                const double ang = (15.0 + 60.0 * (i / 20.0)) * kPi / 180.0;
-                const Vec3 wp = center + (d.ringU * std::cos(ang) + d.ringV * std::sin(ang)) * ringRad;
-                const QPointF sp = worldToScreen(wp);
-                if (i == 0) arcPath.moveTo(sp);
-                else arcPath.lineTo(sp);
-            }
-            painter.setPen(QPen(QColor(15, 23, 42, 110), 4.6, Qt::SolidLine, Qt::RoundCap));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawPath(arcPath);
-
-            painter.setPen(QPen(ringCol, activeRing ? 3.2 : 2.3, Qt::SolidLine, Qt::RoundCap));
-            painter.drawPath(arcPath);
-
-            const double midAng = 45.0 * kPi / 180.0;
-            const QPointF bead = worldToScreen(center + (d.ringU * std::cos(midAng) + d.ringV * std::sin(midAng)) * ringRad);
-            painter.setPen(QPen(Qt::white, 1.3));
-            painter.setBrush(ringCol);
-            painter.drawEllipse(bead, activeRing ? 5.2 : 4.2, activeRing ? 5.2 : 4.2);
-        }
-
-        // Translation Arrow Handles (1..3)
-        QFont f(QStringLiteral("Segoe UI"), 8);
-        f.setBold(true);
-        painter.setFont(f);
-
-        for (const auto& d : defs) {
-            const bool activeTrans = (activeAssyTriadAxis_ == d.transId);
-            const QColor col = activeTrans ? QColor("#FACC15") : d.col;
-            bool visT = false;
-            const QPointF sTip = worldToScreen(center + d.axis * axisLen, &visT);
-            if (!visT) continue;
-
-            painter.setPen(QPen(QColor(15, 23, 42, 110), 5.2, Qt::SolidLine, Qt::RoundCap));
-            painter.drawLine(sC, sTip);
-            drawHudArrow(painter, sC, sTip, col, activeTrans ? 3.5 : 2.7, 7.6);
-
-            painter.setPen(col);
-            painter.drawText(sTip + QPointF(5.0, -4.0), QString::fromUtf8(d.label));
-        }
-
-        painter.setPen(QPen(QColor("#0F172A"), 1.5));
-        painter.setBrush(QColor("#F8FAFC"));
-        painter.drawEllipse(sC, 4.8, 4.8);
-    }
+    drawTriad(painter, TriadTarget::Assembly);
 }
 
-int Viewport3D::hitTestAssemblyTriad(const QPoint& pos) const {
-    if (!assyDoc_ || assyMoveCompTag_ == kNullTag || isInSketchTask()) {
-        return 0;
+namespace {
+struct TriadAxis {
+    int transId, rotId;
+    Vec3 axis, ringU, ringV;
+    QColor col;
+    const char* label;
+    const char* wcsLabel;
+};
+
+std::array<TriadAxis, 3> triadAxes(const CoordinateSystem& cs) {
+    return {{
+        {1, 4, cs.xAxis, cs.yAxis, cs.zAxis, QColor("#EF4444"), "+X", "XC"},
+        {2, 5, cs.yAxis, cs.zAxis, cs.xAxis, QColor("#16A34A"), "+Y", "YC"},
+        {3, 6, cs.zAxis, cs.xAxis, cs.yAxis, QColor("#2563EB"), "+Z", "ZC"}
+    }};
+}
+} // namespace
+
+std::optional<CoordinateSystem> Viewport3D::triadFrame(TriadTarget target) const {
+    if (isInSketchTask()) return std::nullopt;
+    CoordinateSystem cs;
+    switch (target) {
+    case TriadTarget::Wcs:
+        if (isWcsVisible()) return wcsFrame();
+        break;
+    case TriadTarget::Part:
+        if (!assyDoc_ && partDoc_ && partMoveBodyTag_ != kNullTag) {
+            if (const auto* b = partDoc_->findBody(partMoveBodyTag_)) {
+                cs.origin = partMoveDeltaXf_.applyPoint(b->mesh.bounds.center());
+                return cs;
+            }
+        }
+        break;
+    case TriadTarget::Assembly:
+        if (assyDoc_ && assyMoveCompTag_ != kNullTag) {
+            const auto* comp = assyDoc_->findComponent(assyMoveCompTag_);
+            if (comp && componentVisible(*assyDoc_, *comp)) {
+                cs.origin = componentWorldCenter(*assyDoc_, *comp);
+                return cs;
+            }
+        }
+        break;
     }
-    const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_);
-    if (!comp || !comp->visible || !comp->part) {
-        return 0;
+    return std::nullopt;
+}
+
+void Viewport3D::drawTriad(QPainter& painter, TriadTarget target) {
+    const auto frame = triadFrame(target);
+    if (!frame) return;
+    const Vec3 center = frame->origin;
+    bool visible = false;
+    const QPointF sC = worldToScreen(center, &visible);
+    if (!visible) return;
+    const bool rings = target != TriadTarget::Wcs || wcsDynamicsActive_;
+    const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
+    const double ringRad = axisLen * 0.68;
+    const auto defs = triadAxes(*frame);
+    // Rotation Ring Handles (4..6)
+    for (const auto& d : defs) {
+        if (!rings) break;
+        const bool activeRing = (dragTarget_ == target && triadHandle_ == d.rotId);
+        const QColor ringCol = activeRing ? QColor("#FACC15") : d.col;
+        QPainterPath arcPath;
+        for (int i = 0; i <= 20; ++i) {
+            const double ang = (15.0 + 60.0 * (i / 20.0)) * kPi / 180.0;
+            const Vec3 wp = center + (d.ringU * std::cos(ang) + d.ringV * std::sin(ang)) * ringRad;
+            const QPointF sp = worldToScreen(wp);
+            if (i == 0) arcPath.moveTo(sp);
+            else arcPath.lineTo(sp);
+        }
+        painter.setPen(QPen(QColor(15, 23, 42, 110), 4.6, Qt::SolidLine, Qt::RoundCap));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawPath(arcPath);
+
+        painter.setPen(QPen(ringCol, activeRing ? 3.2 : 2.3, Qt::SolidLine, Qt::RoundCap));
+        painter.drawPath(arcPath);
+
+        const double midAng = 45.0 * kPi / 180.0;
+        const QPointF bead = worldToScreen(center + (d.ringU * std::cos(midAng) + d.ringV * std::sin(midAng)) * ringRad);
+        painter.setPen(QPen(Qt::white, 1.3));
+        painter.setBrush(ringCol);
+        painter.drawEllipse(bead, activeRing ? 5.2 : 4.2, activeRing ? 5.2 : 4.2);
     }
 
-    const Vec3 center = componentWorldCenter(*assyDoc_, *comp);
-    bool visC = false;
-    const QPointF sC = worldToScreen(center, &visC);
-    if (!visC) return 0;
+    // Translation Arrow Handles (1..3)
+    QFont f(QStringLiteral("Segoe UI"), 8);
+    f.setBold(true);
+    painter.setFont(f);
 
+    for (const auto& d : defs) {
+        const bool activeTrans = (dragTarget_ == target && triadHandle_ == d.transId);
+        const QColor col = activeTrans ? QColor("#FACC15") : d.col;
+        bool visT = false;
+        const QPointF sTip = worldToScreen(center + d.axis * axisLen, &visT);
+        if (!visT) continue;
+
+        painter.setPen(QPen(QColor(15, 23, 42, 110), 5.2, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(sC, sTip);
+        drawHudArrow(painter, sC, sTip, col, activeTrans ? 3.5 : 2.7, 7.6);
+
+        painter.setPen(col);
+        painter.drawText(sTip + QPointF(5.0, -4.0), QString::fromLatin1(target == TriadTarget::Wcs ? d.wcsLabel : d.label));
+    }
+
+    painter.setPen(QPen(QColor("#0F172A"), 1.5));
+    painter.setBrush(target == TriadTarget::Wcs && rings ? QColor("#F59E0B") : QColor("#F8FAFC"));
+    painter.drawEllipse(sC, 4.8, 4.8);
+}
+
+int Viewport3D::hitTestTriad(const QPoint& pos, TriadTarget target) const {
+    const auto frame = triadFrame(target);
+    if (!frame) return 0;
+    const auto center = frame->origin;
+    bool visible = false;
+    const auto sC = worldToScreen(center, &visible);
+    if (!visible) return 0;
+    const bool rings = target != TriadTarget::Wcs || wcsDynamicsActive_;
     const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
     const double ringRad = axisLen * 0.68;
     const QPointF p(pos);
-
-    struct AxisHitDef {
-        int transId;
-        int rotId;
-        Vec3 axis;
-        Vec3 ringU;
-        Vec3 ringV;
-    };
-    const std::array<AxisHitDef, 3> triadDefs{{
-        {1, 4, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}},
-        {2, 5, {0, 1, 0}, {0, 0, 1}, {1, 0, 0}},
-        {3, 6, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}},
-    }};
-
+    const auto triadDefs = triadAxes(*frame);
     int bestAxis = 0;
     double bestDist = 14.0;
 
@@ -3455,7 +4405,7 @@ int Viewport3D::hitTestAssemblyTriad(const QPoint& pos) const {
         const double midAng = 45.0 * kPi / 180.0;
         const QPointF sBead = worldToScreen(center + (d.ringU * std::cos(midAng) + d.ringV * std::sin(midAng)) * ringRad);
         const double dBead = std::hypot(p.x() - sBead.x(), p.y() - sBead.y());
-        if (dBead < bestDist) {
+        if (rings && dBead < bestDist) {
             bestDist = dBead;
             bestAxis = d.rotId;
         }
@@ -3466,7 +4416,7 @@ int Viewport3D::hitTestAssemblyTriad(const QPoint& pos) const {
     bestDist = 9.5;
     for (const auto& d : triadDefs) {
         QPointF prev;
-        for (int i = 0; i <= 16; ++i) {
+        for (int i = 0; rings && i <= 16; ++i) {
             const double ang = (15.0 + 60.0 * (i / 16.0)) * kPi / 180.0;
             const QPointF cur = worldToScreen(center + (d.ringU * std::cos(ang) + d.ringV * std::sin(ang)) * ringRad);
             if (i > 0) {
@@ -3491,6 +4441,62 @@ int Viewport3D::hitTestAssemblyTriad(const QPoint& pos) const {
 // ============================================================================
 // Interactive 2D Sketch Canvas Overlay
 // ============================================================================
+
+std::optional<SketchDimension> Viewport3D::smartLineDimension(const QPoint& cursor) const {
+    if (!activeSketch_ || !pendingSketchCurveId_) return {};
+    const auto* line = activeSketch_->findCurve(pendingSketchCurveId_);
+    if (!line || line->type != SketchCurveType::LineSegment) return {};
+    const Vec2 a = activeSketch_->findPoint(line->p1)->pos, b = activeSketch_->findPoint(line->p2)->pos;
+    const Vec2 d = b-a, uv = screenToSketchUV(cursor);
+    if (d.length() < 1e-7) return {};
+    SketchDimension dim;
+    dim.entityA = line->id;
+    dim.entityAIsPoint = false;
+    dim.labelOffsetUV = uv - (a+b) * 0.5;
+    const double tol = std::max(0.05, (screenToSketchUV(cursor + QPoint(6, 0)) - uv).length());
+    const int hit = findNearestSketchCurve(*activeSketch_, uv, tol, true);
+    if (hit && hit != line->id) {
+        const auto* second = activeSketch_->findCurve(hit);
+        const Vec2 e = activeSketch_->findPoint(second->p2)->pos - activeSketch_->findPoint(second->p1)->pos;
+        if (std::abs(d.normalized().cross(e.normalized())) > 1e-6) {
+            dim.kind = SketchDimensionKind::Angular;
+            dim.entityB = hit;
+            dim.entityBIsPoint = false;
+            dim.value = std::acos(std::clamp(std::abs(d.normalized().dot(e.normalized())), 0.0, 1.0)) * 180.0 / kPi;
+            if (auto arc = angularGeometry(*activeSketch_, dim)) {
+                dim.labelOffsetUV = uv - arc->vertex;
+                arc = angularGeometry(*activeSketch_, dim);
+                dim.labelOffsetUV = (arc->dirA + arc->dirB).normalized() * std::max(4.0, dim.labelOffsetUV.length());
+            }
+            return dim;
+        }
+    }
+    const double x = std::abs(dim.labelOffsetUV.x), y = std::abs(dim.labelOffsetUV.y);
+    const bool diagonal = x > 0.4*y && y > 0.4*x;
+    if (diagonal && std::abs(dim.labelOffsetUV.normalized().dot(d.normalized())) < 0.55) {
+        dim.kind = SketchDimensionKind::LinearParallel;
+        dim.value = d.length();
+    } else if (x > y) {
+        dim.kind = SketchDimensionKind::VerticalDistance;
+        dim.value = std::abs(d.y);
+    } else {
+        dim.kind = SketchDimensionKind::HorizontalDistance;
+        dim.value = std::abs(d.x);
+    }
+    return dim;
+}
+
+int Viewport3D::sketchDimensionAt(const QPoint& pos) const {
+    if (!activeSketch_) return 0;
+    for (const auto& dim : activeSketch_->dimensions()) {
+        Vec2 a, b;
+        bool two = false;
+        if (!computeDimensionAnchors(*activeSketch_, dim, a, b, two)) continue;
+        const QPointF center = worldToScreen(activeSketch_->plane().toWorld((a+b)*0.5 + dim.labelOffsetUV));
+        if (QRectF(center - QPointF(36, 14), QSizeF(72, 28)).contains(pos)) return dim.id;
+    }
+    return 0;
+}
 
 void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     if (!activeSketch_) return;
@@ -3541,6 +4547,10 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     painter.setPen(QColor("#DC2626")); painter.drawText(uvToScreen(Vec2{majorStep * 4.15, 0.0}) + QPointF(4, 4), QStringLiteral("+XC"));
     painter.setPen(QColor("#16A34A")); painter.drawText(uvToScreen(Vec2{0.0, majorStep * 4.15}) + QPointF(4, -2), QStringLiteral("+YC"));
 
+    for (const auto& region : activeSketchRegions_) {
+        painter.fillPath(regionPath(region, uvToScreen), regionColor({activeSketchFeatTag_, region.regionId}));
+    }
+
     // 2. Determine DOF Color for Sketch Curves
     QColor dofColor = dark ? QColor("#38BDF8") : QColor("#0369A1");
     if (lastSolveReport_.state == SketchDofState::FullyConstrained) {
@@ -3558,7 +4568,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         return -1;
     };
 
-    int pendingCurveA = 0;
+    int pendingCurveA = pendingSketchCurveId_;
     if (!strokePointsUV_.empty() &&
         (sketchTool_ == SketchInteractiveTool::SketchFillet ||
          sketchTool_ == SketchInteractiveTool::SketchChamfer ||
@@ -3656,17 +4666,18 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         const int pickRank = pickedEntityRank(c.id, false);
         painter.setBrush(Qt::NoBrush);
 
+        const auto strokeStyle = c.construction ? Qt::DashDotLine : Qt::SolidLine;
         if (pickRank >= 0) {
             const QColor hlCol = (pickRank == 0) ? QColor("#D946EF") : QColor("#06B6D4");
-            painter.setPen(QPen(QColor(hlCol.red(), hlCol.green(), hlCol.blue(), 95), 6.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.setPen(QPen(QColor(hlCol.red(), hlCol.green(), hlCol.blue(), 95), 6.2, strokeStyle, Qt::RoundCap, Qt::RoundJoin));
             strokeCurveGeometry(c);
-            painter.setPen(QPen(hlCol, 3.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.setPen(QPen(hlCol, 3.1, strokeStyle, Qt::RoundCap, Qt::RoundJoin));
             strokeCurveGeometry(c);
             continue;
         }
 
         if (c.id == pendingCurveA) {
-            painter.setPen(QPen(QColor("#F57C00"), 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.setPen(QPen(QColor("#F57C00"), 3.0, strokeStyle, Qt::RoundCap, Qt::RoundJoin));
             strokeCurveGeometry(c);
             continue;
         }
@@ -3693,9 +4704,15 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
             painter.drawEllipse(sp, 4.2, 4.2);
         } else {
             painter.setPen(QPen(dark ? QColor("#0F172A") : QColor("#FFFFFF"), 1.2));
-            painter.setBrush(pt.fixed ? QColor("#D97706") : dofColor);
+            painter.setBrush(pt.fixed ? QColor("#D97706") : (pt.construction ? QColor("#64748B") : dofColor));
             painter.drawEllipse(sp, 3.3, 3.3);
         }
+    }
+
+    if (showOpenEndsDiag_) {
+        painter.setPen(QPen(QColor("#DC2626"), 2.2));
+        painter.setBrush(Qt::NoBrush);
+        for (const auto& end : openSketchEnds_) painter.drawEllipse(uvToScreen(end.posUV), 7.0, 7.0);
     }
 
     // 5. Draw Geometric Constraint Badges (H, V, ⊥, T, =, ◎, ∥)
@@ -3722,7 +4739,8 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
 
     int badgeIdx = 0;
     for (const auto& con : activeSketch_->constraints()) {
-        const QString glyph = constraintBadgeText(con.kind);
+        QString glyph = constraintBadgeText(con.kind);
+        if (glyph.isEmpty() && con.conflicting) glyph = QStringLiteral("!");
         if (glyph.isEmpty()) continue;
         const auto uvOpt = entityMidUV(con.entityA, con.entityAIsPoint);
         if (!uvOpt.has_value()) continue;
@@ -3733,7 +4751,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         painter.setPen(QPen(con.conflicting ? QColor("#DC2626") : QColor("#0284C7"), 1.1));
         painter.setBrush(con.conflicting ? QColor("#FEE2E2") : (dark ? QColor("#1E293B") : QColor("#E0F2FE")));
         painter.drawRoundedRect(bRect, 4.0, 4.0);
-        painter.setPen(con.conflicting ? QColor("#B91C1C") : (dark ? QColor("#7DD3FC") : QColor("#0369A1")));
+        painter.setPen(con.conflicting ? QColor("#DC2626") : (dark ? QColor("#7DD3FC") : QColor("#0369A1")));
         painter.drawText(bRect, Qt::AlignCenter, glyph);
     }
 
@@ -3743,11 +4761,11 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     painter.setFont(dimFont);
     const QFontMetricsF dimFm(dimFont);
 
-    for (const auto& dim : activeSketch_->dimensions()) {
+    auto drawDimension = [&](const SketchDimension& dim, bool preview) {
         Vec2 anchorA{0, 0}, anchorB{0, 0};
         bool hasTwo = false;
         if (!computeDimensionAnchors(*activeSketch_, dim, anchorA, anchorB, hasTwo)) {
-            continue;
+            return;
         }
 
         const Vec2 mid = (anchorA + anchorB) * 0.5;
@@ -3758,13 +4776,41 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
 
         const bool isDraggingThis = (draggingSketchDimId_ == dim.id);
         const QColor dCol = dim.conflicting ? QColor("#DC2626")
+                          : preview ? QColor("#E87400")
+                          : dim.referenceOnly ? QColor("#647F9C")
                           : isDraggingThis  ? QColor("#F57C00")
                           : (dark ? QColor("#FBBF24") : QColor("#006487"));
         painter.setPen(QPen(dCol, 1.2));
-        if (hasTwo) {
-            const QPointF delta = sL - (sA + sB) * 0.5;
-            const QPointF eA = sA + delta;
-            const QPointF eB = sB + delta;
+        if (dim.kind == SketchDimensionKind::Angular) {
+            auto arc = angularGeometry(*activeSketch_, dim);
+            if (!arc) return;
+            const double radius = std::max(0.1, dim.labelOffsetUV.length());
+            QPainterPath path;
+            const double start = std::atan2(arc->dirA.y, arc->dirA.x);
+            for (int i = 0; i <= 32; ++i) {
+                const double angle = start + arc->sweep * i / 32;
+                const QPointF p = uvToScreen(arc->vertex + Vec2{std::cos(angle), std::sin(angle)} * radius);
+                if (i == 0) path.moveTo(p); else path.lineTo(p);
+            }
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(path);
+            for (Vec2 dir : {arc->dirA, arc->dirB})
+                painter.drawLine(uvToScreen(arc->vertex), uvToScreen(arc->vertex + dir * radius));
+        } else if (hasTwo) {
+            Vec2 e1 = anchorA + dim.labelOffsetUV, e2 = anchorB + dim.labelOffsetUV;
+            if (dim.kind == SketchDimensionKind::HorizontalDistance) {
+                e1 = {anchorA.x, labelUV.y};
+                e2 = {anchorB.x, labelUV.y};
+            } else if (dim.kind == SketchDimensionKind::VerticalDistance) {
+                e1 = {labelUV.x, anchorA.y};
+                e2 = {labelUV.x, anchorB.y};
+            } else if ((anchorB-anchorA).lengthSq() > 1e-14) {
+                Vec2 along = (anchorB-anchorA).normalized();
+                Vec2 offset = dim.labelOffsetUV - along * along.dot(dim.labelOffsetUV);
+                e1 = anchorA + offset;
+                e2 = anchorB + offset;
+            }
+            const QPointF eA = uvToScreen(e1), eB = uvToScreen(e2);
             painter.drawLine(sA, eA);
             painter.drawLine(sB, eB);
             drawHudArrow(painter, (eA + eB) * 0.5, eA, dCol, 1.2, 4.8);
@@ -3792,8 +4838,12 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         painter.setPen(QPen(dCol, isDraggingThis ? 2.0 : 1.4));
         painter.setBrush(dark ? QColor(24, 32, 42, 240) : QColor(255, 255, 255, 244));
         painter.drawRoundedRect(pill, 4.0, 4.0);
-        painter.setPen(dim.conflicting ? QColor("#DC2626") : (dark ? QColor("#F8FAFC") : QColor("#0F172A")));
+        painter.setPen(dim.conflicting || dim.referenceOnly ? dCol : (dark ? QColor("#F8FAFC") : QColor("#0F172A")));
         painter.drawText(pill, Qt::AlignCenter, labelTxt);
+    };
+    for (const auto& dim : activeSketch_->dimensions()) drawDimension(dim, false);
+    if (sketchTool_ == SketchInteractiveTool::RapidDimensionSmart || sketchTool_ == SketchInteractiveTool::AddLinearDimension) {
+        if (auto preview = smartLineDimension(lastMousePos_)) drawDimension(*preview, true);
     }
 
     // 7. Live Rubber-Band Preview for Active Sketch Drawing Tool
@@ -3807,6 +4857,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         switch (sketchTool_) {
         case SketchInteractiveTool::ProfileContinuous:
         case SketchInteractiveTool::Line:
+        case SketchInteractiveTool::RapidDimensionSmart:
         case SketchInteractiveTool::AddLinearDimension:
             painter.drawLine(uvToScreen(pLast), uvToScreen(curUV));
             break;
@@ -3823,11 +4874,17 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
             break;
         }
         case SketchInteractiveTool::Arc3Point:
-            for (std::size_t i = 0; i + 1 < strokePointsUV_.size(); ++i) {
-                painter.drawLine(uvToScreen(strokePointsUV_[i]), uvToScreen(strokePointsUV_[i + 1]));
-            }
-            painter.drawLine(uvToScreen(pLast), uvToScreen(curUV));
+        case SketchInteractiveTool::EllipseCenter:
+        case SketchInteractiveTool::ArcCenterEndpoints:
+        case SketchInteractiveTool::Circle3Point:
+        case SketchInteractiveTool::RotatedRectangle3Pt: {
+            Sketch preview;
+            if (strokePointsUV_.size() == 2 && createThreePointGeometry(sketchTool_, preview, p0, pLast, curUV)) {
+                for (const auto& [a,b] : SketchSolverAndTools::sampleCurveSegmentsForDisplay(preview, 64))
+                    painter.drawLine(uvToScreen(a), uvToScreen(b));
+            } else painter.drawLine(uvToScreen(pLast), uvToScreen(curUV));
             break;
+        }
         case SketchInteractiveTool::Rectangle2Point: {
             QPolygonF rPoly;
             rPoly << uvToScreen(p0)
@@ -3964,7 +5021,8 @@ std::vector<PickHit> collectSceneRayHits(
     const CoordinateSystem& sectionPlane,
     const Ray3D& ray,
     double pickRadMm,
-    bool forceAllowEdgesAndFaces = false) {
+    bool forceAllowEdgesAndFaces = false, bool visibleOnly = false,
+    SafeTag movingBody = kNullTag, const RigidTransform& moveXf = RigidTransform::identity()) {
     std::vector<PickHit> allHits;
     if (!forceAllowEdgesAndFaces && selectionFilter == SelectionFilterKind::DatumOnly) {
         return allHits;
@@ -3989,13 +5047,11 @@ std::vector<PickHit> collectSceneRayHits(
 
     if (assyDoc != nullptr) {
         for (const auto& comp : assyDoc->components()) {
-            if (!comp.visible || !comp.part) continue;
+            if (!componentVisible(*assyDoc, comp)) continue;
             const RigidTransform xf = assyDoc->effectiveTransform(comp);
             for (const auto& bodyObj : comp.part->activeBodies()) {
-                if (!comp.part->layers().isObjectVisible(bodyObj.bodyTag) &&
-                    !comp.part->layers().isObjectVisible(bodyObj.ownerFeatureTag)) {
-                    continue;
-                }
+                const auto tag = displayTag(*comp.part, bodyObj);
+                if (!(visibleOnly ? comp.part->layers().isObjectVisible(tag) : comp.part->layers().isObjectSelectable(tag))) continue;
                 auto hits = Tessellator::pickBodyTransformed(
                     bodyObj.bodyTag,
                     comp.instanceTag,
@@ -4015,23 +5071,23 @@ std::vector<PickHit> collectSceneRayHits(
         }
     } else if (partDoc != nullptr) {
         for (const auto& b : partDoc->activeBodies()) {
-            if (!partDoc->layers().isObjectSelectable(b.bodyTag)) continue;
-            auto hits = Tessellator::pickBody(
-                b.bodyTag, b.name, b.brep, b.mesh,
-                ray, pickRadMm, allowFaces, allowEdges, allowVerts);
+            const auto tag = displayTag(*partDoc, b);
+            if (!(visibleOnly ? partDoc->layers().isObjectVisible(tag) : partDoc->layers().isObjectSelectable(tag))) continue;
+            auto hits = b.bodyTag == movingBody
+                ? Tessellator::pickBodyTransformed(b.bodyTag, kNullTag, b.name, b.brep, b.mesh, moveXf,
+                                                   ray, pickRadMm, allowFaces, allowEdges, allowVerts)
+                : Tessellator::pickBody(b.bodyTag, b.name, b.brep, b.mesh, ray, pickRadMm, allowFaces, allowEdges, allowVerts);
             for (auto& h : hits) {
                 if (keepHit(h)) allHits.push_back(std::move(h));
             }
         }
     }
 
-    std::sort(allHits.begin(), allHits.end(), [](const PickHit& a, const PickHit& b) {
-        const bool aEdgeOrVert = (a.kind == SubshapeKind::Edge || a.kind == SubshapeKind::Vertex);
-        const bool bEdgeOrVert = (b.kind == SubshapeKind::Edge || b.kind == SubshapeKind::Vertex);
-        if (aEdgeOrVert != bEdgeOrVert && std::abs(a.distanceAlongRay - b.distanceAlongRay) < 3.0) {
-            return aEdgeOrVert;
-        }
-        return a.distanceAlongRay < b.distanceAlongRay;
+    auto depth = [](const PickHit& h) {
+        return h.distanceAlongRay - ((h.kind == SubshapeKind::Edge || h.kind == SubshapeKind::Vertex) ? 3.0 : 0.0);
+    };
+    std::stable_sort(allHits.begin(), allHits.end(), [&](const PickHit& a, const PickHit& b) {
+        return depth(a) < depth(b);
     });
     return allHits;
 }
@@ -4083,16 +5139,13 @@ const SceneBodyObject* resolveHitSceneBody(
     return nullptr;
 }
 
-TopoRef buildTopoRefFromPickHit(
-    const PartDocument* partDoc,
-    const AssemblyDocument* assyDoc,
-    const PickHit& hit,
-    SubshapeKind kindOverride,
-    int idxOverride,
-    PointSnapMode snapMode) {
-    RigidTransform worldXf = RigidTransform::identity();
+} // namespace
+
+TopoRef Viewport3D::pickRef(const PickHit& hit, SubshapeKind kindOverride, int idxOverride) const {
+    RigidTransform worldXf;
     SafeTag ownerTag = hit.objectTag;
-    const SceneBodyObject* sb = resolveHitSceneBody(partDoc, assyDoc, hit, &worldXf, &ownerTag);
+    const auto* sb = resolveHitSceneBody(partDoc_, assyDoc_, hit, &worldXf, &ownerTag);
+    if (sb && !assyDoc_) worldXf = partPlacement(sb->bodyTag);
 
     TopoRef ref;
     ref.bodyFeatureTag = ownerTag;
@@ -4114,7 +5167,7 @@ TopoRef buildTopoRefFromPickHit(
         }
 
         std::string badge;
-        const Vec3 snapped = Tessellator::snapPointOnHit(sb->brep, hit, snapMode, worldXf, &badge);
+        const Vec3 snapped = Tessellator::snapPointOnHit(sb->brep, hit, pointSnapMode_, worldXf, &badge);
         ref.exactPickPoint = snapped;
         ref.hasExactPickPoint = true;
     } else {
@@ -4127,51 +5180,225 @@ TopoRef buildTopoRefFromPickHit(
     return ref;
 }
 
-} // namespace
+std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, bool camera) const {
+    const auto cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+    const double radius = std::max(0.8, 15.0 * camDistance_ * cb.tanHalfFov / std::max(1, height()));
+    auto hits = collectSceneRayHits(partDoc_, assyDoc_, camera ? SelectionFilterKind::FaceOnly : selectionFilter_,
+                                    sectionEnabled_, sectionPlane_, screenToWorldRay(pos), radius, false, camera,
+                                    partMoveBodyTag_, partMoveDeltaXf_);
+    if (camera && hits.empty()) {
+        return collectSceneRayHits(partDoc_, assyDoc_, SelectionFilterKind::EdgeOnly, sectionEnabled_,
+                                   sectionPlane_, screenToWorldRay(pos), radius, false, true,
+                                   partMoveBodyTag_, partMoveDeltaXf_);
+    }
+    if (camera || (selectionFilter_ != SelectionFilterKind::NoFilter && selectionFilter_ != SelectionFilterKind::SolidBody))
+        return hits;
+    std::vector<PickHit> bodies;
+    std::set<std::pair<SafeTag, SafeTag>> seen;
+    for (const auto& hit : hits) {
+        if (hit.kind != SubshapeKind::Face || !seen.emplace(hit.componentInstanceTag, hit.objectTag).second) continue;
+        const auto* b = resolveHitSceneBody(partDoc_, assyDoc_, hit, nullptr, nullptr);
+        if (!b) continue;
+        auto candidate = hit;
+        candidate.kind = b->isSheet ? SubshapeKind::Shell : SubshapeKind::Solid;
+        candidate.subshapeIndex = 1;
+        candidate.displayLabel = b->name + (b->isSheet ? " - 片体" : " - 实体");
+        bodies.push_back(std::move(candidate));
+    }
+    if (selectionFilter_ == SelectionFilterKind::SolidBody) return bodies;
+    hits.insert(hits.end(), bodies.begin(), bodies.end());
+    return hits;
+}
+
+void Viewport3D::selectPickedRef(const TopoRef& ref, bool toggle) {
+    if (!toggle) selectedRefs_.clear();
+    const auto it = std::find_if(selectedRefs_.begin(), selectedRefs_.end(),
+                                 [&](const auto& r) { return sameTopoRefIdentity(r, ref); });
+    if (it == selectedRefs_.end()) selectedRefs_.push_back(ref);
+    else if (toggle) selectedRefs_.erase(it);
+    emit entityPicked(ref, toggle);
+}
+
+void Viewport3D::alignWcsToSelection() {
+    if (selectedRefs_.empty()) return;
+    const auto& ref = selectedRefs_.back();
+    PickHit hit;
+    hit.objectTag = ref.sceneBodyTag ? ref.sceneBodyTag : ref.bodyFeatureTag;
+    hit.componentInstanceTag = ref.componentInstanceTag;
+    RigidTransform placement;
+    const auto* body = resolveHitSceneBody(partDoc_, assyDoc_, hit, &placement, nullptr);
+    if (!body || body->brep.isNull()) return;
+    if (!assyDoc_) placement = partPlacement(body->bodyTag);
+    CoordinateSystem frame = wcsFrame();
+    if (ref.kind == SubshapeKind::Face) {
+        const int idx = body->brep.resolveFaceRef(ref);
+        if (idx < 1) return;
+        const auto face = body->brep.inspectFace(idx);
+        if (face.kind != AnalyticSurfaceKind::Plane && face.kind != AnalyticSurfaceKind::Cylinder) return;
+        const auto& c = face.localFrame;
+        frame = {placement.applyPoint(c.origin), placement.applyVector(c.xAxis),
+                 placement.applyVector(c.yAxis), placement.applyVector(c.zAxis)};
+    } else if (ref.kind == SubshapeKind::Edge) {
+        const int idx = body->brep.resolveEdgeRef(ref);
+        if (idx < 1) return;
+        const auto edge = body->brep.inspectEdge(idx);
+        frame.origin = placement.applyPoint(edge.midPt);
+        frame.xAxis = placement.applyVector(edge.midTangent).normalized();
+        Vec3 up = frame.zAxis;
+        if (std::abs(up.dot(frame.xAxis)) > 0.99) up = frame.yAxis;
+        frame.yAxis = up.cross(frame.xAxis).normalized();
+        frame.zAxis = frame.xAxis.cross(frame.yAxis).normalized();
+    } else if (ref.kind == SubshapeKind::Vertex) {
+        const int idx = body->brep.resolveVertexRef(ref);
+        if (idx < 1) return;
+        frame.origin = placement.applyPoint(body->brep.vertexPoint(idx));
+    } else {
+        return;
+    }
+    if (partDoc_) partDoc_->pushUndoMark("对齐工作坐标系");
+    setWcsVisible(true);
+    setWcsFrame(frame);
+}
+
+void Viewport3D::quickPickHeld() {
+    if (!(QGuiApplication::mouseButtons() & Qt::LeftButton)) return;
+    const auto hits = hitsAt(pressMousePos_);
+    if (hits.size() >= 2) {
+        boxSelecting_ = false;
+        consumeLeftRelease_ = true;
+        showQuickPickMenu(mapToGlobal(pressMousePos_), hits, QGuiApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
+    }
+}
+
+void Viewport3D::beginOrbit(const QPoint& pos) {
+    orbiting_ = true;
+    orbitPivotWorld_ = camTarget_;
+    if (rotateAboutCursor_ && !isInSketchTask()) {
+        const auto hits = hitsAt(pos, true);
+        if (!hits.empty()) orbitPivotWorld_ = hits.front().hitPoint;
+    }
+    orbitScreenRollMode_ = std::min({pos.x(), pos.y(), width()-1-pos.x(), height()-1-pos.y()}) <= 34;
+    setCursor(Qt::ClosedHandCursor);
+    update();
+}
+
+void Viewport3D::finishSketchStroke() {
+    if (activeSketch_ && sketchTool_ == SketchInteractiveTool::StudioSpline && strokePointsUV_.size() >= 2) {
+        if (partDoc_) partDoc_->pushUndoMark("绘制艺术样条");
+        activeSketch_->addSpline(strokePointsUV_);
+        reSolveActiveSketch();
+    }
+    pendingSketchCurveId_ = 0;
+    strokePointsUV_.clear();
+    updateSketchDynamicInputBoxes(sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
+                                 lastMousePos_, width(), height(), dynInput1_, dynInput2_, true);
+    update();
+}
+
+void Viewport3D::drawNurbsPoleCage(QPainter& painter) const {
+    if (!nurbsCage_) return;
+    const auto& grid = *nurbsCage_;
+    std::vector<std::optional<QPointF>> screen;
+    screen.reserve(grid.poles.size());
+    for (const Vec3& pole : grid.poles) {
+        bool visible;
+        const auto point = worldToScreen(pole, &visible);
+        screen.push_back(visible ? std::optional(point) : std::nullopt);
+    }
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    auto drawFamily = [&](int rows, int columns, int rowStride, int columnStride, QColor color) {
+        painter.setPen(QPen(color, 1.5, Qt::DashLine));
+        for (int row = 0; row < rows; ++row) {
+            QPolygonF line;
+            for (int column = 0; column < columns; ++column) {
+                const auto& pt = screen[row * rowStride + column * columnStride];
+                if (pt) line << *pt;
+                else { painter.drawPolyline(line); line.clear(); }
+            }
+            painter.drawPolyline(line);
+        }
+    };
+    drawFamily(grid.vCount, grid.uCount, 1, grid.vCount, QColor("#D946EF"));
+    drawFamily(grid.uCount, grid.vCount, grid.vCount, 1, QColor("#06B6D4"));
+    painter.setPen(QPen(QColor("#41234B"), 1));
+    painter.setBrush(QColor("#F5D0FE"));
+    const int active = draggingPoleIndex_ >= 0 ? draggingPoleIndex_ : hoveredPoleIndex_;
+    for (int i = 0; i < static_cast<int>(screen.size()); ++i) {
+        if (screen[i] && i != active) painter.drawEllipse(*screen[i], 5.5, 5.5);
+    }
+    if (active >= 0 && screen[active]) {
+        painter.setBrush(QColor("#F59E0B"));
+        painter.drawEllipse(*screen[active], 5.5, 5.5);
+    }
+    painter.restore();
+}
+
+int Viewport3D::nurbsPoleAt(const QPoint& pos) const {
+    if (!nurbsCage_) return -1;
+    int best = -1;
+    double bestDistSq = 100.0;
+    for (int i = 0; i < static_cast<int>(nurbsCage_->poles.size()); ++i) {
+        bool visible;
+        const QPointF delta = worldToScreen(nurbsCage_->poles[i], &visible) - QPointF(pos);
+        const double distSq = QPointF::dotProduct(delta, delta);
+        if (!visible || distSq > bestDistSq) continue;
+        if (distSq == bestDistSq && best >= 0 &&
+            (nurbsCage_->poles[i] - nurbsCage_->poles[best]).dot(camForward_) >= 0.0) continue;
+        best = i;
+        bestDistSq = distSq;
+    }
+    return best;
+}
 
 void Viewport3D::mousePressEvent(QMouseEvent* event) {
     setFocus();
     const QPoint pos = event->position().toPoint();
     lastMousePos_ = pos;
-    pressMousePos_ = pos;
-
-    // Middle-drag Orbit / Shift+Middle Pan / Alt+Left Orbit / Right-drag Pan
-    if (event->button() == Qt::MiddleButton) {
-        if (event->modifiers() & Qt::ShiftModifier) {
+    quickPickHoldTimer_->stop();
+    if (event->button() == Qt::MiddleButton || (event->buttons() & Qt::MiddleButton)) {
+        if (event->button() == Qt::MiddleButton) mb2PressPos_ = pos;
+        orbiting_ = panning_ = zoomDragging_ = false;
+        rightPressPending_ = radialMenuActive_ = boxSelecting_ = false;
+        if (event->buttons() & Qt::LeftButton) {
+            consumeLeftRelease_ = true;
+            triadHandle_ = draggingSketchPointId_ = draggingSketchDimId_ = 0;
+            draggingManipulator_ = false;
+            draggingPoleIndex_ = -1;
+        }
+        if ((event->modifiers() & Qt::ShiftModifier) || (event->buttons() & Qt::RightButton)) {
             panning_ = true;
             setCursor(Qt::SizeAllCursor);
+        } else if ((event->modifiers() & Qt::ControlModifier) || (event->buttons() & Qt::LeftButton)) {
+            zoomDragging_ = true;
+            setCursor(Qt::SizeVerCursor);
         } else {
-            orbiting_ = true;
-            setCursor(Qt::ClosedHandCursor);
+            beginOrbit(pos);
         }
+        update();
         return;
     }
 
     if (event->button() == Qt::RightButton) {
-        if (isInSketchTask() && !strokePointsUV_.empty()) {
-            if (sketchTool_ == SketchInteractiveTool::StudioSpline && strokePointsUV_.size() >= 2 && activeSketch_) {
-                if (partDoc_) partDoc_->pushUndoMark("绘制艺术样条");
-                activeSketch_->addSpline(strokePointsUV_);
-                reSolveActiveSketch();
-            }
-            strokePointsUV_.clear();
-            updateSketchDynamicInputBoxes(
-                sketchTool_, isInSketchTask(), strokePointsUV_, currentSnap_.snappedUV,
-                pos, width(), height(), dynInput1_, dynInput2_, true);
-            update();
+        if (isInSketchTask() && (!strokePointsUV_.empty() || pendingSketchCurveId_)) {
+            finishSketchStroke();
             return;
         }
-        panning_ = true;
-        setCursor(Qt::SizeAllCursor);
+        rightPressPending_ = true;
+        rightPressPos_ = pos;
+        radialMenuActive_ = false;
+        radialHoverSector_ = -1;
         return;
     }
 
-    if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::AltModifier)) {
-        orbiting_ = true;
-        setCursor(Qt::ClosedHandCursor);
-        return;
+    if (event->button() == Qt::LeftButton) {
+        pressMousePos_ = pos;
+        consumeLeftRelease_ = false;
+        if (event->modifiers() & Qt::AltModifier) {
+            beginOrbit(pos);
+            return;
+        }
     }
-
     if (event->button() != Qt::LeftButton) {
         QOpenGLWidget::mousePressEvent(event);
         return;
@@ -4179,18 +5406,31 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
 
     // 1. Top-Right Interactive ViewCube Click
     if (handleViewCubeClick(pos)) {
+        consumeLeftRelease_ = true;
         return;
     }
 
-    // 2. Assembly 6-DOF Move Triad Drag Start
-    const int triadAxis = hitTestAssemblyTriad(pos);
-    if (triadAxis > 0 && assyDoc_) {
-        if (const AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_)) {
-            activeAssyTriadAxis_ = triadAxis;
-            assyDragStartXf_ = comp->transform;
-            setCursor(Qt::ClosedHandCursor);
-            return;
-        }
+    draggingPoleIndex_ = nurbsPoleAt(pos);
+    if (draggingPoleIndex_ >= 0) {
+        hoveredPoleIndex_ = draggingPoleIndex_;
+        consumeLeftRelease_ = true;
+        setCursor(Qt::ClosedHandCursor);
+        update();
+        return;
+    }
+
+    for (auto target : {TriadTarget::Assembly, TriadTarget::Part, TriadTarget::Wcs}) {
+        if (target == TriadTarget::Wcs && !wcsDynamicsActive_) continue;
+        const int handle = hitTestTriad(pos, target);
+        if (!handle) continue;
+        dragTarget_ = target;
+        triadHandle_ = handle;
+        dragStartFrame_ = *triadFrame(target);
+        if (target == TriadTarget::Part) dragStartXf_ = partMoveDeltaXf_;
+        if (target == TriadTarget::Assembly) dragStartXf_ = assyDoc_->findComponent(assyMoveCompTag_)->transform;
+        if (target == TriadTarget::Wcs && partDoc_) partDoc_->pushUndoMark("移动工作坐标系");
+        setCursor(Qt::ClosedHandCursor);
+        return;
     }
 
     // 3. 3D Manipulator Arrow Drag Start
@@ -4206,8 +5446,9 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
         const double pickTolMm = std::max(1.5, camDistance_ * 0.018);
 
         // Allow dragging existing SketchDimension labels when not mid-stroke
-        if (strokePointsUV_.empty() &&
+        if (!pendingSketchCurveId_ && strokePointsUV_.empty() &&
             (sketchTool_ == SketchInteractiveTool::SelectAndDrag ||
+             sketchTool_ == SketchInteractiveTool::RapidDimensionSmart ||
              sketchTool_ == SketchInteractiveTool::AddLinearDimension ||
              sketchTool_ == SketchInteractiveTool::AddRadiusDiameterDim ||
              sketchTool_ == SketchInteractiveTool::PickConstraintEntities)) {
@@ -4268,7 +5509,9 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
         const std::optional<Vec2> strokeStart = useStrokeRef
             ? std::optional<Vec2>(strokePointsUV_.back())
             : std::nullopt;
-        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_);
+        std::vector<BrepBody> placedPeers;
+        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_, assyDoc_, contextAssyDoc_,
+                                                              contextWorkCompTag_, placedPeers);
         currentSnap_ = SketchSolverAndTools::snapCursorWith3DBackground(
             *activeSketch_, screenToSketchUV(pos), pickTolMm, bgBodies, strokeStart);
         const Vec2 uv = currentSnap_.snappedUV;
@@ -4293,6 +5536,7 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                 }
             }
             if (draggingSketchPointId_ == 0) {
+                quickPickHoldTimer_->start();
                 const int hitCv = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 1.8, false);
                 if (hitCv > 0) {
                     if (!(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
@@ -4304,8 +5548,15 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                     else pickedSketchEntities_.push_back(entry);
                     emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
                 } else {
-                    boxSelecting_ = true;
-                    boxCurrentPos_ = pos;
+                    const int region = regionAtUV(activeSketchRegions_, screenToSketchUV(pos), 0);
+                    if (region) {
+                        quickPickHoldTimer_->stop();
+                        if (!(event->modifiers() & Qt::ControlModifier)) pickedSketchEntities_.clear();
+                        selectSketchRegion({activeSketchFeatTag_, region}, event->modifiers().testFlag(Qt::ControlModifier));
+                    } else {
+                        boxSelecting_ = true;
+                        boxCurrentPos_ = pos;
+                    }
                 }
             }
             break;
@@ -4418,15 +5669,49 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
             }
             break;
         }
-        case SketchInteractiveTool::Arc3Point: {
-            strokePointsUV_.push_back(uv);
-            if (strokePointsUV_.size() >= 3) {
-                activeSketch_->addArc3Points(strokePointsUV_[0], strokePointsUV_[1], strokePointsUV_[2]);
-                strokePointsUV_.clear();
-                reSolveActiveSketch();
+        case SketchInteractiveTool::SketchPoint:
+            if (partDoc_) partDoc_->pushUndoMark("草图点");
+            activeSketch_->addPoint(uv, false, false);
+            reSolveActiveSketch();
+            break;
+        case SketchInteractiveTool::QuickExtend:
+            if (partDoc_) partDoc_->pushUndoMark("快速延伸");
+            if (SketchSolverAndTools::quickExtendAt(*activeSketch_, uv, pickTolMm * 2.0)) reSolveActiveSketch();
+            break;
+        case SketchInteractiveTool::MakeCorner: {
+            const Vec2 raw = screenToSketchUV(pos);
+            const int id = findNearestSketchCurve(*activeSketch_, raw, pickTolMm);
+            const auto* c = activeSketch_->findCurve(id);
+            if (!c || (c->type != SketchCurveType::LineSegment && c->type != SketchCurveType::Arc)) break;
+            if (!pendingSketchCurveId_) {
+                pendingSketchCurveId_ = id;
+                strokePointsUV_ = {raw};
+                emit statusPromptRequested(QStringLiteral("选择第二条曲线要保留的一侧"));
+            } else if (pendingSketchCurveId_ != id) {
+                if (partDoc_) partDoc_->pushUndoMark("制作尖角");
+                if (SketchSolverAndTools::makeCorner(*activeSketch_, pendingSketchCurveId_, strokePointsUV_.front(), id, raw)) {
+                    pendingSketchCurveId_ = 0;
+                    strokePointsUV_.clear();
+                    reSolveActiveSketch();
+                } else emit statusPromptRequested(QStringLiteral("这两条曲线无法形成尖角"));
             }
             break;
         }
+        case SketchInteractiveTool::EllipseCenter:
+        case SketchInteractiveTool::ArcCenterEndpoints:
+        case SketchInteractiveTool::Circle3Point:
+        case SketchInteractiveTool::RotatedRectangle3Pt:
+        case SketchInteractiveTool::Arc3Point:
+            if (strokePointsUV_.size() < 2) {
+                if (strokePointsUV_.empty() || (uv-strokePointsUV_.front()).length() > 1e-7) strokePointsUV_.push_back(uv);
+            } else {
+                if (partDoc_) partDoc_->pushUndoMark("绘制草图几何");
+                if (createThreePointGeometry(sketchTool_, *activeSketch_, strokePointsUV_[0], strokePointsUV_[1], uv)) {
+                    strokePointsUV_.clear();
+                    reSolveActiveSketch();
+                } else emit statusPromptRequested(QStringLiteral("请选择有效的第三点"));
+            }
+            break;
         case SketchInteractiveTool::Rectangle2Point: {
             if (strokePointsUV_.empty()) {
                 strokePointsUV_.push_back(uv);
@@ -4568,74 +5853,52 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
             }
             break;
         }
-        case SketchInteractiveTool::AddLinearDimension: {
-            if (currentSnap_.targetPointId > 0) {
-                if (strokePointsUV_.empty()) {
-                    strokePointsUV_.push_back(Vec2{static_cast<double>(currentSnap_.targetPointId), 0.0});
-                    strokePointsUV_.push_back(uv);
-                    emit statusPromptRequested(QStringLiteral("已选第一个草图点，请点击第二个草图点标注线性尺寸"));
-                } else if (strokePointsUV_.size() >= 2) {
-                    const int ptA = static_cast<int>(std::round(strokePointsUV_[0].x));
-                    const int ptB = currentSnap_.targetPointId;
-                    strokePointsUV_.clear();
-                    const auto* pa = activeSketch_->findPoint(ptA);
-                    const auto* pb = activeSketch_->findPoint(ptB);
-                    if (pa && pb && ptA != ptB) {
-                        SketchDimension dim;
-                        dim.kind = SketchDimensionKind::LinearParallel;
-                        dim.entityA = ptA;
-                        dim.entityB = ptB;
-                        dim.entityAIsPoint = true;
-                        dim.entityBIsPoint = true;
-                        dim.value = (pb->pos - pa->pos).length();
-                        dim.formulaText = QString::number(dim.value, 'f', 2).toStdString();
-                        dim.labelOffsetUV = Vec2{0.0, 10.0};
-                        activeSketch_->addDimension(dim);
-                        reSolveActiveSketch();
-                    }
-                }
-                break;
-            }
-            strokePointsUV_.clear();
-            const int hitLine = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 1.8, true);
-            if (hitLine > 0) {
-                if (const auto* cv = activeSketch_->findCurve(hitLine)) {
-                    const auto* pa = activeSketch_->findPoint(cv->p1);
-                    const auto* pb = activeSketch_->findPoint(cv->p2);
-                    if (pa && pb) {
-                        SketchDimension dim;
-                        dim.kind = SketchDimensionKind::LinearParallel;
-                        dim.entityA = cv->p1;
-                        dim.entityB = cv->p2;
-                        dim.entityAIsPoint = true;
-                        dim.entityBIsPoint = true;
-                        dim.value = (pb->pos - pa->pos).length();
-                        dim.formulaText = QString::number(dim.value, 'f', 2).toStdString();
-                        dim.labelOffsetUV = Vec2{0.0, 10.0};
-                        activeSketch_->addDimension(dim);
-                        reSolveActiveSketch();
-                    }
-                }
-            }
-            break;
-        }
+        case SketchInteractiveTool::RapidDimensionSmart:
+        case SketchInteractiveTool::AddLinearDimension:
         case SketchInteractiveTool::AddRadiusDiameterDim: {
-            const int hitCurve = findNearestSketchCurve(*activeSketch_, uv, pickTolMm * 2.0, false);
-            if (const auto* cv = activeSketch_->findCurve(hitCurve)) {
-                if (cv->type == SketchCurveType::Circle || cv->type == SketchCurveType::Arc) {
-                    SketchDimension dim;
-                    dim.kind = (cv->type == SketchCurveType::Circle)
-                        ? SketchDimensionKind::Diameter
-                        : SketchDimensionKind::Radius;
-                    dim.entityA = cv->id;
-                    dim.entityAIsPoint = false;
-                    dim.value = (dim.kind == SketchDimensionKind::Diameter) ? (cv->radius * 2.0) : cv->radius;
-                    dim.formulaText = QString::number(dim.value, 'f', 2).toStdString();
-                    dim.labelOffsetUV = Vec2{cv->radius + 8.0, cv->radius + 6.0};
-                    activeSketch_->addDimension(dim);
-                    reSolveActiveSketch();
-                }
-            }
+            SketchDimension dim;
+            const Vec2 raw = screenToSketchUV(pos);
+            const double hitTol = std::max(0.05, (screenToSketchUV(pos + QPoint(7, 0)) - raw).length());
+            const auto* c = activeSketch_->findCurve(findNearestSketchCurve(*activeSketch_, raw, hitTol));
+            if (pendingSketchCurveId_) {
+                const auto placed = smartLineDimension(pos);
+                if (!placed) break;
+                dim = *placed;
+                pendingSketchCurveId_ = 0;
+            } else if (c && (c->type == SketchCurveType::Circle || c->type == SketchCurveType::Arc) &&
+                       strokePointsUV_.empty()) {
+                dim.kind = c->type == SketchCurveType::Circle ? SketchDimensionKind::Diameter : SketchDimensionKind::Radius;
+                dim.entityA = c->id;
+                dim.entityAIsPoint = false;
+                dim.value = (dim.kind == SketchDimensionKind::Diameter ? 2.0 : 1.0) * c->radius;
+                dim.labelOffsetUV = {c->radius + 8, c->radius + 6};
+            } else if (sketchTool_ != SketchInteractiveTool::AddRadiusDiameterDim) {
+                const auto* pt = activeSketch_->findPoint(currentSnap_.targetPointId);
+                const bool pointHit = pt && (pt->pos - raw).length() < hitTol &&
+                    (!c || !strokePointsUV_.empty() || sketchTool_ == SketchInteractiveTool::AddLinearDimension);
+                if (pointHit) {
+                    if (strokePointsUV_.empty()) {
+                        strokePointsUV_ = {{double(pt->id), 0}, pt->pos};
+                        emit statusPromptRequested(QStringLiteral("选择第二个草图点"));
+                        break;
+                    }
+                    const auto* first = activeSketch_->findPoint(int(strokePointsUV_.front().x));
+                    if (!first || first->id == pt->id) break;
+                    dim.kind = SketchDimensionKind::LinearParallel;
+                    dim.entityA = first->id;
+                    dim.entityB = pt->id;
+                    dim.value = (first->pos - pt->pos).length();
+                    strokePointsUV_.clear();
+                } else if (c && c->type == SketchCurveType::LineSegment && strokePointsUV_.empty()) {
+                    pendingSketchCurveId_ = c->id;
+                    emit statusPromptRequested(QStringLiteral("移动并点击放置尺寸，或选择另一条直线标注角度"));
+                    break;
+                } else break;
+            } else break;
+            if (partDoc_) partDoc_->pushUndoMark("标注草图尺寸");
+            dim.formulaText = QString::number(dim.value, 'g', 16).toStdString();
+            activeSketch_->addDimension(dim);
+            reSolveActiveSketch();
             break;
         }
         case SketchInteractiveTool::SketchProject3D:
@@ -4650,16 +5913,12 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
     }
 
     // 5. 3D Mode: Quick Pick (Shift+Left on overlapping entities) or Start Empty-Space Box / Single-Pick
-    const Ray3D ray = screenToWorldRay(pos);
-    const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
-    const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
-    const double pickRadMm = std::max(0.8, worldPerPx * 7.5);
-
-    const std::vector<PickHit> allHits = collectSceneRayHits(
-        partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
-
+    const auto allHits = hitsAt(pos);
+    quickPickHoldTimer_->start();
     const bool multiToggle = (event->modifiers() & Qt::ControlModifier) != 0;
     if ((event->modifiers() & Qt::ShiftModifier) && allHits.size() > 1) {
+        quickPickHoldTimer_->stop();
+        consumeLeftRelease_ = true;
         showQuickPickMenu(event->globalPosition().toPoint(), allHits, multiToggle);
         return;
     }
@@ -4674,10 +5933,79 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
     }
 }
 
+void Viewport3D::dragTriad(const QPoint& pos, bool smooth) {
+    if (!triadFrame(dragTarget_)) return;
+    const Vec3 axis = triadAxes(dragStartFrame_)[(triadHandle_ - 1) % 3].axis;
+    const auto center = worldToScreen(dragStartFrame_.origin);
+    const QPointF travel(pos - pressMousePos_);
+    RigidTransform delta;
+    if (triadHandle_ <= 3) {
+        const auto dir = worldToScreen(dragStartFrame_.origin + axis * 10) - center;
+        const double lengthSq = QPointF::dotProduct(dir, dir);
+        if (lengthSq < 1e-6) return;
+        const double mm = 10 * QPointF::dotProduct(travel, dir) / lengthSq;
+        delta = RigidTransform::translation(axis * (std::round(mm * 20) / 20));
+    } else {
+        const QPointF a = QPointF(pressMousePos_) - center, b = QPointF(pos) - center;
+        const double facing = axis.dot(camForward_);
+        double angle = (travel.x() - travel.y()) * 0.01;
+        if (std::abs(facing) > 0.2 && a.manhattanLength() > 8 && b.manhattanLength() > 8) {
+            angle = std::atan2(a.x() * b.y() - a.y() * b.x(), QPointF::dotProduct(a, b)) * (facing >= 0 ? 1 : -1);
+        }
+        const double step = (dragTarget_ == TriadTarget::Assembly ? 0.5 : 5.0) * kPi / 180;
+        if (!smooth || dragTarget_ == TriadTarget::Assembly) angle = std::round(angle / step) * step;
+        auto pivot = dragStartFrame_.origin;
+        if (dragTarget_ == TriadTarget::Assembly && assyDoc_->isExplodedViewActive())
+            pivot = pivot - assyDoc_->findComponent(assyMoveCompTag_)->explosionOffset;
+        delta = RigidTransform::axisAngle(pivot, axis, angle);
+    }
+    if (dragTarget_ == TriadTarget::Wcs) {
+        setWcsFrame({delta.applyPoint(dragStartFrame_.origin), delta.applyVector(dragStartFrame_.xAxis),
+                     delta.applyVector(dragStartFrame_.yAxis), delta.applyVector(dragStartFrame_.zAxis)});
+    } else if (dragTarget_ == TriadTarget::Part) {
+        partMoveDeltaXf_ = delta.compose(dragStartXf_);
+        sectionCapDirty_ = true;
+        emit partBodyMoveDragged(partMoveBodyTag_, partMoveDeltaXf_);
+    } else {
+        auto* comp = assyDoc_->findComponent(assyMoveCompTag_);
+        comp->transform = delta.compose(dragStartXf_);
+        sectionCapDirty_ = true;
+        emit assemblyComponentMoved(assyMoveCompTag_, comp->transform);
+    }
+    update();
+}
+
 void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
     const QPoint pos = event->position().toPoint();
     const QPoint delta = pos - lastMousePos_;
     lastMousePos_ = pos;
+
+    if (nurbsCage_ && draggingPoleIndex_ >= 0 && (event->buttons() & Qt::LeftButton)) {
+        if (delta.isNull()) return;
+        const auto camera = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        auto& pole = nurbsCage_->poles[draggingPoleIndex_];
+        const double depth = (pole - camera.eye).dot(camera.fwd);
+        const double halfHeight = orthographic_ ? camera.orthoHalfH : std::max(0.05, depth) * camera.tanHalfFov;
+        const double mmPerPixel = 2.0 * halfHeight / std::max(1, height());
+        if (event->modifiers().testFlag(Qt::ShiftModifier)) {
+            pole.z -= delta.y() * mmPerPixel;
+        } else {
+            pole = pole + (camera.right * delta.x() - camera.up * delta.y()) * mmPerPixel;
+        }
+        // Keep signal arguments alive if a receiver replaces or closes the cage.
+        const Vec3 position = pole;
+        const auto grid = *nurbsCage_;
+        const int index = draggingPoleIndex_;
+        emit nurbsPoleMoved(index / grid.vCount, index % grid.vCount, position, grid);
+        emit cursorWorldCoordinatesChanged(position);
+        update();
+        return;
+    }
+    const int hover = event->buttons() == Qt::NoButton ? nurbsPoleAt(pos) : -1;
+    if (hover != hoveredPoleIndex_) {
+        hoveredPoleIndex_ = hover;
+        update();
+    }
 
     // Emit live 3D / Sketch world coordinates to Status Bar
     {
@@ -4693,21 +6021,37 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         }
     }
 
+    if ((pos - pressMousePos_).manhattanLength() > 5) quickPickHoldTimer_->stop();
+    if (rightPressPending_ && (event->buttons() & Qt::RightButton)) {
+        const QPoint offset = pos - rightPressPos_;
+        if (offset.manhattanLength() >= 14) radialMenuActive_ = true;
+        radialHoverSector_ = radialSector(offset);
+        update();
+        return;
+    }
+
     if (orbiting_) {
-        const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
-        const double yaw = -delta.x() * 0.0075;
-        const double pitch = -delta.y() * 0.0075;
+        const auto cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
+        RigidTransform rotation;
+        if (orbitScreenRollMode_) {
+            const QPointF center(width() * 0.5, height() * 0.5);
+            const QPointF a = QPointF(pos - delta) - center, b = QPointF(pos) - center;
+            const double angle = std::atan2(a.x()*b.y() - a.y()*b.x(), QPointF::dotProduct(a, b));
+            rotation = RigidTransform::axisAngle(orbitPivotWorld_, cb.fwd, -angle);
+        } else {
+            const auto yaw = RigidTransform::axisAngle(orbitPivotWorld_, {0, 0, 1}, -delta.x() * 0.0075);
+            const auto pitch = RigidTransform::axisAngle(orbitPivotWorld_, yaw.applyVector(cb.right), -delta.y() * 0.0075);
+            rotation = pitch.compose(yaw);
+        }
+        camForward_ = rotation.applyVector(cb.fwd).normalized();
+        camUp_ = rotation.applyVector(cb.up).normalized();
+        camTarget_ = rotation.applyPoint(cb.eye) + camForward_ * camDistance_;
+        update();
+        return;
+    }
 
-        const Vec3 worldUp{0.0, 0.0, 1.0};
-        Vec3 newFwd = rotateAroundAxis(cb.fwd, worldUp, yaw);
-        Vec3 newUp  = rotateAroundAxis(cb.up,  worldUp, yaw);
-        const Vec3 newRight = newFwd.cross(newUp).normalized();
-
-        newFwd = rotateAroundAxis(newFwd, newRight, pitch).normalized();
-        newUp  = newRight.cross(newFwd).normalized();
-
-        camForward_ = newFwd;
-        camUp_ = newUp;
+    if (zoomDragging_) {
+        camDistance_ = std::clamp(camDistance_ * std::exp(delta.y() * 0.012), 2.0, 80000.0);
         update();
         return;
     }
@@ -4720,60 +6064,8 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
-    // Assembly 6-DOF Triad Live Translation / Rotation Drag
-    if (activeAssyTriadAxis_ >= 1 && activeAssyTriadAxis_ <= 6 && assyDoc_) {
-        if (AssemblyComponent* comp = assyDoc_->findComponent(assyMoveCompTag_)) {
-            const Vec3 localCenter = componentLocalCenter(*comp);
-            const Vec3 expOff = assyDoc_->isExplodedViewActive() ? comp->explosionOffset : Vec3{0.0, 0.0, 0.0};
-            const Vec3 startWorldCenter = assyDragStartXf_.applyPoint(localCenter) + expOff;
-
-            if (activeAssyTriadAxis_ <= 3) {
-                const Vec3 axisDir = (activeAssyTriadAxis_ == 1) ? Vec3{1.0, 0.0, 0.0}
-                                   : (activeAssyTriadAxis_ == 2) ? Vec3{0.0, 1.0, 0.0}
-                                                                 : Vec3{0.0, 0.0, 1.0};
-                const QPointF p0 = worldToScreen(startWorldCenter);
-                const QPointF p10 = worldToScreen(startWorldCenter + axisDir * 10.0);
-                const QPointF screenAxis = p10 - p0;
-                const double pxPer10Mm = std::hypot(screenAxis.x(), screenAxis.y());
-                if (pxPer10Mm > 1e-3) {
-                    const QPointF totalDrag(pos - pressMousePos_);
-                    const double projPx = (totalDrag.x() * screenAxis.x() + totalDrag.y() * screenAxis.y()) / pxPer10Mm;
-                    const double deltaMm = std::round(((projPx / pxPer10Mm) * 10.0) * 20.0) / 20.0;
-                    RigidTransform nextXf = assyDragStartXf_;
-                    nextXf.trans = assyDragStartXf_.trans + axisDir * deltaMm;
-                    comp->transform = nextXf;
-                    sectionCapDirty_ = true;
-                    emit assemblyComponentMoved(assyMoveCompTag_, comp->transform);
-                    update();
-                }
-            } else {
-                const Vec3 rotAxis = (activeAssyTriadAxis_ == 4) ? Vec3{1.0, 0.0, 0.0}
-                                   : (activeAssyTriadAxis_ == 5) ? Vec3{0.0, 1.0, 0.0}
-                                                                 : Vec3{0.0, 0.0, 1.0};
-                const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
-                const QPointF pCenter = worldToScreen(startWorldCenter);
-                const QPointF v0 = QPointF(pressMousePos_) - pCenter;
-                const QPointF v1 = QPointF(pos) - pCenter;
-                double angleRad = 0.0;
-                if (std::hypot(v0.x(), v0.y()) > 8.0 && std::hypot(v1.x(), v1.y()) > 8.0 &&
-                    std::abs(rotAxis.dot(cb.fwd)) > 0.2) {
-                    const double raw = std::atan2(v0.x() * v1.y() - v0.y() * v1.x(),
-                                                  v0.x() * v1.x() + v0.y() * v1.y());
-                    const double sgn = (rotAxis.dot(cb.fwd) >= 0.0) ? 1.0 : -1.0;
-                    angleRad = sgn * raw;
-                } else {
-                    angleRad = ((pos.x() - pressMousePos_.x()) - (pos.y() - pressMousePos_.y())) * 0.01;
-                }
-                const double snappedDeg = std::round((angleRad * 180.0 / kPi) * 2.0) * 0.5;
-                const Vec3 pivotUnexploded = assyDragStartXf_.applyPoint(localCenter);
-                const RigidTransform deltaRot = RigidTransform::axisAngle(
-                    pivotUnexploded, rotAxis, snappedDeg * kPi / 180.0);
-                comp->transform = deltaRot.compose(assyDragStartXf_);
-                sectionCapDirty_ = true;
-                emit assemblyComponentMoved(assyMoveCompTag_, comp->transform);
-                update();
-            }
-        }
+    if (triadHandle_ != 0) {
+        dragTriad(pos, event->modifiers().testFlag(Qt::ShiftModifier));
         return;
     }
 
@@ -4801,6 +6093,8 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
     if (isInSketchTask() && activeSketch_) {
         const double pickTolMm = std::max(1.5, camDistance_ * 0.018);
         const Vec2 rawUV = screenToSketchUV(pos);
+        const int hovered = regionAtUV(activeSketchRegions_, rawUV, 0);
+        hoveredSketchRegion_ = hovered ? std::optional(RegionKey{activeSketchFeatTag_, hovered}) : std::nullopt;
 
         if (draggingSketchDimId_ > 0 && (event->buttons() & Qt::LeftButton)) {
             if (SketchDimension* dim = activeSketch_->findDimension(draggingSketchDimId_)) {
@@ -4851,7 +6145,9 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
         const std::optional<Vec2> strokeStart = useStrokeRef
             ? std::optional<Vec2>(strokePointsUV_.back())
             : std::nullopt;
-        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_);
+        std::vector<BrepBody> placedPeers;
+        const auto bgBodies = collectVisibleBackgroundBodies(partDoc_, assyDoc_, contextAssyDoc_,
+                                                              contextWorkCompTag_, placedPeers);
         currentSnap_ = SketchSolverAndTools::snapCursorWith3DBackground(
             *activeSketch_, rawUV, pickTolMm, bgBodies, strokeStart);
 
@@ -4879,25 +6175,24 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
     std::optional<PickHit> nextHover;
     std::string nextBadge;
     if (selectionFilter_ != SelectionFilterKind::DatumOnly && (partDoc_ != nullptr || assyDoc_ != nullptr)) {
-        const Ray3D ray = screenToWorldRay(pos);
-        const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
-        const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
-        const double pickRadMm = std::max(0.8, worldPerPx * 7.0);
-
-        auto hits = collectSceneRayHits(
-            partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
+        auto hits = hitsAt(pos);
         if (!hits.empty()) {
             nextHover = hits.front();
             RigidTransform worldXf = RigidTransform::identity();
             const SceneBodyObject* sb = resolveHitSceneBody(partDoc_, assyDoc_, *nextHover, &worldXf, nullptr);
             if (sb && !sb->brep.isNull()) {
+                if (!assyDoc_) worldXf = partPlacement(sb->bodyTag);
                 nextHover->hitPoint = Tessellator::snapPointOnHit(
                     sb->brep, *nextHover, pointSnapMode_, worldXf, &nextBadge);
             }
         }
     }
 
-    const bool changed =
+    const auto nextRegion = modelSketchRegionAt(pos);
+    if (nextRegion) { nextHover.reset(); nextBadge.clear(); }
+    const bool regionChanged = hoveredSketchRegion_ != nextRegion;
+    hoveredSketchRegion_ = nextRegion;
+    const bool changed = regionChanged ||
         (nextHover.has_value() != hoverHit_.has_value()) ||
         (nextBadge != hoverSnapBadge_) ||
         (nextHover.has_value() && hoverHit_.has_value() &&
@@ -4916,22 +6211,87 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
 
 void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
     const QPoint pos = event->position().toPoint();
+    quickPickHoldTimer_->stop();
+    if (event->button() == Qt::MiddleButton) {
+        orbiting_ = panning_ = zoomDragging_ = false;
+        unsetCursor();
+        if ((pos - mb2PressPos_).manhattanLength() <= 5) {
+            if (isInSketchTask() && sketchTool_ == SketchInteractiveTool::StudioSpline && !strokePointsUV_.empty())
+                finishSketchStroke();
+            else emit middleButtonClicked();
+        }
+        update();
+        return;
+    }
+    if (event->button() == Qt::RightButton) {
+        const bool pending = rightPressPending_, radial = radialMenuActive_;
+        rightPressPending_ = radialMenuActive_ = false;
+        radialHoverSector_ = radialSector(pos - rightPressPos_);
+        if (radial && radialHoverSector_ >= 0) {
+            const auto& items = isInSketchTask() ? sketchRadial : modelRadial;
+            emit radialCommandTriggered(QString::fromLatin1(items[radialHoverSector_].command));
+        } else if (pending && !radial && (pos - rightPressPos_).manhattanLength() < 14) {
+            const int dimId = sketchDimensionAt(pos);
+            if (dimId) {
+                QMenu menu(this);
+                auto* toggle = menu.addAction(QStringLiteral("驱动尺寸 ↔ 参考尺寸 (括号)"));
+                if (menu.exec(mapToGlobal(pos)) == toggle && activeSketch_) {
+                    if (auto* dim = activeSketch_->findDimension(dimId)) {
+                        if (partDoc_) partDoc_->pushUndoMark("切换参考尺寸");
+                        dim->referenceOnly = !dim->referenceOnly;
+                        if (!dim->referenceOnly && dim->expressionName.empty())
+                            dim->formulaText = QString::number(dim->value, 'g', 16).toStdString();
+                        reSolveActiveSketch();
+                    }
+                }
+                return;
+            }
+            std::optional<PickHit> top;
+            const auto hits = hitsAt(pos);
+            if (!hits.empty()) {
+                top = hits.front();
+                if (selectionFilter_ == SelectionFilterKind::SolidBody) {
+                    top->kind = SubshapeKind::Solid;
+                    top->subshapeIndex = 1;
+                }
+                const auto ref = pickRef(*top, top->kind, top->subshapeIndex);
+                top->kind = ref.kind;
+                if (std::none_of(selectedRefs_.begin(), selectedRefs_.end(), [&](const auto& r) { return sameTopoRefIdentity(r, ref); })) {
+                    selectPickedRef(ref, false);
+                }
+            }
+            emit contextMenuRequestedAt(mapToGlobal(pos), top);
+        }
+        update();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && consumeLeftRelease_) {
+        if (draggingPoleIndex_ >= 0) {
+            draggingPoleIndex_ = -1;
+            hoveredPoleIndex_ = nurbsPoleAt(pos);
+            unsetCursor();
+        }
+        consumeLeftRelease_ = false;
+        boxSelecting_ = false;
+        update();
+        return;
+    }
     const bool wasOrbiting = orbiting_;
     const bool wasPanning = panning_;
     const bool wasManip = draggingManipulator_;
-    const bool wasAssyTriad = (activeAssyTriadAxis_ != 0);
+    const bool wasTriad = (triadHandle_ != 0);
     const bool wasSketchPt = (draggingSketchPointId_ != 0);
     const bool wasSketchDim = (draggingSketchDimId_ != 0);
 
     orbiting_ = false;
     panning_ = false;
     draggingManipulator_ = false;
-    activeAssyTriadAxis_ = 0;
+    triadHandle_ = 0;
     draggingSketchPointId_ = 0;
     draggingSketchDimId_ = 0;
     unsetCursor();
 
-    if (event->button() != Qt::LeftButton || wasOrbiting || wasPanning || wasManip || wasAssyTriad || wasSketchPt || wasSketchDim) {
+    if (event->button() != Qt::LeftButton || wasOrbiting || wasPanning || wasManip || wasTriad || wasSketchPt || wasSketchDim) {
         boxSelecting_ = false;
         update();
         QOpenGLWidget::mouseReleaseEvent(event);
@@ -5025,6 +6385,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
 
                 emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
             } else if (!ctrlOrShiftHeld) {
+                clearSelectedSketchRegions();
                 pickedSketchEntities_.clear();
                 emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
             }
@@ -5206,21 +6567,17 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
 
         if (assyDoc_ != nullptr) {
             for (const auto& comp : assyDoc_->components()) {
-                if (!comp.visible || !comp.part) continue;
+                if (!componentVisible(*assyDoc_, comp)) continue;
                 const RigidTransform xf = assyDoc_->effectiveTransform(comp);
                 for (const auto& b : comp.part->activeBodies()) {
-                    if (!comp.part->layers().isObjectVisible(b.bodyTag) &&
-                        !comp.part->layers().isObjectVisible(b.ownerFeatureTag)) {
-                        continue;
-                    }
+                    if (!comp.part->layers().isObjectSelectable(displayTag(*comp.part, b))) continue;
                     collectBodyBoxRefs(b, comp.instanceTag, xf);
                 }
             }
         } else if (partDoc_ != nullptr) {
-            const RigidTransform idXf = RigidTransform::identity();
             for (const auto& b : partDoc_->activeBodies()) {
-                if (!partDoc_->layers().isObjectSelectable(b.bodyTag)) continue;
-                collectBodyBoxRefs(b, kNullTag, idXf);
+                if (!partDoc_->layers().isObjectSelectable(displayTag(*partDoc_, b))) continue;
+                collectBodyBoxRefs(b, kNullTag, partPlacement(b.bodyTag));
             }
         }
 
@@ -5265,58 +6622,60 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
 
     // 3. Single-Click 3D Picking (click drag <= 6 px)
     boxSelecting_ = false;
-    const Ray3D ray = screenToWorldRay(pos);
-    const CameraBasis cb = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, width(), height());
-    const double worldPerPx = (2.0 * camDistance_ * cb.tanHalfFov) / std::max(1, height());
-    const double pickRadMm = std::max(0.8, worldPerPx * 7.5);
-
-    const std::vector<PickHit> allHits = collectSceneRayHits(
-        partDoc_, assyDoc_, selectionFilter_, sectionEnabled_, sectionPlane_, ray, pickRadMm);
+    if (boxDx <= 6 && boxDy <= 6) {
+        if (auto region = modelSketchRegionAt(pos)) {
+            selectSketchRegion(*region, ctrlHeld);
+            return;
+        }
+        if (!ctrlHeld) selectedSketchRegions_.clear();
+    }
+    const auto allHits = hitsAt(pos);
 
     if (!allHits.empty()) {
         const PickHit& hit = allHits.front();
-        RigidTransform worldXf = RigidTransform::identity();
-        SafeTag ownerTag = hit.objectTag;
-        const SceneBodyObject* sb = resolveHitSceneBody(partDoc_, assyDoc_, hit, &worldXf, &ownerTag);
-
-        if (!ctrlHeld) {
-            selectedRefs_.clear();
-        }
-
-        if (selectionFilter_ == SelectionFilterKind::SolidBody) {
-            const TopoRef ref = buildTopoRefFromPickHit(
-                partDoc_, assyDoc_, hit, SubshapeKind::Solid, 1, pointSnapMode_);
-            selectedRefs_.push_back(ref);
-            emit entityPicked(ref, ctrlHeld);
-        } else if (hit.kind == SubshapeKind::Edge && sb && !sb->brep.isNull() &&
-                   edgeChainIntent_ != EdgeChainIntent::SingleEdge) {
-            std::vector<int> chain;
-            if (edgeChainIntent_ == EdgeChainIntent::TangentChain) {
-                chain = sb->brep.tangentEdgeChain(hit.subshapeIndex);
-            } else if (edgeChainIntent_ == EdgeChainIntent::FaceBoundary) {
-                for (int fi = 1; fi <= sb->brep.faceCount(); ++fi) {
-                    auto loop = sb->brep.faceBoundaryEdges(fi);
-                    if (std::find(loop.begin(), loop.end(), hit.subshapeIndex) != loop.end()) {
-                        chain = std::move(loop);
-                        break;
+        SafeTag owner = hit.objectTag;
+        const auto* body = resolveHitSceneBody(partDoc_, assyDoc_, hit, nullptr, &owner);
+        std::vector<int> indices;
+        if (body && !body->brep.isNull()) {
+            if (hit.kind == SubshapeKind::Face && faceSelectionRule_ != FaceSelectionRule::SingleFace) {
+                indices = body->brep.selectFacesByRule(faceSelectionRule_, hit.subshapeIndex);
+            } else if (hit.kind == SubshapeKind::Edge) {
+                switch (edgeChainIntent_) {
+                case EdgeChainIntent::SingleEdge: break;
+                case EdgeChainIntent::TangentChain:
+                    indices = body->brep.tangentEdgeChain(hit.subshapeIndex);
+                    break;
+                case EdgeChainIntent::ConnectedChain:
+                case EdgeChainIntent::ConnectedStopIntersection:
+                    indices = body->brep.connectedEdgeChain(hit.subshapeIndex, edgeChainIntent_ == EdgeChainIntent::ConnectedStopIntersection);
+                    break;
+                case EdgeChainIntent::FaceBoundary:
+                    for (int i = 1; i <= body->brep.faceCount(); ++i) {
+                        auto loop = body->brep.faceBoundaryEdges(i);
+                        if (std::find(loop.begin(), loop.end(), hit.subshapeIndex) != loop.end()) {
+                            indices = std::move(loop);
+                            break;
+                        }
                     }
+                    break;
                 }
-                if (chain.empty()) chain.push_back(hit.subshapeIndex);
             }
-            for (std::size_t i = 0; i < chain.size(); ++i) {
-                PickHit chainHit = hit;
-                chainHit.subshapeIndex = chain[i];
-                const TopoRef r = buildTopoRefFromPickHit(
-                    partDoc_, assyDoc_, chainHit, SubshapeKind::Edge, chain[i], pointSnapMode_);
-                selectedRefs_.push_back(r);
-                emit entityPicked(r, ctrlHeld || i > 0);
-            }
-        } else {
-            const TopoRef ref = buildTopoRefFromPickHit(
-                partDoc_, assyDoc_, hit, hit.kind, hit.subshapeIndex, pointSnapMode_);
-            selectedRefs_.push_back(ref);
-            emit entityPicked(ref, ctrlHeld);
         }
+        if (indices.empty()) indices.push_back(hit.subshapeIndex);
+        // Collect before emitting: a collector can regenerate the document in its signal handler.
+        std::vector<TopoRef> refs;
+        refs.reserve(indices.size());
+        for (int index : indices) {
+            if (index == hit.subshapeIndex) {
+                refs.push_back(pickRef(hit, hit.kind, index));
+                continue;
+            }
+            auto ref = hit.kind == SubshapeKind::Edge ? body->brep.makeEdgeRef(index, owner) : body->brep.makeFaceRef(index, owner);
+            ref.sceneBodyTag = body->bodyTag;
+            ref.componentInstanceTag = hit.componentInstanceTag;
+            refs.push_back(ref);
+        }
+        for (std::size_t i = 0; i < refs.size(); ++i) selectPickedRef(refs[i], ctrlHeld || i > 0);
 
         update();
         QOpenGLWidget::mouseReleaseEvent(event);
@@ -5327,7 +6686,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
     if (assyDoc_ == nullptr) {
         if (partDoc_ && !partDoc_->activeDatums().empty()) {
             for (const auto& d : partDoc_->activeDatums()) {
-                if (d.kind != FeatureKind::DatumPlane) continue;
+                if (d.kind != FeatureKind::DatumPlane || !partDoc_->layers().isObjectSelectable(d.featureTag)) continue;
                 const double s = d.displayHalfSizeMm;
                 QPolygonF pl;
                 pl << worldToScreen(d.csys.origin - d.csys.xAxis * s - d.csys.yAxis * s)
@@ -5351,6 +6710,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
             {CoordinateSystem::worldZX(), "基准平面 ZX"},
         }};
         for (const auto& [pl, name] : planes) {
+            if (partDoc_ && !partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) break;
             QPolygonF quad;
             quad << worldToScreen(pl.origin)
                  << worldToScreen(pl.origin + pl.xAxis * plSz)
@@ -5380,6 +6740,12 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
 void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
     const QPoint pos = event->position().toPoint();
 
+    quickPickHoldTimer_->stop();
+    if (event->button() == Qt::LeftButton && hitTestTriad(pos, TriadTarget::Wcs)) {
+        consumeLeftRelease_ = true;
+        setWcsDynamicsActive(!wcsDynamicsActive_);
+        return;
+    }
     if (isInSketchTask() && activeSketch_) {
         // 1. Finish StudioSpline on double-click
         if (sketchTool_ == SketchInteractiveTool::StudioSpline && strokePointsUV_.size() >= 2) {
@@ -5443,6 +6809,37 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
         }
     }
 
+    const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
+    if (event->button() == Qt::LeftButton && (assyDoc_ || work)) {
+        if (handleViewCubeClick(pos) || hitTestManipulator(pos) || nurbsPoleAt(pos) >= 0) {
+            consumeLeftRelease_ = true;
+            return;
+        }
+        bool sketchHit = false;
+        if (activeSketch_) {
+            const Vec2 uv = screenToSketchUV(pos);
+            const double tol = std::max(1.5, camDistance_ * .018);
+            sketchHit = !strokePointsUV_.empty() || pendingSketchCurveId_ != 0 ||
+                findNearestSketchCurve(*activeSketch_, uv, tol) != 0 ||
+                regionAtUV(activeSketchRegions_, uv, tol) != 0 ||
+                std::any_of(activeSketch_->points().begin(), activeSketch_->points().end(),
+                            [&](const auto& point) { return (point.pos - uv).length() <= tol; });
+        }
+        if (!sketchHit) {
+            // Activation and background detection use all visible topology regardless of the modeling filter.
+            const double radius = std::max(.8, 15 * camDistance_ * std::tan(kFovDeg * kPi / 360) / std::max(1, height()));
+            const auto hits = collectSceneRayHits(partDoc_, assyDoc_, SelectionFilterKind::NoFilter,
+                sectionEnabled_, sectionPlane_, screenToWorldRay(pos), radius, false, true, partMoveBodyTag_, partMoveDeltaXf_);
+            if ((assyDoc_ && !hits.empty() && hits.front().componentInstanceTag != kNullTag) ||
+                (work && hits.empty() && !modelSketchRegionAt(pos))) {
+                consumeLeftRelease_ = true;
+                event->accept();
+                emit assemblyComponentDoubleClicked(assyDoc_ ? hits.front().componentInstanceTag : kNullTag);
+                return;
+            }
+        }
+    }
+
     QOpenGLWidget::mouseDoubleClickEvent(event);
 }
 
@@ -5451,20 +6848,72 @@ void Viewport3D::wheelEvent(QWheelEvent* event) {
     if (deltaY == 0) return;
 
     const QPoint cursorPos = event->position().toPoint();
-    const Ray3D beforeRay = screenToWorldRay(cursorPos);
-    const Vec3 focusPt = beforeRay.origin + beforeRay.direction * camDistance_;
-
-    const double factor = (deltaY > 0) ? 0.86 : (1.0 / 0.86);
-    camDistance_ = std::clamp(camDistance_ * factor, 2.0, 80000.0);
-
-    const Ray3D afterRay = screenToWorldRay(cursorPos);
-    const Vec3 afterPt = afterRay.origin + afterRay.direction * camDistance_;
-    camTarget_ = camTarget_ + (focusPt - afterPt);
+    const Ray3D ray = screenToWorldRay(cursorPos);
+    const auto hits = hitsAt(cursorPos, true);
+    const double hitDist = hits.empty() ? camDistance_ / ray.direction.dot(camForward_.normalized()) :
+        std::clamp(hits.front().distanceAlongRay, camDistance_ * 0.2, camDistance_ * 3.0);
+    const Vec3 focus = ray.origin + ray.direction * hitDist;
+    const double factor = std::pow(0.86, (invertWheelZoom_ ? -deltaY : deltaY) / 120.0);
+    const double distance = std::clamp(camDistance_ * factor, 2.0, 80000.0);
+    camTarget_ = focus + (camTarget_ - focus) * (distance / camDistance_);
+    camDistance_ = distance;
 
     update();
 }
 
 void Viewport3D::keyPressEvent(QKeyEvent* event) {
+    const auto mods = event->modifiers();
+    if (mods == (Qt::ControlModifier | Qt::AltModifier)) {
+        switch (event->key()) {
+        case Qt::Key_T: setStandardView({0, 0, -1}, {0, 1, 0}); return;
+        case Qt::Key_F: setStandardView({0, 1, 0}, {0, 0, 1}); return;
+        case Qt::Key_R: setStandardView({-1, 0, 0}, {0, 0, 1}); return;
+        case Qt::Key_L: setStandardView({1, 0, 0}, {0, 0, 1}); return;
+        }
+    }
+    if (event->key() == Qt::Key_W && !(mods & (Qt::ControlModifier | Qt::AltModifier))) {
+        if (partDoc_) partDoc_->pushUndoMark("显示工作坐标系");
+        setWcsVisible(!isWcsVisible());
+        return;
+    }
+    if (event->key() == Qt::Key_Home) {
+        if (mods & Qt::AltModifier) {
+            const auto frame = wcsFrame();
+            setStandardView(-frame.zAxis, frame.yAxis);
+        } else setTrimetricView();
+        return;
+    }
+    if (event->key() == Qt::Key_End) {
+        setIsometricView();
+        return;
+    }
+    if (event->key() == Qt::Key_T && mods == Qt::ControlModifier && !isInSketchTask() && partDoc_ && !assyDoc_) {
+        if (!selectedRefs_.empty()) setPartMoveBodyTag(selectedRefs_.back().sceneBodyTag);
+        emit radialCommandTriggered(QStringLiteral("UG_EDIT_MOVE_OBJECT"));
+        return;
+    }
+    if (event->key() == Qt::Key_H && mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
+        const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出高分辨率图像"), {},
+                                                          QStringLiteral("PNG (*.png)"));
+        if (!path.isEmpty() && !captureHighResImage().save(path, "PNG"))
+            emit statusPromptRequested(QStringLiteral("无法保存视口图像"));
+        return;
+    }
+    if (event->key() == Qt::Key_Delete) {
+        if (activeSketch_) {
+            if (pickedSketchEntities_.empty()) return;
+            if (partDoc_) partDoc_->pushUndoMark("删除草图几何体");
+            for (const auto& [id, isPoint] : pickedSketchEntities_) {
+                if (isPoint) activeSketch_->removePoint(id);
+                else activeSketch_->removeCurve(id);
+            }
+            clearPickedSketchEntities();
+            emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
+            reSolveActiveSketch();
+        }
+        emit deleteShortcutPressed();
+        return;
+    }
     if (event->key() == Qt::Key_F) {
         fitViewToScene();
         return;
@@ -5474,12 +6923,19 @@ void Viewport3D::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (event->key() == Qt::Key_Escape) {
+        if (partMoveBodyTag_ != kNullTag && !assyDoc_) {
+            const auto tag = partMoveBodyTag_;
+            setPartMoveBodyTag(kNullTag);
+            emit partBodyMoveDragged(tag, partMoveDeltaXf_);
+            return;
+        }
         if (boxSelecting_) {
             boxSelecting_ = false;
             update();
             return;
         }
-        if (!strokePointsUV_.empty()) {
+        if (!strokePointsUV_.empty() || pendingSketchCurveId_) {
+            pendingSketchCurveId_ = 0;
             strokePointsUV_.clear();
             if (dynInput1_) dynInput1_->hide();
             if (dynInput2_) dynInput2_->hide();
@@ -5520,8 +6976,16 @@ void Viewport3D::showQuickPickMenu(
     headerAct->setEnabled(false);
     menu.addSeparator();
 
-    const std::size_t maxItems = std::min<std::size_t>(hits.size(), 12);
-    for (std::size_t i = 0; i < maxItems; ++i) {
+    quickPickOpen_ = true;
+    hoverSnapBadge_.clear();
+    connect(&menu, &QMenu::hovered, this, [this, &hits](QAction* action) {
+        bool ok = false;
+        const auto index = action->data().toULongLong(&ok);
+        if (ok && index < hits.size()) hoverHit_ = hits[index];
+        else hoverHit_.reset();
+        update();
+    });
+    for (std::size_t i = 0; i < hits.size(); ++i) {
         const PickHit& h = hits[i];
         QString label = QString::fromStdString(h.displayLabel);
         if (label.isEmpty()) {
@@ -5533,25 +6997,24 @@ void Viewport3D::showQuickPickMenu(
         }
 
         QAction* act = menu.addAction(QStringLiteral("%1. %2").arg(i + 1).arg(label));
+        act->setData(QVariant::fromValue(qulonglong(i)));
         connect(act, &QAction::triggered, this, [this, h, multiToggle]() {
-            if (!multiToggle) {
-                selectedRefs_.clear();
-            }
             const SubshapeKind targetKind = (selectionFilter_ == SelectionFilterKind::SolidBody)
                 ? SubshapeKind::Solid
                 : h.kind;
             const int targetIdx = (selectionFilter_ == SelectionFilterKind::SolidBody)
                 ? 1
                 : h.subshapeIndex;
-            const TopoRef ref = buildTopoRefFromPickHit(
-                partDoc_, assyDoc_, h, targetKind, targetIdx, pointSnapMode_);
-            selectedRefs_.push_back(ref);
-            emit entityPicked(ref, multiToggle);
+            const TopoRef ref = pickRef(h, targetKind, targetIdx);
+            selectPickedRef(ref, multiToggle);
             update();
         });
     }
 
     menu.exec(globalPos);
+    quickPickOpen_ = false;
+    hoverHit_.reset();
+    update();
 }
 
 } // namespace ugnx::ui

@@ -1,10 +1,17 @@
 #pragma once
 
+#include "ugnx/core/expression.h"
 #include "ugnx/core/types.h"
 #include "ugnx/kernel/brep_body.h"
 #include <vector>
 
 namespace ugnx {
+
+struct NurbsControlGrid {
+    int uCount = 0;
+    int vCount = 0;
+    std::vector<Vec3> poles; // Row-major [u * vCount + v], size == uCount * vCount
+};
 
 // 3D Curves & Shape Studio Freeform Surface Operations (mirrors UFX_CURVE + FF_* in nx-research)
 class CurveSurfaceOps {
@@ -74,6 +81,81 @@ public:
         const BrepBody& sheetBody,
         double thickness1Mm,
         double thickness2Mm = 0.0);
+
+    // Extended 3D curves
+    static Result<std::vector<Vec3>> samplePointsAlongCurve(const BrepBody& curveOrEdge, int pointCount);
+
+    static Result<BrepBody> makeLawCurve(
+        const std::string& xtFormula,
+        const std::string& ytFormula,
+        const std::string& ztFormula,
+        double tStart = 0.0,
+        double tEnd = 1.0,
+        int sampleCount = 96,
+        const ExpressionTable* baseExpressions = nullptr,
+        const CoordinateSystem& csys = CoordinateSystem::worldXY());
+
+    static Result<BrepBody> makeCombinedProjectionCurve(
+        const BrepBody& wireA,
+        const Vec3& dirA,
+        const BrepBody& wireB,
+        const Vec3& dirB);
+
+    // Accept local XY or the tangent plane x = R. Unwrap returns (R, R * theta, z).
+    static Result<BrepBody> wrapCurveOntoCylinder(
+        const BrepBody& planarWireOrEdge,
+        const CoordinateSystem& cylinderAxisFrame,
+        double cylinderRadiusMm);
+
+    static Result<BrepBody> unwrapCurveFromCylinder(
+        const BrepBody& cylindricalWireOrEdge,
+        const CoordinateSystem& cylinderAxisFrame,
+        double cylinderRadiusMm);
+
+    static Result<BrepBody> makeCompositeCurve(const std::vector<BrepBody>& curvesOrEdges);
+
+    // uDirection selects UIso (constant U). Holes may split a station into several edges.
+    static Result<std::vector<BrepBody>> extractIsoparametricCurves(
+        const BrepBody& body,
+        int faceIndex,
+        bool uDirection,
+        int count = 5);
+
+    // Extended Class-A freeform surfaces
+    static Result<BrepBody> makeThroughCurveMesh(
+        const std::vector<BrepBody>& primaryUCurves,
+        const std::vector<BrepBody>& crossVCurves,
+        const BrepBody* startTangentSupportFace = nullptr,
+        const BrepBody* endTangentSupportFace = nullptr);
+
+    static Result<BrepBody> makeBridgeSurface(
+        const BrepBody& bodyA, int faceIndexA, int edgeIndexA,
+        const BrepBody& bodyB, int faceIndexB, int edgeIndexB,
+        double tangentMagnitude = 1.0);
+
+    static Result<BrepBody> trimSheetByTool(
+        const BrepBody& targetSheet,
+        const BrepBody& trimmingCurveOrSheet,
+        const Vec3& projectionDir = {0.0, 0.0, 1.0},
+        bool keepFirstRegion = true);
+
+    static Result<BrepBody> untrimSheet(const BrepBody& sheetOrBody, int faceIndex = 1);
+
+    static Result<std::vector<BrepBody>> unsewIntoSheets(
+        const BrepBody& body,
+        const std::vector<int>& selectedFaceIndices = {});
+
+    static Result<BrepBody> makeMultiGuideSweep(
+        const BrepBody& sectionWire,
+        const BrepBody& guideWire1,
+        const BrepBody* guideWire2 = nullptr,
+        bool makeSolid = false);
+
+    static Result<NurbsControlGrid> extractFaceNurbsPoles(const BrepBody& body, int faceIndex = 1);
+    static Result<BrepBody> updateFaceFromNurbsPoles(
+        const BrepBody& body,
+        int faceIndex,
+        const NurbsControlGrid& modifiedGrid);
 };
 
 } // namespace ugnx

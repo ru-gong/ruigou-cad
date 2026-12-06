@@ -63,6 +63,29 @@ enum class FeatureKind {
     ContourFlange,
     // Imported B-Rep (STEP / IGES / BREP)
     ImportedBody,
+    TransformBody,
+    TextEmboss,
+    ShaftGroove,
+    MachinedSlot,
+    TrimBody,
+    DivideFace,
+    FaceBlend,
+    ExtractGeometry,
+    FeatureGroup,
+    // Stage 3 Extended ADM, Surface & Sheet Metal Features
+    SyncReplaceFace,
+    SyncRelation,
+    SyncDriveDimension,
+    SyncCopyPasteFace,
+    SyncMirrorFace,
+    SyncPatternFace,
+    SyncResizeChamfer,
+    SyncRadiateFace,
+    SyncOptimizeBody,
+    UntrimSheet,
+    UnsewSheets,
+    NurbsPoleEdit,
+    ConvertSolidToSheetMetal,
 };
 
 struct FeatureRecord {
@@ -87,6 +110,7 @@ struct FeatureRecord {
     bool failed = false;
     std::string errorMessage;
     std::vector<SafeTag> producedBodyTags; // Body handles live after this feature
+    std::string groupName;
 };
 
 struct SceneBodyObject {
@@ -123,6 +147,10 @@ public:
 
     LayerManager& layers() noexcept { return layers_; }
     [[nodiscard]] const LayerManager& layers() const noexcept { return layers_; }
+    [[nodiscard]] const CoordinateSystem& wcs() const noexcept { return wcs_; }
+    void setWcs(const CoordinateSystem& csys) noexcept { wcs_ = csys; }
+    [[nodiscard]] bool isWcsVisible() const noexcept { return wcsVisible_; }
+    void setWcsVisible(bool visible) noexcept { wcsVisible_ = visible; }
 
     UndoJournalManager& undoManager() noexcept { return undo_; }
     [[nodiscard]] const UndoJournalManager& undoManager() const noexcept { return undo_; }
@@ -142,6 +170,9 @@ public:
     bool deleteFeature(SafeTag featureTag, bool regenerateNow = true);
     bool setFeatureSuppressed(SafeTag featureTag, bool suppressed, bool regenerateNow = true);
     bool reorderFeature(SafeTag featureTag, int newIndex, bool regenerateNow = true);
+    bool removeParameters(const std::vector<SafeTag>& targetBodyTags = {});
+    void setFeaturesGroup(const std::vector<SafeTag>& featureTags, const std::string& groupName);
+    bool setFeatureSuppressExpression(SafeTag featureTag, const std::string& exprFormula, bool regenerateNow = true);
 
     // Rollback Bar (FREC History Time Travel!)
     // rollbackIndex == -1 or >= features.size()-1 means at end of history; otherwise rolls model to feature[rollbackIndex]
@@ -181,6 +212,8 @@ public:
     void resetNewPart(const std::string& name, bool createDefaultDatumCsys = true);
 
 private:
+    struct BodyUse;
+    ErrorCode regenerateWithBodyUses(std::string* errorSummaryOut, std::vector<BodyUse>* uses);
     std::string partName_ = "model1";
     std::string filePath_;
     SafeTag nextTag_ = 100;
@@ -188,6 +221,8 @@ private:
 
     ExpressionTable expressions_;
     LayerManager layers_;
+    CoordinateSystem wcs_ = CoordinateSystem::worldXY();
+    bool wcsVisible_ = false;
     UndoJournalManager undo_;
 
     std::vector<FeatureRecord> features_;

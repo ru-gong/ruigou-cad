@@ -20,6 +20,15 @@ enum class SubshapeKind {
     Vertex,
 };
 
+enum class FaceSelectionRule {
+    SingleFace,
+    TangentFaces,
+    AdjacentFaces,
+    BossPocketFaces,
+    FilletBlendFaces,
+    AllBodyFaces,
+};
+
 enum class AnalyticSurfaceKind {
     Plane,
     Cylinder,
@@ -123,6 +132,10 @@ public:
     [[nodiscard]] std::vector<int> tangentEdgeChain(int seedEdgeIndex, double angleTolDeg = 0.5) const;
     [[nodiscard]] std::vector<int> faceBoundaryEdges(int faceIndex) const;
     [[nodiscard]] std::vector<int> tangentFaceChain(int seedFaceIndex, double angleTolDeg = 0.5) const;
+    [[nodiscard]] std::vector<int> selectFacesByRule(FaceSelectionRule rule, int seedFaceIndex,
+                                                     double angleTolDeg = 0.5) const;
+    [[nodiscard]] std::vector<int> connectedEdgeChain(int seedEdgeIndex, bool stopAtIntersection = true,
+                                                      double maxCornerDeg = 180.0) const;
 
     // Topological Naming creation & resilient re-binding across feature rebuilds
     [[nodiscard]] TopoRef makeFaceRef(int oneBasedFaceIndex, SafeTag ownerFeature = kNullTag) const;
