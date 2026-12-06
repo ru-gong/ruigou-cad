@@ -63,7 +63,7 @@ const QHash<QString, QString> kShortLabels{
     {"3D Line / Arc / Circle / Point Set", "3D Curves & Points"}, {"Law Curve x(t),y(t),z(t)", "Law Curve"},
     {"Composite / Isoparametric Curve", "Composite / Isocurve"}, {"Sheet Metal Preferences", "Sheet Metal Prefs."},
     {"Closed & Break Corner", "Close / Break Corner"}, {"Convert to Sheet Metal", "To Sheet Metal"},
-    {"Make Work Part / Return", "Make Work Part"}, {"WAVE Geometry Linker", "WAVE Linker"},
+    {"Make Work Part / Return", "Make Work Part"}, {"Inter-part Geometry Linker", "Geometry Linker"},
     {"Show Degrees of Freedom", "Show DOF"}, {"Kinematic Motion / Gear Coupler", "Motion & Gear Mesh"},
     {"Hole & Thread Callout", "Hole/Thread Callout"}, {"Datum Feature Symbol", "Datum Symbol"},
     {"Weld Symbol GB/T 324", "GB/T 324 Weld"}, {"Export Multi-Sheet PDF", "Multi-Sheet PDF"},

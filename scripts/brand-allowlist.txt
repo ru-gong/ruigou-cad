@@ -1,0 +1,13 @@
+# Stable command IDs in tooltips.
+UG_[A-Z0-9_]+
+# Legacy serialization headers.
+UGNX_STUDIO_[A-Z0-9_]+
+UGNX_DRAWING_SHEET_V4
+# Existing settings, data directory and animation override.
+UGNXStudio
+UGNX_NO_ANIM
+# Acceptance test outputs and the internal recovery snapshot.
+ugnx_autotest_\w+(?:\.\w+)?
+workspace-recovery\.ugnx
+# Supported legacy project extension.
+\*?\.ugnx

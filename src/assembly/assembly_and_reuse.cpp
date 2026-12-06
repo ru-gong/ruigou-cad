@@ -1172,7 +1172,7 @@ Result<BrepBody> linkedGeometry(const AssemblyDocument& doc, const WaveGeometryL
     const auto* src = doc.findComponent(link.sourceCompTag);
     const auto* dst = doc.findComponent(link.targetCompTag);
     if (!src || !dst || !src->part || !dst->part)
-        return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "WAVE source or target part is missing");
+        return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "inter-part link source or target part is missing");
     const auto& ref = link.sourceRef;
     const SceneBodyObject* body = src->part->findBody(ref.sceneBodyTag);
     if (!body && ref.bodyFeatureTag) {
@@ -1184,12 +1184,12 @@ Result<BrepBody> linkedGeometry(const AssemblyDocument& doc, const WaveGeometryL
     }
     if (!body && !ref.sceneBodyTag && !ref.bodyFeatureTag) body = src->part->primarySolidBody();
     if (!body || body->brep.isNull())
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "WAVE source body could not be resolved");
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "inter-part link source body could not be resolved");
     const auto& brep = body->brep;
     TopoRef bound = ref;
     Result<BrepBody> extracted;
     if (link.copyWholeBody || ref.kind == SubshapeKind::Solid) {
-        if (!brep.solidCount()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "WAVE source is not a solid");
+        if (!brep.solidCount()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "inter-part link source is not a solid");
         extracted = ModelingOps::extractGeometry(brep, {}, true);
     } else if (ref.kind == SubshapeKind::Face) {
         const int face = ref.surfKind == AnalyticSurfaceKind::Other && ref.characteristicSize == 0
@@ -1199,11 +1199,11 @@ Result<BrepBody> linkedGeometry(const AssemblyDocument& doc, const WaveGeometryL
     } else if (ref.kind == SubshapeKind::Edge) {
         const int edge = ref.curveKind == AnalyticCurveKind::Other && ref.characteristicSize == 0
                          ? ref.transientIndex : brep.resolveEdgeRef(ref);
-        if (edge < 1 || edge > brep.edgeCount()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid WAVE edge");
+        if (edge < 1 || edge > brep.edgeCount()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid inter-part link edge");
         extracted = Result<BrepBody>::success(BrepBody(brep.edgeAt(edge)));
         if (boundRef) bound = brep.makeEdgeRef(edge, ref.bodyFeatureTag);
     } else {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Select a face, edge or solid for WAVE");
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Select a face, edge or solid for inter-part link");
     }
     if (!extracted.ok()) return extracted;
     if (boundRef) {
@@ -1220,7 +1220,7 @@ Result<BrepBody> linkedGeometry(const AssemblyDocument& doc, const WaveGeometryL
 SafeTag insertWaveFeature(PartDocument& target, const WaveGeometryLink& link, BrepBody geometry) {
     FeatureRecord feature;
     feature.kind = FeatureKind::ImportedBody;
-    feature.name = "WAVE链接几何";
+    feature.name = "关联链接几何";
     feature.paramsJson = nlohmann::json{{"waveLinkId", link.linkId},
         {"isCurve", !link.copyWholeBody && link.sourceRef.kind == SubshapeKind::Edge}}.dump();
     feature.importedSourceBody = std::move(geometry);
@@ -1239,13 +1239,13 @@ Result<SafeTag> AssemblyDocument::createWaveLink(SafeTag source, const TopoRef& 
     auto* dst = findComponent(target);
     if (!availablePart(*this, findComponent(source)) || !availablePart(*this, dst) ||
         (ref.componentInstanceTag && ref.componentInstanceTag != source))
-        return Result<SafeTag>::failure(ErrorCode::InvalidInput, "Invalid WAVE component selection");
+        return Result<SafeTag>::failure(ErrorCode::InvalidInput, "Invalid inter-part link component selection");
     WaveGeometryLink link{nextTag_, source, target, ref, kNullTag, whole};
     auto proposed = waveLinks_;
     proposed.push_back(link);
     std::vector<size_t> order;
     if (!orderWaveLinks(*this, proposed, order))
-        return Result<SafeTag>::failure(ErrorCode::AssemblyConflict, "Circular WAVE part dependency");
+        return Result<SafeTag>::failure(ErrorCode::AssemblyConflict, "Circular inter-part link part dependency");
     auto geometry = linkedGeometry(*this, link, &link.sourceRef);
     if (!geometry.ok()) return Result<SafeTag>::failure(geometry.code, geometry.message);
     const int rollback = dst->part->rollbackIndex();
@@ -2263,7 +2263,7 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
             loaded.waveLinks_.push_back(std::move(link));
         }
         std::vector<size_t> order;
-        if (!orderWaveLinks(loaded, loaded.waveLinks_, order)) throw std::invalid_argument("Invalid WAVE dependency graph");
+        if (!orderWaveLinks(loaded, loaded.waveLinks_, order)) throw std::invalid_argument("Invalid inter-part link dependency graph");
         loaded.setActiveWorkComponent(root.value("activeWorkComponentTag", kNullTag));
         *this = std::move(loaded);
         return true;

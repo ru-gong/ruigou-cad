@@ -168,14 +168,14 @@ struct DraftingSymbol2D {
 };
 
 struct TitleBlockInfo {
-    std::string companyName = "精密机械工程研发中心";
+    std::string companyName = "汝工智造设计工作室";
     std::string drawingTitle = "机械零件工程图";
-    std::string drawingNumber = "UGNX-DWG-001";
+    std::string drawingNumber = "RG-DWG-001";
     std::string materialText = "45# 钢";
     std::string massText = "0.00 kg";
     std::string scaleText = "1:1";
-    std::string designer = "Engineer";
-    std::string checker = "QA";
+    std::string designer = "汝工";
+    std::string checker = "—";
     std::string dateText = "2026-12-06";
     std::vector<std::string> technicalRequirements{
         "1. 未注线性尺寸公差按 GB/T 1804-m 级执行；",
@@ -207,7 +207,7 @@ struct DrawingSheet {
     std::vector<BomRow> bomRows;
 
     [[nodiscard]] Vec2 paperDimensionsMm() const noexcept;
-    [[nodiscard]] std::string serializeToJsonString() const;
+    [[nodiscard]] std::string serializeToJsonString(bool legacy = false) const;
     bool deserializeFromJsonString(const std::string& jsonText, std::string* errorOut = nullptr);
 };
 

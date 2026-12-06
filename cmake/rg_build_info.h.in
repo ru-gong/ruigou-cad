@@ -1,0 +1,3 @@
+#pragma once
+#define RG_BUILD_ID "@RG_BUILD_ID@"
+#define RG_VERSION "@PROJECT_VERSION@"

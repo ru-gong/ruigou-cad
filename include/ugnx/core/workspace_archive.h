@@ -43,7 +43,7 @@ struct RecentFileEntry {
 
 class WorkspaceArchive {
 public:
-    [[nodiscard]] static std::string serializeBundleToJson(const WorkspaceBundle& bundle);
+    [[nodiscard]] static std::string serializeBundleToJson(const WorkspaceBundle& bundle, bool legacy = false);
     static bool deserializeBundleFromJson(const std::string& jsonText, WorkspaceBundle& outBundle,
                                           std::string* errorOut = nullptr);
     static bool saveBundleToFile(const std::string& filePath, const WorkspaceBundle& bundle,
@@ -53,7 +53,7 @@ public:
 
     [[nodiscard]] static std::string defaultRecentFilesPath();
     [[nodiscard]] static std::vector<RecentFileEntry> loadRecentFiles(const std::string& registryFilePath = "");
-    static void recordRecentFile(const std::string& filePath, const std::string& kindLabel = "UGNX",
+    static void recordRecentFile(const std::string& filePath, const std::string& kindLabel = "RGCAD",
                                  const std::string& registryFilePath = "");
     static void clearRecentFiles(const std::string& registryFilePath = "");
 

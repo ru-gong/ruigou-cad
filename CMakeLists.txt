@@ -3,7 +3,27 @@ if(POLICY CMP0219)
     cmake_policy(SET CMP0219 NEW)
 endif()
 
-project(ug_nx_studio VERSION 4.0.0 LANGUAGES CXX)
+project(ug_nx_studio VERSION 4.2.0 LANGUAGES CXX)
+
+enable_language(RC)
+string(TIMESTAMP RG_BUILD_DATE "%Y%m%d" UTC)
+find_package(Git QUIET)
+if(Git_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" --git-dir=.git rev-parse --short=7 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE RG_GIT_HASH
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
+if(NOT RG_GIT_HASH)
+    set(RG_GIT_HASH "local")
+endif()
+set(RG_BUILD_ID "RG-${PROJECT_VERSION}-${RG_BUILD_DATE}-${RG_GIT_HASH}")
+set(RG_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/apps/resources/rugong_cad.ico")
+foreach(resource IN ITEMS rugong_cad rgcad_cli)
+    configure_file(apps/resources/${resource}.rc.in generated/${resource}.rc @ONLY)
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/generated/${resource}.rc"
+        PROPERTIES OBJECT_DEPENDS "${RG_ICON_PATH}")
+endforeach()
+configure_file(cmake/rg_build_info.h.in generated/rg_build_info.h @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +31,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
 
 if(MSVC)
-    add_compile_options(/utf-8 /EHsc /MP /W3 /wd4996 /wd4251 /wd4275 /wd26812)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/EHsc;/MP;/W3;/wd4996;/wd4251;/wd4275;/wd26812>")
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES OCCT_NO_DEPRECATED _ENABLE_EXTENDED_ALIGNED_STORAGE)
 endif()
 
@@ -44,6 +64,7 @@ endforeach()
 # Core Headless CAD Engine Library (Core + Kernel + Sketch + FREC Feature + Assembly + Drafting)
 add_library(ugnx_engine STATIC
     src/core/core_math_and_expressions.cpp
+    src/core/brand_identity.cpp
     src/core/standards_db.cpp
     src/core/workspace_archive.cpp
     src/kernel/brep_and_tessellator.cpp
@@ -63,6 +84,8 @@ target_include_directories(ugnx_engine PUBLIC
     "${OCCT_INCLUDE_DIR}"
     "${UGNX_VCPKG_INSTALLED}/include"
 )
+
+target_include_directories(ugnx_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 target_link_libraries(ugnx_engine PUBLIC
     ${OCCT_IMPORT_LIBS}
@@ -89,6 +112,8 @@ add_library(ugnx_ui STATIC
     include/ugnx/ui/ribbon_bar.h
     include/ugnx/ui/command_finder.h
     src/ui/theme_icons_commands.cpp
+    src/ui/brand_art.cpp
+    src/ui/about_dialog.cpp
     src/ui/block_ui_panel.cpp
     src/ui/measure_controller.cpp
     src/ui/measure_widgets.cpp
@@ -109,20 +134,29 @@ target_link_libraries(ugnx_ui PUBLIC
     opengl32
 )
 
-# Desktop Application: UG NX Studio (WIN32 GUI executable + CLI automation flags)
+# Desktop Application: RuGong 3D CAD (WIN32 GUI executable + CLI automation flags)
 add_executable(ug_nx_studio WIN32
     apps/ugnx_studio_main.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/rugong_cad.rc"
 )
+set_target_properties(ug_nx_studio PROPERTIES OUTPUT_NAME RuGongCAD)
 target_link_libraries(ug_nx_studio PRIVATE ugnx_ui)
 
 # Headless CLI & Journal Runner
 add_executable(ug_nx_cli
     apps/ugnx_cli_main.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/rgcad_cli.rc"
 )
+add_executable(rg_icon_gen EXCLUDE_FROM_ALL apps/tools/rg_icon_gen.cpp)
+target_link_libraries(rg_icon_gen PRIVATE ugnx_ui)
+
+set_target_properties(ug_nx_cli PROPERTIES OUTPUT_NAME rgcad-cli)
 target_link_libraries(ug_nx_cli PRIVATE ugnx_engine)
 
 # Full End-to-End Automated Test Suite (GTest / QtTest across M1-M8)
 enable_testing()
+add_test(NAME brand_static_gate COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-brand.ps1" -Root "${CMAKE_CURRENT_SOURCE_DIR}" -Strict)
 add_executable(ugnx_full_tests
     tests/ugnx_full_suite_test.cpp
 )
@@ -135,6 +169,7 @@ add_test(NAME ugnx_full_tests COMMAND ugnx_full_tests)
 
 add_executable(ugnx_ux_tests
     tests/ux/ux_main.cpp
+    tests/ux/ux_brand_test.cpp
     tests/ux/ux_wp1_test.cpp
     tests/ux/ux_wp2_test.cpp
     tests/ux/ux_wp3_test.cpp

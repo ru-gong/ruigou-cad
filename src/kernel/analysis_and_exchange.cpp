@@ -1,3 +1,6 @@
+#include "ugnx/core/brand_identity.h"
+#include <APIHeaderSection_MakeHeader.hxx>
+#include <IGESData_IGESModel.hxx>
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
 #include "ugnx/assembly/assembly_doc.h"
@@ -3563,8 +3566,21 @@ ErrorCode CadExchange::exportStep(
         cafWriter.SetColorMode(true);
         cafWriter.SetNameMode(true);
 
-        const bool cafOk = cafWriter.Transfer(doc, stepParams, STEPControl_AsIs) &&
-                           (cafWriter.Write(filePath.c_str()) == IFSelect_RetDone);
+        auto setStepHeader = [](STEPControl_Writer& writer) {
+            const auto model = writer.Model();
+            APIHeaderSection_MakeHeader header(model);
+            header.SetAuthorValue(1, new TCollection_HAsciiString("RuGong"));
+            header.SetOrganizationValue(1, new TCollection_HAsciiString("RuGong"));
+            const auto product = std::string("RuGong 3D CAD ") + brand::version();
+            header.SetOriginatingSystem(new TCollection_HAsciiString(product.c_str()));
+            header.SetAuthorisation(new TCollection_HAsciiString("Copyright (C) 2026 RuGong. All rights reserved."));
+            header.Apply(model);
+        };
+        bool cafOk = cafWriter.Transfer(doc, stepParams, STEPControl_AsIs);
+        if (cafOk) {
+            setStepHeader(cafWriter.ChangeWriter());
+            cafOk = cafWriter.Write(filePath.c_str()) == IFSelect_RetDone;
+        }
         if (!doc.IsNull()) {
             app->Close(doc);
         }
@@ -3587,6 +3603,7 @@ ErrorCode CadExchange::exportStep(
                 return ErrorCode::IoError;
             }
         }
+        setStepHeader(plainWriter);
         if (plainWriter.Write(filePath.c_str()) != IFSelect_RetDone) {
             if (errorOut) *errorOut = "STEPControl_Writer failed writing output file";
             return ErrorCode::IoError;
@@ -3661,6 +3678,11 @@ ErrorCode CadExchange::exportIges(
         IGESControl_Controller::Init();
         // Mode 1 = IGES 5.3 Manifold Solid B-Rep entities
         IGESControl_Writer writer("MM", 1);
+        auto& header = writer.Model()->ChangeGlobalSection();
+        header.SetAuthorName(new TCollection_HAsciiString("RuGong"));
+        header.SetCompanyName(new TCollection_HAsciiString("RuGong"));
+        const auto product = std::string("RuGong 3D CAD ") + brand::version();
+        header.SetSendName(new TCollection_HAsciiString(product.c_str()));
         int addedCount = 0;
 
         for (const ImportedStepItem& item : items) {
@@ -4332,9 +4354,11 @@ ErrorCode CadExchange::exportObj(
         objOut << std::fixed << std::setprecision(6);
         mtlOut << std::fixed << std::setprecision(4);
 
-        objOut << "# UG NX Studio Wavefront OBJ Export\n";
+        const char* copyright = "# Copyright (C) 2026 RuGong (汝工). All rights reserved.\n";
+        objOut << "# 汝工三维 CAD " << brand::version() << " (RuGong 3D CAD) · Wavefront OBJ Export\n"
+               << copyright << "# Build " << brand::buildId() << '\n';
         objOut << "mtllib " << mtlFileName << "\n\n";
-        mtlOut << "# UG NX Studio Material Library\n\n";
+        mtlOut << "# 汝工三维 CAD " << brand::version() << " · Material Library\n" << copyright;
 
         TessellationOptions tessOpts;
         tessOpts.linearDeflectionMm = std::max(1e-3, linearDeflectionMm);

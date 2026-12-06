@@ -1,3 +1,4 @@
+#include "ugnx/ui/brand_art.h"
 #include "ugnx/ui/horizon_theme.h"
 #include "ugnx/ui/vector_icons.h"
 #include "ugnx/ui/command_registry.h"
@@ -94,7 +95,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             height: 1px;
         }
 
-        /* Siemens NX Horizon Flat Ribbon & Tab Bars */
+        /* Horizon Flat Ribbon & Tab Bars */
         QTabWidget::pane {
             background-color: %4;
             border-top: 1px solid %3;
@@ -124,7 +125,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             border-bottom: 3px solid %7;
         }
 
-        /* NX Ribbon & Toolbar Buttons */
+        /* Ribbon & Toolbar Buttons */
         QToolButton {
             background-color: transparent;
             color: %1;
@@ -328,7 +329,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             padding: 4px 6px;
         }
 
-        /* Bottom NX Prompt & Coordinate Status Bar */
+        /* Bottom Prompt & Coordinate Status Bar */
         QStatusBar {
             background-color: %18;
             color: %1;
@@ -922,19 +923,9 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(3, 16, 29, 16);
         break;
     }
-    case CadIconId::AppLogo: {
-        p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#006487"));
-        p.drawRoundedRect(QRectF(2.5, 2.5, 27.0, 27.0), 5.0, 5.0);
-        drawIsoBox(p, 16.0, 15.5, 7.5, 4.2, 8.0, QColor("#7CE0FF"), QColor("#29A8D8"), QColor("#004A66"),
-                   QPen(Qt::white, 1.1));
-        QFont f(QStringLiteral("Segoe UI"), 6);
-        f.setBold(true);
-        p.setFont(f);
-        p.setPen(QColor("#FFB04A"));
-        p.drawText(QRectF(3, 21.5, 26, 8), Qt::AlignCenter, QStringLiteral("NX"));
+    case CadIconId::AppLogo:
+        BrandArt::paintEmblemGrid(p, pxSize, BrandArt::Style::Full, darkTheme);
         break;
-    }
     case CadIconId::FileNew: {
         drawDocumentSheet(p, pal, QString(), QColor());
         p.setPen(QPen(pal.greenOk, 2.4, Qt::SolidLine, Qt::RoundCap));
@@ -2227,7 +2218,7 @@ QIcon VectorIcons::icon(CadIconId id, bool darkTheme) {
 }
 
 // ============================================================================
-// CommandRegistry Implementation (120+ Authentic Siemens NX Commands)
+// CommandRegistry Implementation (120+ Authentic Siemens Commands)
 // ============================================================================
 
 namespace {
@@ -2278,13 +2269,13 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.reserve(130);
 
         // --- 1. File, Exchange & Edit (Gateway + Global) ---
-        v.push_back(makeCmd("UG_FILE_NEW", "新建部件", "New Part", "创建新的参数化 .ugnx 部件文档 (Ctrl+N)", "Ctrl+N",
+        v.push_back(makeCmd("UG_FILE_NEW", "新建部件", "New Part", "创建新的参数化 .rgcad 部件文档 (Ctrl+N)", "Ctrl+N",
             CadIconId::FileNew, true, "文件", "File", "文档", "Document",
             {"new", "新建", "part", "部件", "xj"}, {W::Gateway, W::Modeling}));
-        v.push_back(makeCmd("UG_FILE_OPEN", "打开", "Open Document", "打开本地 .ugnx 参数化部件存档 (Ctrl+O)", "Ctrl+O",
+        v.push_back(makeCmd("UG_FILE_OPEN", "打开", "Open Document", "打开本地 .rgcad / .ugnx 参数化工程存档 (Ctrl+O)", "Ctrl+O",
             CadIconId::FileOpen, true, "文件", "File", "文档", "Document",
             {"open", "打开", "load", "ugnx", "dk"}, {W::Gateway, W::Modeling}));
-        v.push_back(makeCmd("UG_FILE_SAVE", "保存工程", "Save Workspace", "保存完整特征历史、表达式、草图与 PMI 到 .ugnx (Ctrl+S)", "Ctrl+S",
+        v.push_back(makeCmd("UG_FILE_SAVE", "保存工程", "Save Workspace", "保存完整特征历史、表达式、草图与 PMI 到 .rgcad (Ctrl+S)", "Ctrl+S",
             CadIconId::FileSave, true, "文件", "File", "文档", "Document",
             {"save", "保存", "ugnx", "bc"}, {W::Gateway, W::Modeling}));
         v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "",
@@ -2308,7 +2299,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_EDIT_REDO", "重做", "Redo", "恢复已撤销的建模操作 (Ctrl+Y)", "Ctrl+Y",
             CadIconId::Redo, false, "文件", "File", "编辑", "Edit",
             {"redo", "重做", "恢复"}, allWbs));
-        v.push_back(makeCmd("UG_UI_THEME_TOGGLE", "切换主题", "Toggle Theme", "在 NX Horizon 浅色工业银蓝与深色工作室主题间切换", "",
+        v.push_back(makeCmd("UG_UI_THEME_TOGGLE", "切换主题", "Toggle Theme", "在 Horizon 浅色工业银蓝与深色工作室主题间切换", "",
             CadIconId::ThemeSwitch, false, "视图", "View", "界面", "Interface",
             {"theme", "dark", "light", "主题", "深色", "浅色"}, allWbs));
 
@@ -2630,7 +2621,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
             {"flat pattern", "dxf", "展平图样", "钣金展开", "激光下料"}, {W::SheetMetal}));
 
         // --- 8. Assemblies & GB/ISO Standard Reuse Library (UG_ASSY_* / UG_REUSE_*) ---
-        v.push_back(makeCmd("UG_ASSY_ADD_COMPONENT", "添加组件", "Add Component", "将当前部件或外部 .ugnx/.step 零件实例化装入装配体", "",
+        v.push_back(makeCmd("UG_ASSY_ADD_COMPONENT", "添加组件", "Add Component", "将当前部件或外部 .rgcad/.ugnx/.step 零件实例化装入装配体", "",
             CadIconId::AssyAddComp, true, "装配", "Assemblies", "组件", "Components",
             {"add component", "添加组件", "装入零件"}, {W::Assemblies}));
         v.push_back(makeCmd("UG_ASSY_MOVE_COMPONENT", "移动组件", "Move Component", "调整选定装配组件的六自由度空间位姿", "",
@@ -2675,7 +2666,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_TOOLS_MATERIAL", "指派材料", "Assign Material", "从内置金属/工程塑料材料库指派密度、弹性模量与屈服强度并计算质量属性", "",
             CadIconId::MaterialAssign, true, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"material", "density", "mass", "指派材料", "材质", "密度"}, all3D));
-        v.push_back(makeCmd("UG_TOOLS_LAYERS", "图层设置", "Layer Settings", "管理 NX 1~256 图层可见性、可选性与分类分配 (Ctrl+L)", "Ctrl+L",
+        v.push_back(makeCmd("UG_TOOLS_LAYERS", "图层设置", "Layer Settings", "管理 1~256 图层可见性、可选性与分类分配 (Ctrl+L)", "Ctrl+L",
             CadIconId::Layers, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"layer", "图层", "图层设置", "隐藏"}, all3D));
         v.push_back(makeCmd("UG_TOOLS_JOURNAL_RECORD", "录制/回放日志", "Journal Macro", "导出或回放 JSON 自动化建模事务脚本 (Journal)", "Alt+F8",
@@ -2721,7 +2712,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_VIEW_SECTION_TOGGLE", "动态截面", "Dynamic Section", "开启或关闭 GLSL 实时剖切平面裁剪透视腔体内部结构 (Ctrl+H)", "Ctrl+H",
             CadIconId::ViewSection, true, "视图", "View", "显示样式", "Display Style",
             {"section", "clip", "动态截面", "剖切"}, all3D));
-        v.push_back(makeCmd("UG_VIEW_SHADED_EDGES", "带边着色", "Shaded with Edges", "切换为标准 NX 工作室金属光照带锐边着色显示模式", "",
+        v.push_back(makeCmd("UG_VIEW_SHADED_EDGES", "带边着色", "Shaded with Edges", "切换为标准工作室金属光照带锐边着色显示模式", "",
             CadIconId::ViewShadedEdges, false, "视图", "View", "显示样式", "Display Style",
             {"shaded", "edges", "带边着色"}, all3D));
         v.push_back(makeCmd("UG_VIEW_WIREFRAME", "静态线框", "Static Wireframe", "切换为纯 B-Rep 拓扑边界线框透视显示模式", "",
@@ -2875,7 +2866,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_ASSY_MAKE_WORK_PART", "设为工作部件 / 返回总成", "Make Work Part / Return", "原位编辑所选零件，再次执行返回总成", "",
             CadIconId::AssyWorkPart, false, "装配", "Assemblies", "组件设计", "Component Design",
             {}, {W::Assemblies, W::Modeling}));
-        v.push_back(makeCmd("UG_ASSY_RETURN_PARENT", "返回总成装配", "Return to Assembly", "结束原位编辑并更新 WAVE 几何链接", "",
+        v.push_back(makeCmd("UG_ASSY_RETURN_PARENT", "返回总成装配", "Return to Assembly", "结束原位编辑并更新关联几何链接", "",
             CadIconId::AppAssembly, false, "装配", "Assemblies", "组件设计", "Component Design",
             {}, {W::Assemblies, W::Modeling}));
         v.push_back(makeCmd("UG_ASSY_NEW_SUBASSEMBLY", "新建子装配", "Create Sub-Assembly", "在装配层级中新建组件分组", "",
@@ -2890,7 +2881,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_ASSY_REPLACE_COMPONENT", "替换组件", "Replace Component", "替换实例的零件并保留现有装配配合", "",
             CadIconId::AssyAddComp, false, "装配", "Assemblies", "组件设计", "Component Design",
             {}, {W::Assemblies}));
-        v.push_back(makeCmd("UG_ASSY_WAVE_LINKER", "WAVE 几何链接器", "WAVE Geometry Linker", "关联源组件几何到目标零件", "",
+        v.push_back(makeCmd("UG_ASSY_WAVE_LINKER", "关联几何链接器", "Inter-part Geometry Linker", "关联源组件几何到目标零件", "",
             CadIconId::CurveComposite, false, "装配", "Assemblies", "组件设计", "Component Design",
             {}, {W::Assemblies}));
         v.push_back(makeCmd("UG_ASSY_CUT", "装配切除", "Assembly Cut", "用同一孔或型腔切除所选组件", "",
@@ -2998,7 +2989,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         classic("UG_VIEW_PROJECTION", "透视/平行正交投影切换", "Toggle Projection", "", CadIconId::ViewFit);
         classic("UG_VIEW_HIGH_QUALITY_IMAGE", "导出高清渲染图", "Export High Resolution Image", "Ctrl+Shift+H", CadIconId::ExportPdf);
         classic("UG_WINDOW_NEXT_TAB", "下一个文档标签页", "Next Document", "Ctrl+Tab", CadIconId::AppGateway);
-        classic("UG_HELP_SHORTCUTS", "NX 鼠标手势与快捷键速查", "Mouse and Keyboard Reference", "F1", CadIconId::InfoWindow);
+        classic("UG_HELP_SHORTCUTS", "鼠标手势与快捷键速查", "Mouse and Keyboard Reference", "F1", CadIconId::InfoWindow);
         classic("UG_REUSE_CSINK_SCREW", "沉头螺钉", "Countersunk Screw", "", CadIconId::ReuseBolt);
         classic("UG_REUSE_FLAT_WASHER", "平垫圈", "Flat Washer", "", CadIconId::ReuseNut);
         classic("UG_REUSE_SPRING_WASHER", "弹簧垫圈", "Spring Washer", "", CadIconId::ReuseNut);

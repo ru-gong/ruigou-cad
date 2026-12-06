@@ -1,3 +1,4 @@
+#include "ugnx/ui/brand_art.h"
 #include "ugnx/ui/viewport_3d.h"
 
 #include "ugnx/ui/block_ui_panel.h"
@@ -4079,6 +4080,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         }
         painter.restore();
     }
+    if (!capturingImage_ && width() >= 480 && height() >= 320) drawBrandWatermark(painter);
     drawCursorBadge(painter, snapLabel);
     if (!capturingImage_) drawMeasurementAndImportControls(painter);
 }
@@ -8015,10 +8017,7 @@ void Viewport3D::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (event->key() == Qt::Key_H && mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
-        const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出高分辨率图像"), {},
-                                                          QStringLiteral("PNG (*.png)"));
-        if (!path.isEmpty() && !captureHighResImage().save(path, "PNG"))
-            emit statusPromptRequested(QStringLiteral("无法保存视口图像"));
+        emit radialCommandTriggered(QStringLiteral("UG_VIEW_HIGH_QUALITY_IMAGE"));
         return;
     }
     if (event->key() == Qt::Key_Delete) {
@@ -8250,6 +8249,20 @@ bool Viewport3D::canShowCursorBadge() const {
 void Viewport3D::armCursorBadge() {
     if (!cursorBadgeReady_ && !cursorBadgeTimer_.isActive() && canShowCursorBadge() &&
         (hoverHit_ || !cursorPrompt_.isEmpty())) cursorBadgeTimer_.start();
+}
+
+void Viewport3D::drawBrandWatermark(QPainter& p) {
+    p.save();
+    const bool dark = themeMode_ == ThemeMode::HorizonDark;
+    const QColor ink = dark ? QColor(226,232,240,77) : QColor(46,64,84,87);
+    const QString text = QStringLiteral("汝工三维 · RuGong");
+    p.setFont(ds::uiFont(8, QFont::DemiBold));
+    const qreal x = width() - 14 - QFontMetricsF(p.font()).horizontalAdvance(text);
+    const qreal y = height() - 24;
+    BrandArt::paintEmblem(p, {x - 19, y, 14, 14}, BrandArt::Style::Mono, dark, ink);
+    p.setPen(ink);
+    p.drawText(QRectF(x, y - 2, width() - x, 18), Qt::AlignVCenter | Qt::AlignLeft, text);
+    p.restore();
 }
 
 void Viewport3D::drawCursorBadge(QPainter& painter, const QRectF& snapLabel) {
