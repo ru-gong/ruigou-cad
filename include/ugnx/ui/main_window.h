@@ -39,6 +39,9 @@ public:
     [[nodiscard]] AppWorkbench currentWorkbench() const noexcept { return currentWorkbench_; }
 
     void executeCommand(const QString& commandId);
+    [[nodiscard]] bool executeCommandHandled(const QString& commandId);
+    void setInteractivePromptsSuppressed(bool suppress) noexcept { suppressPromptsForTests_ = suppress; }
+    [[nodiscard]] bool interactivePromptsSuppressed() const noexcept { return suppressPromptsForTests_; }
     void refreshAllNavigatorsAndViewport(bool fitCamera = false);
 
     // Rich Showcase Builders for instant verification & user exploration
@@ -67,11 +70,17 @@ private:
 
     void openBlockUiForCommand(const QString& commandId, SafeTag editFeatureTag = kNullTag);
     Result<BrepBody> evaluateCurrentBlockUiPreview(FeatureRecord* outRecord = nullptr);
+    void updateMeasurePanelAndOverlay();
+    void openLayerManagerDialog();
+    void openJournalMacroDialog();
+    void openStandardPartConfiguratorDialog(const QString& initialCmdId);
 
     ThemeMode themeMode_ = ThemeMode::HorizonLight;
     UiLanguage language_ = UiLanguage::ZhCN;
     AppWorkbench currentWorkbench_ = AppWorkbench::Modeling;
     AppWorkbench previous3DWorkbench_ = AppWorkbench::Modeling;
+    bool suppressPromptsForTests_ = false;
+    Vec3 activeVectorDir_{0.0, 0.0, 1.0};
 
     std::shared_ptr<PartDocument> partDoc_;
     std::unique_ptr<AssemblyDocument> assyDoc_;

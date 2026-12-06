@@ -44,6 +44,16 @@ struct Ray3D {
     Vec3 direction; // unit vector
 };
 
+enum class PointSnapMode {
+    AutoInfer,
+    Endpoint,
+    Midpoint,
+    ArcCenter,
+    Quadrant,
+    FacePoint,
+    Intersection,
+};
+
 struct PickHit {
     SafeTag objectTag = kNullTag;
     SubshapeKind kind = SubshapeKind::Face;
@@ -53,6 +63,7 @@ struct PickHit {
     Vec3 hitPoint{0.0, 0.0, 0.0};
     Vec3 hitNormal{0.0, 0.0, 1.0};
     std::string displayLabel; // For Quick Pick list, e.g. "拉伸(2) - 圆柱面 #4"
+    SafeTag componentInstanceTag = kNullTag;
 };
 
 class Tessellator {
@@ -70,6 +81,34 @@ public:
         bool allowFaces = true,
         bool allowEdges = true,
         bool allowVertices = true);
+
+    // Transformed picking for Assembly components & moved bodies
+    static std::vector<PickHit> pickBodyTransformed(
+        SafeTag objectTag,
+        SafeTag componentInstanceTag,
+        const std::string& objectName,
+        const BrepBody& body,
+        const RenderMesh& mesh,
+        const RigidTransform& worldXf,
+        const Ray3D& worldRay,
+        double worldPickRadiusMm,
+        bool allowFaces = true,
+        bool allowEdges = true,
+        bool allowVertices = true);
+
+    // Exact 3D Point Constructor / Snap resolver on a picked entity
+    static Vec3 snapPointOnHit(
+        const BrepBody& body,
+        const PickHit& hit,
+        PointSnapMode snapMode,
+        const RigidTransform& worldXf = RigidTransform::identity(),
+        std::string* snapBadgeOut = nullptr);
+
+    // True B-Rep Boolean Planar Section Cap Mesh + Section Contour Edges for Dynamic Sectioning!
+    static RenderMesh computeSectionCapMesh(
+        const BrepBody& body,
+        const CoordinateSystem& clipPlane,
+        const RigidTransform& worldXf = RigidTransform::identity());
 };
 
 } // namespace ugnx

@@ -17,7 +17,7 @@ int main(int argc, char* argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName("UG NX Studio");
-    app.setApplicationVersion("2.0.0");
+    app.setApplicationVersion("3.0.0");
     app.setOrganizationName("IndustrialCAD");
 
     QString captureDir;
@@ -29,13 +29,14 @@ int main(int argc, char* argv[]) {
     }
 
     ugnx::ui::MainWindow win;
+    win.resize(1600, 960);
     win.show();
 
     if (!captureDir.isEmpty()) {
         QDir().mkpath(captureDir);
-        QTimer::singleShot(350, &win, [&win, &app, captureDir]() {
+        QTimer::singleShot(450, &win, [&win, &app, captureDir]() {
             auto pumpAndGrab = [&](const QString& filename) {
-                for (int k = 0; k < 6; ++k) {
+                for (int k = 0; k < 8; ++k) {
                     app.processEvents();
                 }
                 if (win.viewport3D() && win.viewport3D()->isVisible()) {
@@ -49,17 +50,46 @@ int main(int argc, char* argv[]) {
                 shot.save(QDir(captureDir).filePath(filename), "PNG");
             };
 
-            // 1. Gateway Welcome Portal
-            win.switchWorkbench(ugnx::ui::AppWorkbench::Gateway);
-            pumpAndGrab("01_gateway_portal.png");
-
-            // 2. Parametric Solid Modeling + Left-Docked Block UI + 3D Manipulator + Live Preview
+            // 1. Batch 1: Dual-Slot 3D Measurement (Slot 1 Orange + Slot 2 Cyan Hole-to-Hole Center Distance + 3D Callout + Multi-Body Tree)
             win.executeCommand("UG_DEMO_GEARBOX");
-            win.executeCommand("UG_MODELING_EXTRUDED_FEATURE");
-            pumpAndGrab("02_modeling_blockui_preview.png");
+            win.executeCommand("UG_ANALYZE_MEASURE");
+            if (const auto* bodyObj = win.partDoc().primarySolidBody()) {
+                std::vector<int> mountHoleCylFaces;
+                for (int i = 1; i <= bodyObj->brep.faceCount(); ++i) {
+                    const auto fi = bodyObj->brep.inspectFace(i);
+                    if (fi.kind == ugnx::AnalyticSurfaceKind::Cylinder && fi.radius < 6.0) {
+                        mountHoleCylFaces.push_back(i);
+                    }
+                }
+                if (mountHoleCylFaces.size() >= 2) {
+                    ugnx::TopoRef r1 = bodyObj->brep.makeFaceRef(mountHoleCylFaces[0]);
+                    r1.sceneBodyTag = bodyObj->bodyTag;
+                    ugnx::TopoRef r2 = bodyObj->brep.makeFaceRef(mountHoleCylFaces.back());
+                    r2.sceneBodyTag = bodyObj->bodyTag;
+                    if (auto* c1 = win.blockUiPanel()->activeCollector()) {
+                        c1->addOrToggleRef(r1); // Auto-advances active collector to Slot 2!
+                    }
+                    if (auto* c2 = win.blockUiPanel()->activeCollector()) {
+                        c2->addOrToggleRef(r2);
+                    }
+                }
+            }
+            pumpAndGrab("v3_01_dual_measure_3d.png");
             win.blockUiPanel()->cancelRequested();
 
-            // 3. Interactive In-Viewport 2D Sketch Task Environment
+            // 2. Batch 1: True Solid Dynamic Section Cap + 45° Hatch + Non-Modal Section Panel
+            win.executeCommand("UG_VIEW_SECTION_TOGGLE");
+            pumpAndGrab("v3_02_solid_section_cap.png");
+            win.blockUiPanel()->cancelRequested();
+            win.viewport3D()->setDynamicSectionEnabled(false);
+
+            // 3. Batch 2 & 3: GB/ISO Thread & Counterbore Hole Standards Lookup + Dynamic 3D Face Manipulator
+            win.executeCommand("UG_MODELING_HOLE_FEATURE");
+            win.blockUiPanel()->setEnumIndex("stdSpecIdx", 8); // M8 GB/T 70 Counterbore auto-lookup
+            pumpAndGrab("v3_03_gb_hole_standards_panel.png");
+            win.blockUiPanel()->cancelRequested();
+
+            // 4. Batch 2: Interactive 2D Sketch Task + Non-Modal Geometric Constraints Panel
             win.executeCommand("UG_SKETCH_CREATE");
             if (auto* sk = win.viewport3D()->activeSketch()) {
                 const auto rectLines = sk->addCenterRectangle({0.0, 0.0}, 110.0, 74.0, true);
@@ -85,35 +115,24 @@ int main(int argc, char* argv[]) {
                 ugnx::SketchDimension dimD;
                 dimD.kind = ugnx::SketchDimensionKind::Diameter;
                 dimD.entityA = c1; dimD.entityAIsPoint = false;
-                dimD.value = 11.0; dimD.labelOffsetUV = {-52.0, 36.0};
+                dimD.value = 11.0; dimD.labelOffsetUV = {-38.0, 38.0};
                 sk->addDimension(dimD);
                 win.viewport3D()->reSolveActiveSketch();
             }
-            pumpAndGrab("03_sketch_task_canvas.png");
+            win.executeCommand("UG_SKETCH_CONSTRAINT");
+            pumpAndGrab("v3_04_sketch_constraints_panel.png");
+            win.blockUiPanel()->cancelRequested();
             win.executeCommand("UG_SKETCH_FINISH");
 
-            // 4. Shape Studio Freeform Surface + Zebra Stripes Reflection Analysis
-            win.switchWorkbench(ugnx::ui::AppWorkbench::ShapeStudio);
-            win.executeCommand("UG_SURF_THROUGH_CURVES");
-            win.executeCommand("UG_ANALYZE_ZEBRA");
-            pumpAndGrab("04_surface_zebra_studio.png");
-            win.executeCommand("UG_ANALYZE_ZEBRA");
-
-            // 5. Sheet Metal 3D Formed Enclosure (Tab + 4 Flanges + Safety Hems + Cutouts + Bead)
-            win.executeCommand("UG_DEMO_SHEETMETAL");
-            pumpAndGrab("05_sheet_metal_formed.png");
-
-            // 6. Sheet Metal 1:1 Unfolded Laser-Cut Flat Pattern
-            win.executeCommand("UG_SMD_FLAT_PATTERN");
-            pumpAndGrab("06_sheet_metal_flat_pattern.png");
-
-            // 7. Multi-Component Assembly + Standard Gear/Bearing/GB5783 Hex Bolts + Exploded View
+            // 5. Batch 3: Interactive 3D Assembly + Explosion Trace Lines + 2-Slot Concentric Mate Panel
             win.executeCommand("UG_DEMO_ASSEMBLY");
-            pumpAndGrab("07_assembly_exploded_fasteners.png");
+            win.executeCommand("UG_ASSY_MATE_CONCENTRIC");
+            pumpAndGrab("v3_05_assembly_explosion_traces_mate.png");
+            win.blockUiPanel()->cancelRequested();
 
-            // 8. GB/T 14689 A3 National Standard Engineering Drawing (3-View + Section A-A + Iso + GD&T + BOM)
+            // 6. Batch 4: Construction-Grade GB/T A3 Drawing (Cutting Line A-A + Aluminum Hatch + ISO 286 H7 + GB131 Roughness + BOM)
             win.executeCommand("UG_DEMO_DRAWING");
-            pumpAndGrab("08_drafting_gb_a3_section_bom.png");
+            pumpAndGrab("v3_06_gbt_drafting_iso286_section.png");
 
             app.quit();
         });

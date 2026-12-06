@@ -52,6 +52,14 @@ struct TopoRef {
     Vec3 direction{0.0, 0.0, 1.0}; // Face normal, cylinder axis, or edge chord tangent
     double characteristicSize = 0.0; // Face area, edge length, or radius
     double radius = 0.0;
+
+    // Extended v3.0 Multi-Body / Assembly / Exact-Pick & TNaming Scale-Invariant Signatures
+    SafeTag sceneBodyTag = kNullTag;
+    SafeTag componentInstanceTag = kNullTag;
+    Vec3 exactPickPoint{0.0, 0.0, 0.0};
+    bool hasExactPickPoint = false;
+    Vec3 normalizedBBoxUVW{0.5, 0.5, 0.5}; // [0..1] relative to parent body bbox (survives 3x-5x scale changes!)
+    int adjacentCount = 0;                 // Boundary edge count (Face) or adjacent face count (Edge)
 };
 
 struct FaceInspectionInfo {

@@ -100,17 +100,19 @@ if ($RunTests) {
 if ($PackageRelease) {
     Stop-Process -Name ug_nx_studio, ug_nx_cli -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
-    $pkgDir = Join-Path $outRoot 'UG-NX-Studio-v2.0'
-    New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+    foreach ($dirName in @('UG-NX-Studio-v2.0', 'UG-NX-Studio-v3.0')) {
+        $pkgDir = Join-Path $outRoot $dirName
+        New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+        Copy-Item (Join-Path $buildDir 'ug_nx_studio.exe') -Destination $pkgDir -Force
+        Copy-Item (Join-Path $buildDir 'ug_nx_cli.exe') -Destination $pkgDir -Force
+        Stage-RuntimeDlls -TargetDir $pkgDir
+        & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $pkgDir 'ug_nx_studio.exe') | Out-Null
+    }
 
-    Copy-Item (Join-Path $buildDir 'ug_nx_studio.exe') -Destination $pkgDir -Force
-    Copy-Item (Join-Path $buildDir 'ug_nx_cli.exe') -Destination $pkgDir -Force
-    Stage-RuntimeDlls -TargetDir $pkgDir
-    & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $pkgDir 'ug_nx_studio.exe') | Out-Null
-
+    $pkgV3 = Join-Path $outRoot 'UG-NX-Studio-v3.0'
     $zipPath = Join-Path $outRoot 'UG-NX-Studio-Windows-x64-Standalone.zip'
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-    & tar.exe -a -cf $zipPath -C $pkgDir .
+    & tar.exe -a -cf $zipPath -C $pkgV3 .
     $sizeMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-    Write-Host "=== Packaged Standalone Release: $zipPath ($sizeMB MB) ==="
+    Write-Host "=== Packaged Standalone Release v3.0: $zipPath ($sizeMB MB) ==="
 }

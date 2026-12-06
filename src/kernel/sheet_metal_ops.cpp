@@ -1069,4 +1069,153 @@ Result<FlatPatternResult> SheetMetalOps::generateFlatPattern(const SheetMetalPar
     }
 }
 
+Vec2 SheetMetalOps::projectWorldPickToSheetUV(const SheetMetalPartModel& model, const Vec3& worldPt) {
+    const Vec3 d = worldPt - model.basePlane.origin;
+    const Vec3 ux = model.basePlane.xAxis.normalized();
+    const Vec3 uy = model.basePlane.yAxis.normalized();
+    return {d.dot(ux), d.dot(uy)};
+}
+
+Result<int> SheetMetalOps::addFlangeOnPickedEdge(
+    SheetMetalPartModel& model,
+    const BrepBody& currentBody,
+    int pickedEdgeIndex,
+    double lengthMm,
+    double bendAngleDeg,
+    double widthRatio,
+    FlangeInsetMode inset,
+    bool addHem,
+    double hemLengthMm) {
+    const std::vector<Vec2> ccwTab = ensureCCWPolygon(model.baseTabPolygonUV);
+    if (ccwTab.size() < 3) {
+        return Result<int>::failure(
+            ErrorCode::InvalidInput,
+            "Sheet metal base tab polygon requires at least 3 distinct vertices");
+    }
+    if (currentBody.isNull() || pickedEdgeIndex < 1 || pickedEdgeIndex > currentBody.edgeCount()) {
+        return Result<int>::failure(ErrorCode::InvalidInput, "Picked 3D edge index is out of range");
+    }
+
+    const EdgeInspectionInfo ei = currentBody.inspectEdge(pickedEdgeIndex);
+    if (ei.closed || (ei.kind != AnalyticCurveKind::Line && (ei.endPt - ei.startPt).length() < 1e-3)) {
+        return Result<int>::failure(
+            ErrorCode::InvalidInput,
+            "Sheet metal flange requires a straight linear 3D edge");
+    }
+
+    const Vec2 uvStart = projectWorldPickToSheetUV(model, ei.startPt);
+    const Vec2 uvEnd = projectWorldPickToSheetUV(model, ei.endPt);
+    const Vec2 uvMid = projectWorldPickToSheetUV(model, ei.midPt);
+    const double projLen = (uvEnd - uvStart).length();
+    const Vec2 tabCenter = polygonCentroid2D(ccwTab);
+    const double T = std::max(0.1, model.prefs.thicknessMm);
+    const std::size_t n = ccwTab.size();
+
+    auto pointToSegDist2D = [](const Vec2& p, const Vec2& a, const Vec2& b) noexcept -> double {
+        const Vec2 ab = b - a;
+        const double lenSq = ab.lengthSq();
+        if (lenSq <= 1e-12) {
+            return (p - a).length();
+        }
+        const double t = std::clamp((p - a).dot(ab) / lenSq, 0.0, 1.0);
+        return (p - (a + ab * t)).length();
+    };
+
+    auto segAlreadyHasFlange = [&](const Vec2& segA, const Vec2& segB) noexcept -> bool {
+        const Vec2 segMid = (segA + segB) * 0.5;
+        for (const auto& existing : model.flanges) {
+            const Vec2 exMid = (existing.edgeStartUV + existing.edgeEndUV) * 0.5;
+            if ((exMid - segMid).length() < std::max(1.0, T)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    Vec2 chosenA = uvStart;
+    Vec2 chosenB = uvEnd;
+    int matchedSegIndex = -1;
+
+    if (projLen <= 1e-2) {
+        // Picked a vertical thickness edge along Z: map to nearest base-tab outer edge
+        double bestScore = 1e30;
+        for (std::size_t i = 0; i < n; ++i) {
+            const Vec2& segA = ccwTab[i];
+            const Vec2& segB = ccwTab[(i + 1) % n];
+            const double dist = pointToSegDist2D(uvMid, segA, segB);
+            const double occupiedPenalty = segAlreadyHasFlange(segA, segB) ? 5.0 : 0.0;
+            const double score = dist + occupiedPenalty;
+            if (score < bestScore) {
+                bestScore = score;
+                matchedSegIndex = static_cast<int>(i);
+            }
+        }
+        if (matchedSegIndex < 0) {
+            return Result<int>::failure(ErrorCode::InvalidInput, "Could not resolve picked thickness edge to base tab");
+        }
+        chosenA = ccwTab[static_cast<std::size_t>(matchedSegIndex)];
+        chosenB = ccwTab[(static_cast<std::size_t>(matchedSegIndex) + 1) % n];
+    } else {
+        // Horizontal or sloped straight edge projected into basePlane UV
+        const Vec2 projDir = (uvEnd - uvStart) / projLen;
+        double bestDist = std::max(1.5 * T, 1.5);
+        double bestSegLen = 0.0;
+
+        for (std::size_t i = 0; i < n; ++i) {
+            const Vec2& segA = ccwTab[i];
+            const Vec2& segB = ccwTab[(i + 1) % n];
+            const double segLen = (segB - segA).length();
+            if (segLen <= 1e-4) {
+                continue;
+            }
+            const Vec2 segDir = (segB - segA) / segLen;
+            if (std::abs(segDir.dot(projDir)) < 0.985) {
+                continue;
+            }
+            const double dMid = pointToSegDist2D(uvMid, segA, segB);
+            if (dMid <= bestDist) {
+                bestDist = dMid;
+                matchedSegIndex = static_cast<int>(i);
+                bestSegLen = segLen;
+            }
+        }
+
+        if (matchedSegIndex >= 0 && projLen >= 0.80 * bestSegLen) {
+            chosenA = ccwTab[static_cast<std::size_t>(matchedSegIndex)];
+            chosenB = ccwTab[(static_cast<std::size_t>(matchedSegIndex) + 1) % n];
+        } else {
+            // Directly use projected 3D edge segment UV oriented outward from polygon centroid
+            chosenA = uvStart;
+            chosenB = uvEnd;
+        }
+    }
+
+    // Ensure (chosenA -> chosenB) has right-hand normal {dir.y, -dir.x} pointing outward from tabCenter
+    const double finalLen = (chosenB - chosenA).length();
+    if (finalLen <= 1e-4) {
+        return Result<int>::failure(ErrorCode::DegenerateGeometry, "Projected flange edge has near-zero length");
+    }
+    const Vec2 dir = (chosenB - chosenA) / finalLen;
+    const Vec2 outN{dir.y, -dir.x};
+    const Vec2 mid = (chosenA + chosenB) * 0.5;
+    if ((mid - tabCenter).dot(outN) < 0.0) {
+        std::swap(chosenA, chosenB);
+    }
+
+    FlangeSpec spec;
+    spec.id = "flange_" + std::to_string(model.flanges.size() + 1);
+    spec.edgeSideIndex = (matchedSegIndex >= 0) ? matchedSegIndex : static_cast<int>(model.flanges.size());
+    spec.edgeStartUV = chosenA;
+    spec.edgeEndUV = chosenB;
+    spec.lengthMm = std::max(0.5, lengthMm);
+    spec.bendAngleDeg = bendAngleDeg;
+    spec.widthRatio = std::clamp(widthRatio, 0.05, 1.0);
+    spec.inset = inset;
+    spec.hasHem = addHem;
+    spec.hemLengthMm = std::max(0.5, hemLengthMm);
+
+    model.flanges.push_back(std::move(spec));
+    return Result<int>::success(static_cast<int>(model.flanges.size() - 1));
+}
+
 } // namespace ugnx

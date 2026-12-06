@@ -3,13 +3,18 @@
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepAlgoAPI_Section.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -17,11 +22,14 @@
 #include <GCPnts_QuasiUniformDeflection.hxx>
 #include <GProp_GProps.hxx>
 #include <Geom2d_Curve.hxx>
+#include <GeomAPI_ProjectPointOnCurve.hxx>
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <GeomAbs_CurveType.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom_Curve.hxx>
 #include <Geom_Surface.hxx>
+#include <NCollection_HSequence.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_IndexedMap.hxx>
 #include <NCollection_List.hxx>
@@ -30,19 +38,26 @@
 #include <Poly_Triangle.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Precision.hxx>
+#include <ShapeAnalysis_FreeBounds.hxx>
+#include <ShapeFix_Face.hxx>
 #include <Standard_Failure.hxx>
 #include <TopAbs_Orientation.hxx>
 #include <TopAbs_ShapeEnum.hxx>
+#include <TopAbs_State.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopTools_FormatVersion.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
+#include <gp_Ax2.hxx>
+#include <gp_Ax3.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
@@ -57,6 +72,7 @@
 #include <gp_Vec.hxx>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 #include <queue>
@@ -111,6 +127,47 @@ gp_Trsf toGpTrsf(const RigidTransform& xf) {
         xf.rot[3], xf.rot[4], xf.rot[5], xf.trans.y,
         xf.rot[6], xf.rot[7], xf.rot[8], xf.trans.z);
     return trsf;
+}
+
+bool isRigidIdentity(const RigidTransform& xf) noexcept {
+    constexpr double kTol = 1e-11;
+    return std::abs(xf.rot[0] - 1.0) < kTol && std::abs(xf.rot[1]) < kTol && std::abs(xf.rot[2]) < kTol &&
+           std::abs(xf.rot[3]) < kTol && std::abs(xf.rot[4] - 1.0) < kTol && std::abs(xf.rot[5]) < kTol &&
+           std::abs(xf.rot[6]) < kTol && std::abs(xf.rot[7]) < kTol && std::abs(xf.rot[8] - 1.0) < kTol &&
+           std::abs(xf.trans.x) < kTol && std::abs(xf.trans.y) < kTol && std::abs(xf.trans.z) < kTol;
+}
+
+Vec3 computeNormalizedBBoxUVW(const Vec3& pt, const BoundingBox3D& bbox) noexcept {
+    if (!bbox.valid()) {
+        return {0.5, 0.5, 0.5};
+    }
+    const Vec3 sz = bbox.size();
+    const double sx = std::max(sz.x, 1e-6);
+    const double sy = std::max(sz.y, 1e-6);
+    const double szz = std::max(sz.z, 1e-6);
+    return {
+        std::clamp((pt.x - bbox.minPt.x) / sx, 0.0, 1.0),
+        std::clamp((pt.y - bbox.minPt.y) / sy, 0.0, 1.0),
+        std::clamp((pt.z - bbox.minPt.z) / szz, 0.0, 1.0),
+    };
+}
+
+int countUniqueAncestors(const TopoDS_Shape& subshape, const ShapeAncestorsMap& ancestorMap) {
+    if (subshape.IsNull() || !ancestorMap.Contains(subshape)) {
+        return 0;
+    }
+    const ShapeList& ancestors = ancestorMap.FindFromKey(subshape);
+    std::vector<TopoDS_Shape> unique;
+    for (ShapeList::Iterator it(ancestors); it.More(); it.Next()) {
+        const TopoDS_Shape& cand = it.Value();
+        const bool exists = std::any_of(unique.begin(), unique.end(), [&cand](const TopoDS_Shape& s) {
+            return s.IsSame(cand);
+        });
+        if (!exists) {
+            unique.push_back(cand);
+        }
+    }
+    return static_cast<int>(unique.size());
 }
 
 bool evaluateFaceNormalAtEdgeMid(const TopoDS_Edge& edge, const TopoDS_Face& face, Vec3& outNormal) {
@@ -917,6 +974,8 @@ TopoRef BrepBody::makeFaceRef(int oneBasedFaceIndex, SafeTag ownerFeature) const
                         : info.outwardNormal;
     ref.characteristicSize = info.areaMm2;
     ref.radius = info.radius;
+    ref.normalizedBBoxUVW = computeNormalizedBBoxUVW(info.centroid, boundingBox());
+    ref.adjacentCount = static_cast<int>(faceBoundaryEdges(oneBasedFaceIndex).size());
     return ref;
 }
 
@@ -929,9 +988,24 @@ TopoRef BrepBody::makeEdgeRef(int oneBasedEdgeIndex, SafeTag ownerFeature) const
     const EdgeInspectionInfo info = inspectEdge(oneBasedEdgeIndex);
     ref.curveKind = info.kind;
     ref.centroid = info.midPt;
-    ref.direction = info.midTangent;
+    ref.direction = (info.kind == AnalyticCurveKind::Circle || info.kind == AnalyticCurveKind::Ellipse)
+                        ? info.axisDir
+                        : info.midTangent;
     ref.characteristicSize = info.lengthMm;
     ref.radius = info.radius;
+    ref.normalizedBBoxUVW = computeNormalizedBBoxUVW(info.midPt, boundingBox());
+
+    if (!isNull()) {
+        const TopoDS_Edge& edge = edgeAt(oneBasedEdgeIndex);
+        if (!edge.IsNull()) {
+            try {
+                ShapeAncestorsMap edgeToFaces;
+                TopExp::MapShapesAndAncestors(impl_->shape, TopAbs_EDGE, TopAbs_FACE, edgeToFaces);
+                ref.adjacentCount = countUniqueAncestors(edge, edgeToFaces);
+            } catch (const Standard_Failure&) {
+            }
+        }
+    }
     return ref;
 }
 
@@ -941,6 +1015,19 @@ TopoRef BrepBody::makeVertexRef(int oneBasedVertexIndex, SafeTag ownerFeature) c
     ref.kind = SubshapeKind::Vertex;
     ref.transientIndex = oneBasedVertexIndex;
     ref.centroid = vertexPoint(oneBasedVertexIndex);
+    ref.normalizedBBoxUVW = computeNormalizedBBoxUVW(ref.centroid, boundingBox());
+
+    if (!isNull()) {
+        const TopoDS_Vertex& vtx = vertexAt(oneBasedVertexIndex);
+        if (!vtx.IsNull()) {
+            try {
+                ShapeAncestorsMap vertexToEdges;
+                TopExp::MapShapesAndAncestors(impl_->shape, TopAbs_VERTEX, TopAbs_EDGE, vertexToEdges);
+                ref.adjacentCount = countUniqueAncestors(vtx, vertexToEdges);
+            } catch (const Standard_Failure&) {
+            }
+        }
+    }
     return ref;
 }
 
@@ -950,7 +1037,11 @@ int BrepBody::resolveFaceRef(const TopoRef& ref) const {
         return 0;
     }
 
-    const double diag = std::max(1.0, boundingBox().diagonal());
+    const BoundingBox3D bbox = boundingBox();
+    const double diag = std::max(1.0, bbox.diagonal());
+    const bool hasScaleSig =
+        (ref.adjacentCount > 0) || ((ref.normalizedBBoxUVW - Vec3{0.5, 0.5, 0.5}).lengthSq() > 1e-9);
+
     int bestIdx = 0;
     double bestScore = 1e30;
 
@@ -959,11 +1050,8 @@ int BrepBody::resolveFaceRef(const TopoRef& ref) const {
         double score = 0.0;
 
         if (info.kind != ref.surfKind) {
-            score += 4.0;
+            score += 6.0;
         }
-
-        const double distNorm = (info.centroid - ref.centroid).length() / diag;
-        score += distNorm * 5.0;
 
         const Vec3 candDir = (info.kind == AnalyticSurfaceKind::Cylinder || info.kind == AnalyticSurfaceKind::Cone)
                                  ? info.localFrame.zAxis
@@ -971,14 +1059,32 @@ int BrepBody::resolveFaceRef(const TopoRef& ref) const {
         const double dirDot = (info.kind == AnalyticSurfaceKind::Cylinder || info.kind == AnalyticSurfaceKind::Cone)
                                   ? std::abs(candDir.dot(ref.direction))
                                   : candDir.dot(ref.direction);
-        score += (1.0 - std::clamp(dirDot, -1.0, 1.0)) * 2.5;
+        score += (1.0 - std::clamp(dirDot, -1.0, 1.0)) * 3.5;
 
-        const double maxArea = std::max({info.areaMm2, ref.characteristicSize, 1e-4});
-        score += (std::abs(info.areaMm2 - ref.characteristicSize) / maxArea) * 1.2;
+        const double worldDistNorm = (info.centroid - ref.centroid).length() / diag;
+        if (hasScaleSig && bbox.valid()) {
+            const Vec3 candUVW = computeNormalizedBBoxUVW(info.centroid, bbox);
+            const double uvwDist = (candUVW - ref.normalizedBBoxUVW).length();
+            score += uvwDist * 4.6 + std::min(worldDistNorm, 1.5) * 1.4;
+        } else {
+            score += worldDistNorm * 5.0;
+        }
+
+        if (ref.adjacentCount > 0) {
+            const int candAdj = static_cast<int>(faceBoundaryEdges(i).size());
+            const double adjDiff = static_cast<double>(std::abs(candAdj - ref.adjacentCount)) /
+                                   static_cast<double>(std::max({candAdj, ref.adjacentCount, 1}));
+            score += adjDiff * 0.85;
+        }
+
+        if (ref.characteristicSize > 1e-6 || info.areaMm2 > 1e-6) {
+            const double maxArea = std::max({info.areaMm2, ref.characteristicSize, 1e-4});
+            score += (std::abs(info.areaMm2 - ref.characteristicSize) / maxArea) * 0.45;
+        }
 
         if (ref.radius > 1e-6 || info.radius > 1e-6) {
             const double maxRad = std::max({info.radius, ref.radius, 1e-4});
-            score += (std::abs(info.radius - ref.radius) / maxRad) * 1.5;
+            score += (std::abs(info.radius - ref.radius) / maxRad) * 0.65;
         }
 
         if (i == ref.transientIndex) {
@@ -1000,7 +1106,19 @@ int BrepBody::resolveEdgeRef(const TopoRef& ref) const {
         return 0;
     }
 
-    const double diag = std::max(1.0, boundingBox().diagonal());
+    const BoundingBox3D bbox = boundingBox();
+    const double diag = std::max(1.0, bbox.diagonal());
+    const bool hasScaleSig =
+        (ref.adjacentCount > 0) || ((ref.normalizedBBoxUVW - Vec3{0.5, 0.5, 0.5}).lengthSq() > 1e-9);
+
+    ShapeAncestorsMap edgeToFaces;
+    if (ref.adjacentCount > 0 && !isNull()) {
+        try {
+            TopExp::MapShapesAndAncestors(impl_->shape, TopAbs_EDGE, TopAbs_FACE, edgeToFaces);
+        } catch (const Standard_Failure&) {
+        }
+    }
+
     int bestIdx = 0;
     double bestScore = 1e30;
 
@@ -1009,21 +1127,41 @@ int BrepBody::resolveEdgeRef(const TopoRef& ref) const {
         double score = 0.0;
 
         if (info.kind != ref.curveKind) {
-            score += 3.5;
+            score += 5.0;
         }
 
-        const double distNorm = (info.midPt - ref.centroid).length() / diag;
-        score += distNorm * 6.0;
+        const Vec3 candDir = (info.kind == AnalyticCurveKind::Circle || info.kind == AnalyticCurveKind::Ellipse)
+                                 ? info.axisDir
+                                 : info.midTangent;
+        const double dirDot = std::max(
+            std::abs(candDir.dot(ref.direction)),
+            std::abs(info.midTangent.dot(ref.direction)));
+        score += (1.0 - std::clamp(dirDot, 0.0, 1.0)) * 2.4;
 
-        const double tanDot = std::abs(info.midTangent.dot(ref.direction));
-        score += (1.0 - std::clamp(tanDot, 0.0, 1.0)) * 2.0;
+        const double worldDistNorm = (info.midPt - ref.centroid).length() / diag;
+        if (hasScaleSig && bbox.valid()) {
+            const Vec3 candUVW = computeNormalizedBBoxUVW(info.midPt, bbox);
+            const double uvwDist = (candUVW - ref.normalizedBBoxUVW).length();
+            score += uvwDist * 4.8 + std::min(worldDistNorm, 1.5) * 1.5;
+        } else {
+            score += worldDistNorm * 6.0;
+        }
 
-        const double maxLen = std::max({info.lengthMm, ref.characteristicSize, 1e-4});
-        score += (std::abs(info.lengthMm - ref.characteristicSize) / maxLen) * 1.0;
+        if (ref.adjacentCount > 0) {
+            const int candAdj = countUniqueAncestors(edgeAt(i), edgeToFaces);
+            const double adjDiff = static_cast<double>(std::abs(candAdj - ref.adjacentCount)) /
+                                   static_cast<double>(std::max({candAdj, ref.adjacentCount, 1}));
+            score += adjDiff * 0.8;
+        }
+
+        if (ref.characteristicSize > 1e-6 || info.lengthMm > 1e-6) {
+            const double maxLen = std::max({info.lengthMm, ref.characteristicSize, 1e-4});
+            score += (std::abs(info.lengthMm - ref.characteristicSize) / maxLen) * 0.45;
+        }
 
         if (ref.radius > 1e-6 || info.radius > 1e-6) {
             const double maxRad = std::max({info.radius, ref.radius, 1e-4});
-            score += (std::abs(info.radius - ref.radius) / maxRad) * 1.2;
+            score += (std::abs(info.radius - ref.radius) / maxRad) * 0.65;
         }
 
         if (i == ref.transientIndex) {
@@ -1045,16 +1183,48 @@ int BrepBody::resolveVertexRef(const TopoRef& ref) const {
         return 0;
     }
 
+    const BoundingBox3D bbox = boundingBox();
+    const double diag = std::max(1.0, bbox.diagonal());
+    const bool hasScaleSig =
+        (ref.adjacentCount > 0) || ((ref.normalizedBBoxUVW - Vec3{0.5, 0.5, 0.5}).lengthSq() > 1e-9);
+
+    ShapeAncestorsMap vertexToEdges;
+    if (ref.adjacentCount > 0 && !isNull()) {
+        try {
+            TopExp::MapShapesAndAncestors(impl_->shape, TopAbs_VERTEX, TopAbs_EDGE, vertexToEdges);
+        } catch (const Standard_Failure&) {
+        }
+    }
+
     int bestIdx = 1;
-    double bestDistSq = 1e30;
+    double bestScore = 1e30;
 
     for (int i = 1; i <= n; ++i) {
-        double dSq = (vertexPoint(i) - ref.centroid).lengthSq();
-        if (i == ref.transientIndex) {
-            dSq *= 0.999;
+        const Vec3 vp = vertexPoint(i);
+        const double worldDistNorm = (vp - ref.centroid).length() / diag;
+        double score = 0.0;
+
+        if (hasScaleSig && bbox.valid()) {
+            const Vec3 candUVW = computeNormalizedBBoxUVW(vp, bbox);
+            const double uvwDist = (candUVW - ref.normalizedBBoxUVW).length();
+            score += uvwDist * 4.8 + std::min(worldDistNorm, 1.5) * 1.5;
+        } else {
+            score += worldDistNorm * 6.0;
         }
-        if (dSq < bestDistSq) {
-            bestDistSq = dSq;
+
+        if (ref.adjacentCount > 0) {
+            const int candAdj = countUniqueAncestors(vertexAt(i), vertexToEdges);
+            const double adjDiff = static_cast<double>(std::abs(candAdj - ref.adjacentCount)) /
+                                   static_cast<double>(std::max({candAdj, ref.adjacentCount, 1}));
+            score += adjDiff * 0.6;
+        }
+
+        if (i == ref.transientIndex) {
+            score -= 0.015;
+        }
+
+        if (score < bestScore) {
+            bestScore = score;
             bestIdx = i;
         }
     }
@@ -1626,6 +1796,611 @@ std::vector<PickHit> Tessellator::pickBody(
     });
 
     return results;
+}
+
+std::vector<PickHit> Tessellator::pickBodyTransformed(
+    SafeTag objectTag,
+    SafeTag componentInstanceTag,
+    const std::string& objectName,
+    const BrepBody& body,
+    const RenderMesh& mesh,
+    const RigidTransform& worldXf,
+    const Ray3D& worldRay,
+    double worldPickRadiusMm,
+    bool allowFaces,
+    bool allowEdges,
+    bool allowVertices) {
+    const RigidTransform invXf = worldXf.inverse();
+    Ray3D localRay;
+    localRay.origin = invXf.applyPoint(worldRay.origin);
+    localRay.direction = invXf.applyVector(worldRay.direction).normalized();
+
+    RenderMesh fallbackMesh;
+    const RenderMesh* meshToUse = &mesh;
+    if (mesh.empty() && !body.isNull()) {
+        fallbackMesh = tessellate(body);
+        meshToUse = &fallbackMesh;
+    }
+
+    std::vector<PickHit> hits = pickBody(
+        objectTag,
+        objectName,
+        body,
+        *meshToUse,
+        localRay,
+        worldPickRadiusMm,
+        allowFaces,
+        allowEdges,
+        allowVertices);
+
+    const Vec3 wDir = worldRay.direction.normalized();
+    for (PickHit& h : hits) {
+        h.objectTag = objectTag;
+        h.componentInstanceTag = componentInstanceTag;
+        h.hitPoint = worldXf.applyPoint(h.hitPoint);
+        h.hitNormal = worldXf.applyVector(h.hitNormal).normalized();
+        h.distanceAlongRay = std::max(0.0, (h.hitPoint - worldRay.origin).dot(wDir));
+    }
+
+    return hits;
+}
+
+Vec3 Tessellator::snapPointOnHit(
+    const BrepBody& body,
+    const PickHit& hit,
+    PointSnapMode snapMode,
+    const RigidTransform& worldXf,
+    std::string* snapBadgeOut) {
+    auto setBadge = [&](const char* txt) {
+        if (snapBadgeOut) {
+            *snapBadgeOut = txt;
+        }
+    };
+
+    if (body.isNull()) {
+        setBadge(hit.kind == SubshapeKind::Vertex ? "端点" : "面上点");
+        return hit.hitPoint;
+    }
+
+    if (hit.kind == SubshapeKind::Vertex) {
+        setBadge("端点");
+        if (hit.subshapeIndex >= 1 && hit.subshapeIndex <= body.vertexCount()) {
+            return worldXf.applyPoint(body.vertexPoint(hit.subshapeIndex));
+        }
+        return hit.hitPoint;
+    }
+
+    if (hit.kind == SubshapeKind::Edge && hit.subshapeIndex >= 1 && hit.subshapeIndex <= body.edgeCount()) {
+        const EdgeInspectionInfo ei = body.inspectEdge(hit.subshapeIndex);
+        const Vec3 wStart = worldXf.applyPoint(ei.startPt);
+        const Vec3 wEnd = worldXf.applyPoint(ei.endPt);
+        const Vec3 wMid = worldXf.applyPoint(ei.midPt);
+        const Vec3 wCenter = worldXf.applyPoint(ei.centerPt);
+        const bool isCircularOrElliptic =
+            (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse);
+
+        // Compute exact point on 3D curve (projected from hitPoint) and 0/90/180/270 deg quadrant points if circular/elliptic
+        Vec3 exactCurveWorldPt = hit.hitPoint;
+        std::vector<Vec3> wQuadrants;
+        try {
+            const TopoDS_Edge& edge = body.edgeAt(hit.subshapeIndex);
+            if (!edge.IsNull() && !BRep_Tool::Degenerated(edge)) {
+                const Vec3 localHit = worldXf.inverse().applyPoint(hit.hitPoint);
+                double cFirst = 0.0, cLast = 0.0;
+                occ::handle<Geom_Curve> gCurve = BRep_Tool::Curve(edge, cFirst, cLast);
+                if (!gCurve.IsNull()) {
+                    GeomAPI_ProjectPointOnCurve proj(toGpPnt(localHit), gCurve, cFirst, cLast);
+                    if (proj.NbPoints() > 0) {
+                        const Vec3 candWorld = worldXf.applyPoint(toVec3(proj.NearestPoint()));
+                        if ((candWorld - hit.hitPoint).length() < std::max(2.0, ei.lengthMm)) {
+                            exactCurveWorldPt = candWorld;
+                        }
+                    }
+                }
+
+                BRepAdaptor_Curve adaptor(edge);
+                const std::array<double, 4> kQuadAngles{0.0, 0.5 * kPi, kPi, 1.5 * kPi};
+                if (adaptor.GetType() == GeomAbs_Circle) {
+                    const gp_Circ circ = adaptor.Circle();
+                    const Vec3 cLoc = toVec3(circ.Location());
+                    const Vec3 xDir = toVec3(circ.XAxis().Direction());
+                    const Vec3 yDir = toVec3(circ.YAxis().Direction());
+                    const double r = circ.Radius();
+                    for (double qa : kQuadAngles) {
+                        const Vec3 qLocal = cLoc + xDir * (r * std::cos(qa)) + yDir * (r * std::sin(qa));
+                        wQuadrants.push_back(worldXf.applyPoint(qLocal));
+                    }
+                } else if (adaptor.GetType() == GeomAbs_Ellipse) {
+                    const gp_Elips el = adaptor.Ellipse();
+                    const Vec3 cLoc = toVec3(el.Location());
+                    const Vec3 xDir = toVec3(el.XAxis().Direction());
+                    const Vec3 yDir = toVec3(el.YAxis().Direction());
+                    const double rMaj = el.MajorRadius();
+                    const double rMin = el.MinorRadius();
+                    for (double qa : kQuadAngles) {
+                        const Vec3 qLocal = cLoc + xDir * (rMaj * std::cos(qa)) + yDir * (rMin * std::sin(qa));
+                        wQuadrants.push_back(worldXf.applyPoint(qLocal));
+                    }
+                }
+            }
+        } catch (const Standard_Failure&) {
+        }
+
+        auto closestQuadrant = [&]() -> Vec3 {
+            Vec3 best = wQuadrants.front();
+            double bestD = (hit.hitPoint - best).lengthSq();
+            for (std::size_t i = 1; i < wQuadrants.size(); ++i) {
+                const double d = (hit.hitPoint - wQuadrants[i]).lengthSq();
+                if (d < bestD) {
+                    bestD = d;
+                    best = wQuadrants[i];
+                }
+            }
+            return best;
+        };
+
+        switch (snapMode) {
+            case PointSnapMode::Endpoint: {
+                setBadge("端点");
+                return ((hit.hitPoint - wStart).lengthSq() <= (hit.hitPoint - wEnd).lengthSq()) ? wStart : wEnd;
+            }
+            case PointSnapMode::Midpoint: {
+                setBadge("中点");
+                return wMid;
+            }
+            case PointSnapMode::ArcCenter: {
+                if (isCircularOrElliptic) {
+                    setBadge("圆心");
+                    return wCenter;
+                }
+                setBadge("中点");
+                return wMid;
+            }
+            case PointSnapMode::Quadrant: {
+                if (!wQuadrants.empty()) {
+                    setBadge("象限点");
+                    return closestQuadrant();
+                }
+                setBadge("端点");
+                return ((hit.hitPoint - wStart).lengthSq() <= (hit.hitPoint - wEnd).lengthSq()) ? wStart : wEnd;
+            }
+            case PointSnapMode::FacePoint: {
+                setBadge("面上点");
+                return exactCurveWorldPt;
+            }
+            case PointSnapMode::AutoInfer:
+            case PointSnapMode::Intersection: {
+                if (isCircularOrElliptic) {
+                    const double centerTol = std::clamp(ei.radius * 0.45, 1.5, 8.0);
+                    if ((hit.hitPoint - wCenter).length() <= centerTol) {
+                        setBadge("圆心");
+                        return wCenter;
+                    }
+                    if (!ei.closed) {
+                        const double endTol = std::clamp(ei.lengthMm * 0.18, 0.8, 5.0);
+                        const double dS = (hit.hitPoint - wStart).length();
+                        const double dE = (hit.hitPoint - wEnd).length();
+                        if (std::min(dS, dE) <= endTol) {
+                            setBadge("端点");
+                            return (dS <= dE) ? wStart : wEnd;
+                        }
+                        if ((hit.hitPoint - wMid).length() <= endTol) {
+                            setBadge("中点");
+                            return wMid;
+                        }
+                    } else if (!wQuadrants.empty()) {
+                        const Vec3 qPt = closestQuadrant();
+                        const double quadTol = std::clamp(ei.radius * 0.22, 0.8, 4.5);
+                        if ((hit.hitPoint - qPt).length() <= quadTol) {
+                            setBadge("象限点");
+                            return qPt;
+                        }
+                    }
+                } else {
+                    const double tol = std::clamp(ei.lengthMm * 0.18, 0.8, 5.5);
+                    const double dS = (hit.hitPoint - wStart).length();
+                    const double dE = (hit.hitPoint - wEnd).length();
+                    if (std::min(dS, dE) <= tol) {
+                        setBadge("端点");
+                        return (dS <= dE) ? wStart : wEnd;
+                    }
+                    if ((hit.hitPoint - wMid).length() <= tol) {
+                        setBadge("中点");
+                        return wMid;
+                    }
+                }
+                setBadge("面上点");
+                return exactCurveWorldPt;
+            }
+        }
+    }
+
+    if (hit.kind == SubshapeKind::Face && hit.subshapeIndex >= 1 && hit.subshapeIndex <= body.faceCount()) {
+        const FaceInspectionInfo fi = body.inspectFace(hit.subshapeIndex);
+        if (snapMode == PointSnapMode::ArcCenter) {
+            if (fi.kind == AnalyticSurfaceKind::Sphere || fi.kind == AnalyticSurfaceKind::Torus) {
+                setBadge("圆心");
+                return worldXf.applyPoint(fi.localFrame.origin);
+            }
+            if (fi.kind == AnalyticSurfaceKind::Cylinder || fi.kind == AnalyticSurfaceKind::Cone) {
+                const Vec3 localHit = worldXf.inverse().applyPoint(hit.hitPoint);
+                const Vec3 axOrigin = fi.localFrame.origin;
+                const Vec3 axDir = fi.localFrame.zAxis.normalized();
+                const Vec3 projOnAxis = axOrigin + axDir * (localHit - axOrigin).dot(axDir);
+                setBadge("圆心");
+                return worldXf.applyPoint(projOnAxis);
+            }
+        }
+
+        // Refine hitPoint onto exact analytic/B-Rep surface if within tessellation sagitta tolerance
+        Vec3 refinedWorld = hit.hitPoint;
+        try {
+            const Vec3 localHit = worldXf.inverse().applyPoint(hit.hitPoint);
+            if (fi.kind == AnalyticSurfaceKind::Plane) {
+                const Vec3 projLocal = localHit - fi.outwardNormal * (localHit - fi.centroid).dot(fi.outwardNormal);
+                if ((projLocal - localHit).length() < 0.5) {
+                    refinedWorld = worldXf.applyPoint(projLocal);
+                }
+            } else {
+                occ::handle<Geom_Surface> gSurf = BRep_Tool::Surface(body.faceAt(hit.subshapeIndex));
+                if (!gSurf.IsNull()) {
+                    GeomAPI_ProjectPointOnSurf proj(toGpPnt(localHit), gSurf);
+                    if (proj.IsDone() && proj.NbPoints() > 0) {
+                        const Vec3 pLocal = toVec3(proj.NearestPoint());
+                        if ((pLocal - localHit).length() < 0.5) {
+                            refinedWorld = worldXf.applyPoint(pLocal);
+                        }
+                    }
+                }
+            }
+        } catch (const Standard_Failure&) {
+        }
+
+        setBadge("面上点");
+        return refinedWorld;
+    }
+
+    setBadge("面上点");
+    return hit.hitPoint;
+}
+
+RenderMesh Tessellator::computeSectionCapMesh(
+    const BrepBody& body,
+    const CoordinateSystem& clipPlane,
+    const RigidTransform& worldXf) {
+    RenderMesh capMesh;
+    if (body.isNull()) {
+        return capMesh;
+    }
+
+    try {
+        const BrepBody placed = isRigidIdentity(worldXf) ? body : body.transformed(worldXf);
+        if (placed.isNull()) {
+            return capMesh;
+        }
+
+        const BoundingBox3D bbox = placed.boundingBox();
+        if (!bbox.valid()) {
+            return capMesh;
+        }
+
+        const CoordinateSystem planeCs = buildOrthonormalFrame(
+            clipPlane.origin,
+            clipPlane.zAxis,
+            clipPlane.xAxis);
+        const Vec3 n = planeCs.zAxis;
+
+        // Fast AABB straddle check against clipPlane before running OCCT boolean/section
+        double dMin = 1e30;
+        double dMax = -1e30;
+        for (int ix = 0; ix < 2; ++ix) {
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int iz = 0; iz < 2; ++iz) {
+                    const Vec3 corner{
+                        ix ? bbox.maxPt.x : bbox.minPt.x,
+                        iy ? bbox.maxPt.y : bbox.minPt.y,
+                        iz ? bbox.maxPt.z : bbox.minPt.z,
+                    };
+                    const double d = (corner - planeCs.origin).dot(n);
+                    dMin = std::min(dMin, d);
+                    dMax = std::max(dMax, d);
+                }
+            }
+        }
+        if (dMax < -1e-4 || dMin > 1e-4) {
+            return capMesh;
+        }
+
+        const double halfSpan = std::max(200.0, bbox.diagonal() * 3.0);
+        const Vec2 centerUV = planeCs.projectToUV(bbox.center());
+
+        std::vector<TopoDS_Face> capFaces;
+
+        // 1. Primary path for solid bodies: intersect with half-space box along -clipPlane.zAxis (kept side)
+        if (placed.solidCount() > 0) {
+            try {
+                const Vec3 boxCorner = planeCs.toWorld(
+                    {centerUV.x - halfSpan, centerUV.y - halfSpan},
+                    -halfSpan);
+                const gp_Ax2 boxAx(
+                    toGpPnt(boxCorner),
+                    gp_Dir(n.x, n.y, n.z),
+                    gp_Dir(planeCs.xAxis.x, planeCs.xAxis.y, planeCs.xAxis.z));
+                BRepPrimAPI_MakeBox mkHalfBox(boxAx, 2.0 * halfSpan, 2.0 * halfSpan, halfSpan);
+                mkHalfBox.Build();
+
+                if (mkHalfBox.IsDone()) {
+                    ShapeList args, tools;
+                    args.Append(placed.shape());
+                    tools.Append(mkHalfBox.Shape());
+
+                    BRepAlgoAPI_Common commonOp;
+                    commonOp.SetArguments(args);
+                    commonOp.SetTools(tools);
+                    commonOp.SetRunParallel(true);
+                    commonOp.SetNonDestructive(true);
+                    commonOp.SetFuzzyValue(1e-5);
+                    commonOp.Build();
+
+                    if (commonOp.IsDone() && !commonOp.Shape().IsNull()) {
+                        ShapeIndexedMap facesMap;
+                        TopExp::MapShapes(commonOp.Shape(), TopAbs_FACE, facesMap);
+                        for (int i = 1; i <= facesMap.Extent(); ++i) {
+                            const TopoDS_Face& f = TopoDS::Face(facesMap.FindKey(i));
+                            BRepAdaptor_Surface surf(f, false);
+                            if (surf.GetType() != GeomAbs_Plane) {
+                                continue;
+                            }
+                            const Vec3 fn = toVec3(surf.Plane().Axis().Direction());
+                            if (std::abs(fn.dot(n)) < 0.999) {
+                                continue;
+                            }
+                            GProp_GProps sProps;
+                            BRepGProp::SurfaceProperties(f, sProps);
+                            if (sProps.Mass() <= 1e-5) {
+                                continue;
+                            }
+                            const Vec3 fc = toVec3(sProps.CentreOfMass());
+                            if (std::abs((fc - planeCs.origin).dot(n)) <= 1e-2) {
+                                capFaces.push_back(f);
+                            }
+                        }
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        // 2. Fallback path: BRepAlgoAPI_Section wires -> outer/inner hole loop planar face builder
+        if (capFaces.empty()) {
+            try {
+                const gp_Pln secPln(gp_Ax3(
+                    toGpPnt(planeCs.origin),
+                    gp_Dir(n.x, n.y, n.z),
+                    gp_Dir(planeCs.xAxis.x, planeCs.xAxis.y, planeCs.xAxis.z)));
+                BRepBuilderAPI_MakeFace planeMaker(
+                    secPln,
+                    centerUV.x - halfSpan,
+                    centerUV.x + halfSpan,
+                    centerUV.y - halfSpan,
+                    centerUV.y + halfSpan);
+                if (planeMaker.IsDone()) {
+                    BRepAlgoAPI_Section secOp(placed.shape(), planeMaker.Face(), false);
+                    secOp.ComputePCurveOn2(true);
+                    secOp.Approximation(true);
+                    secOp.Build();
+                    if (secOp.IsDone() && !secOp.Shape().IsNull()) {
+                        occ::handle<NCollection_HSequence<TopoDS_Shape>> edges =
+                            new NCollection_HSequence<TopoDS_Shape>();
+                        for (TopExp_Explorer exp(secOp.Shape(), TopAbs_EDGE); exp.More(); exp.Next()) {
+                            const TopoDS_Edge& e = TopoDS::Edge(exp.Current());
+                            if (!e.IsNull() && !BRep_Tool::Degenerated(e)) {
+                                edges->Append(e);
+                            }
+                        }
+                        if (!edges->IsEmpty()) {
+                            occ::handle<NCollection_HSequence<TopoDS_Shape>> wires =
+                                ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, 1e-3, false);
+                            struct WireLoop {
+                                TopoDS_Wire posWire;
+                                TopoDS_Face singleFace;
+                                double area = 0.0;
+                                gp_Pnt samplePt;
+                            };
+                            std::vector<WireLoop> loops;
+                            if (!wires.IsNull()) {
+                                for (int wIdx = 1; wIdx <= wires->Length(); ++wIdx) {
+                                    const TopoDS_Wire w = TopoDS::Wire(wires->Value(wIdx));
+                                    if (w.IsNull() || !BRep_Tool::IsClosed(w)) {
+                                        continue;
+                                    }
+                                    BRepBuilderAPI_MakeFace mf(secPln, w, true);
+                                    if (!mf.IsDone()) continue;
+                                    ShapeFix_Face sff(mf.Face());
+                                    sff.Perform();
+                                    const TopoDS_Face fixedF = sff.Face();
+                                    if (fixedF.IsNull()) continue;
+                                    GProp_GProps pr;
+                                    BRepGProp::SurfaceProperties(fixedF, pr);
+                                    const double area = std::abs(pr.Mass());
+                                    if (area <= 1e-5) continue;
+
+                                    gp_Pnt sample = toGpPnt(planeCs.origin);
+                                    TopExp_Explorer eExp(fixedF, TopAbs_EDGE);
+                                    if (eExp.More()) {
+                                        BRepAdaptor_Curve ec(TopoDS::Edge(eExp.Current()));
+                                        sample = ec.Value(0.5 * (ec.FirstParameter() + ec.LastParameter()));
+                                    }
+                                    TopoDS_Wire outerW = BRepTools::OuterWire(fixedF);
+                                    if (outerW.IsNull()) outerW = w;
+                                    loops.push_back({outerW, fixedF, area, sample});
+                                }
+                            }
+                            std::sort(loops.begin(), loops.end(), [](const WireLoop& a, const WireLoop& b) {
+                                return a.area > b.area;
+                            });
+                            const std::size_t nL = loops.size();
+                            std::vector<int> depth(nL, 0);
+                            std::vector<int> parent(nL, -1);
+                            for (std::size_t j = 0; j < nL; ++j) {
+                                for (std::size_t i = 0; i < j; ++i) {
+                                    BRepClass_FaceClassifier cls(loops[i].singleFace, loops[j].samplePt, 1e-4);
+                                    if (cls.State() == TopAbs_IN) {
+                                        depth[j] += 1;
+                                        parent[j] = static_cast<int>(i);
+                                    }
+                                }
+                            }
+                            for (std::size_t i = 0; i < nL; ++i) {
+                                if (depth[i] % 2 != 0) continue;
+                                BRepBuilderAPI_MakeFace mf(secPln, loops[i].posWire, true);
+                                if (!mf.IsDone()) continue;
+                                for (std::size_t h = i + 1; h < nL; ++h) {
+                                    if (parent[h] == static_cast<int>(i) && depth[h] == depth[i] + 1) {
+                                        mf.Add(TopoDS::Wire(loops[h].posWire.Reversed()));
+                                    }
+                                }
+                                if (mf.IsDone()) {
+                                    ShapeFix_Face fixer(mf.Face());
+                                    fixer.FixWireMode() = 1;
+                                    fixer.FixOrientationMode() = 1;
+                                    fixer.Perform();
+                                    for (TopExp_Explorer fExp(fixer.Result(), TopAbs_FACE); fExp.More(); fExp.Next()) {
+                                        capFaces.push_back(TopoDS::Face(fExp.Current()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const Standard_Failure&) {
+            }
+        }
+
+        if (capFaces.empty()) {
+            return capMesh;
+        }
+
+        TopoDS_Compound capCompound;
+        BRep_Builder builder;
+        builder.MakeCompound(capCompound);
+        for (const TopoDS_Face& cf : capFaces) {
+            builder.Add(capCompound, cf);
+        }
+
+        const BrepBody capBody(capCompound);
+        TessellationOptions opts;
+        opts.linearDeflectionMm = std::clamp(bbox.diagonal() * 0.001, 0.02, 0.12);
+        opts.angularDeflectionRad = 0.15;
+        capMesh = tessellate(capBody, opts);
+
+        // Orient cap vertex normals and triangle winding consistently toward -clipPlane.zAxis (viewer side)
+        const Vec3 viewerNormal = -n;
+        for (MeshVertex& mv : capMesh.vertices) {
+            mv.nx = static_cast<float>(viewerNormal.x);
+            mv.ny = static_cast<float>(viewerNormal.y);
+            mv.nz = static_cast<float>(viewerNormal.z);
+        }
+        for (std::size_t base = 0; base + 2 < capMesh.indices.size(); base += 3) {
+            const MeshVertex& a = capMesh.vertices[capMesh.indices[base]];
+            const MeshVertex& b = capMesh.vertices[capMesh.indices[base + 1]];
+            const MeshVertex& c = capMesh.vertices[capMesh.indices[base + 2]];
+            const Vec3 pA{a.px, a.py, a.pz};
+            const Vec3 pB{b.px, b.py, b.pz};
+            const Vec3 pC{c.px, c.py, c.pz};
+            if ((pB - pA).cross(pC - pA).dot(viewerNormal) < 0.0) {
+                std::swap(capMesh.indices[base + 1], capMesh.indices[base + 2]);
+            }
+        }
+
+        // Mark all boundary contour edges as sharp/boundary and build 2D UV segments for 45-degree hatching
+        std::vector<std::pair<Vec2, Vec2>> boundarySegsUV;
+        double uMin = 1e30, uMax = -1e30, vMin = 1e30, vMax = -1e30;
+
+        for (EdgePolyline& ep : capMesh.edges) {
+            ep.isSharpOrBoundary = true;
+            ep.isSeam = false;
+            for (std::size_t i = 0; i + 1 < ep.points.size(); ++i) {
+                const Vec2 aUV = planeCs.projectToUV(ep.points[i]);
+                const Vec2 bUV = planeCs.projectToUV(ep.points[i + 1]);
+                if ((bUV - aUV).lengthSq() > 1e-12) {
+                    boundarySegsUV.emplace_back(aUV, bUV);
+                    uMin = std::min({uMin, aUV.x, bUV.x});
+                    uMax = std::max({uMax, aUV.x, bUV.x});
+                    vMin = std::min({vMin, aUV.y, bUV.y});
+                    vMax = std::max({vMax, aUV.y, bUV.y});
+                }
+            }
+        }
+
+        // Generate 45-degree planar hatch polylines clipped cleanly against outer & inner hole loops
+        if (!boundarySegsUV.empty() && uMin <= uMax && vMin <= vMax) {
+            constexpr double kInvSqrt2 = 0.7071067811865475244;
+            const Vec2 uHat{kInvSqrt2, kInvSqrt2};   // +45 deg hatch direction
+            const Vec2 vHat{-kInvSqrt2, kInvSqrt2};  // +135 deg scanline normal
+
+            double sMin = 1e30;
+            double sMax = -1e30;
+            for (const auto& [a, b] : boundarySegsUV) {
+                const double sa = vHat.dot(a);
+                const double sb = vHat.dot(b);
+                sMin = std::min({sMin, sa, sb});
+                sMax = std::max({sMax, sa, sb});
+            }
+
+            const double capDiagUV = std::hypot(uMax - uMin, vMax - vMin);
+            const double hatchPitch = std::clamp(capDiagUV / 26.0, 1.5, 8.0);
+            const double firstS = std::ceil(sMin / hatchPitch) * hatchPitch;
+
+            std::vector<double> tIntersections;
+            for (double s = firstS; s <= sMax - 1e-6; s += hatchPitch) {
+                tIntersections.clear();
+                for (const auto& [a, b] : boundarySegsUV) {
+                    const double da = vHat.dot(a) - s;
+                    const double db = vHat.dot(b) - s;
+                    // Half-open scanline rule prevents double-counting shared polygon vertices
+                    if ((da < 0.0 && db >= 0.0) || (db < 0.0 && da >= 0.0)) {
+                        const double denom = da - db;
+                        if (std::abs(denom) > 1e-15) {
+                            const double alpha = da / denom;
+                            const Vec2 hitUV = a + (b - a) * alpha;
+                            tIntersections.push_back(uHat.dot(hitUV));
+                        }
+                    }
+                }
+
+                if (tIntersections.size() < 2) {
+                    continue;
+                }
+                std::sort(tIntersections.begin(), tIntersections.end());
+
+                for (std::size_t k = 0; k + 1 < tIntersections.size(); k += 2) {
+                    const double t0 = tIntersections[k];
+                    const double t1 = tIntersections[k + 1];
+                    if (t1 - t0 <= 1e-2) {
+                        continue;
+                    }
+                    const Vec2 uv0 = vHat * s + uHat * t0;
+                    const Vec2 uv1 = vHat * s + uHat * t1;
+                    EdgePolyline hatchLine;
+                    hatchLine.edgeIndex = 0;
+                    hatchLine.isSharpOrBoundary = false;
+                    hatchLine.isSeam = false;
+                    hatchLine.points = {
+                        planeCs.toWorld(uv0),
+                        planeCs.toWorld(uv1),
+                    };
+                    capMesh.edges.push_back(std::move(hatchLine));
+                }
+            }
+        }
+    } catch (const Standard_Failure&) {
+        return RenderMesh{};
+    } catch (const std::exception&) {
+        return RenderMesh{};
+    }
+
+    return capMesh;
 }
 
 } // namespace ugnx

@@ -4,6 +4,7 @@
 #include "ugnx/core/expression.h"
 #include "ugnx/core/layer_manager.h"
 #include "ugnx/core/material.h"
+#include "ugnx/core/standards_db.h"
 #include "ugnx/core/undo_journal.h"
 #include "ugnx/drafting/drawing_sheet.h"
 #include "ugnx/feature/part_document.h"
@@ -15,6 +16,8 @@
 #include "ugnx/kernel/sync_ops.h"
 #include "ugnx/kernel/tessellator.h"
 #include "ugnx/sketch/sketch_solver.h"
+#include "ugnx/ui/block_ui_panel.h"
+#include "ugnx/ui/command_registry.h"
 #include "ugnx/ui/main_window.h"
 
 #include <QApplication>
@@ -55,7 +58,6 @@ TEST(M1_CoreAndKernel, PrimitivesTopologicalNamingAndRayPicking) {
     EXPECT_EQ(box.edgeCount(), 12);
     EXPECT_EQ(box.vertexCount(), 8);
 
-    // Find top +Z face, create persistent TopoRef, and resolve it
     int topFace = -1;
     for (int i = 1; i <= box.faceCount(); ++i) {
         const auto fi = box.inspectFace(i);
@@ -65,7 +67,6 @@ TEST(M1_CoreAndKernel, PrimitivesTopologicalNamingAndRayPicking) {
     const TopoRef topRef = box.makeFaceRef(topFace);
     EXPECT_EQ(box.resolveFaceRef(topRef), topFace);
 
-    // Tessellate & ray-pick downward onto top face
     const RenderMesh mesh = Tessellator::tessellate(box);
     EXPECT_GT(mesh.triangleCount(), 10u);
     const Ray3D ray{{0.0, 0.0, 100.0}, {0.0, 0.0, -1.0}};
@@ -85,7 +86,7 @@ TEST(M2_SketchSolver, ConstraintsDrivingDimensionsQuickTrimAndIslandFace) {
     exprs.setExpression("rect_h", "70");
 
     Sketch sk(CoordinateSystem::worldXY());
-    const int p0 = sk.addPoint({-50.0, -30.0}, false, true); // Fix bottom-left corner
+    const int p0 = sk.addPoint({-50.0, -30.0}, false, true);
     const int p1 = sk.addPoint({55.0, -28.0});
     const int p2 = sk.addPoint({52.0, 35.0});
     const int p3 = sk.addPoint({-48.0, 32.0});
@@ -121,7 +122,6 @@ TEST(M2_SketchSolver, ConstraintsDrivingDimensionsQuickTrimAndIslandFace) {
     EXPECT_NEAR(sk.findPoint(p2)->pos.x - sk.findPoint(p0)->pos.x, 120.0, 1e-4);
     EXPECT_NEAR(sk.findPoint(p2)->pos.y - sk.findPoint(p0)->pos.y, 70.0, 1e-4);
 
-    // Add interior circle hole -> build planar profile face with island cutout!
     sk.addCircle({10.0, 5.0}, 15.0, false);
     auto faceRes = SketchSolverAndTools::buildProfileFaceOrWire(sk, true);
     ASSERT_TRUE(faceRes.ok());
@@ -129,7 +129,6 @@ TEST(M2_SketchSolver, ConstraintsDrivingDimensionsQuickTrimAndIslandFace) {
     const double expectedArea = 120.0 * 70.0 - 3.14159265358979323846 * 15.0 * 15.0;
     EXPECT_NEAR(mp.surfaceAreaMm2, expectedArea, 5.0);
 
-    // Quick Trim test on two crossing lines
     Sketch trimSk;
     trimSk.addLineSegment({-20.0, 0.0}, {20.0, 0.0});
     trimSk.addLineSegment({0.0, -20.0}, {0.0, 20.0});
@@ -168,7 +167,6 @@ TEST(M3_ParametricFrecModeling, FullFeatureChainRegenerationRollbackAndPersisten
     const double volBefore = AnalysisOps::computeMassProperties(part.primarySolidBody()->brep).volumeMm3;
     EXPECT_NEAR(volBefore, 100.0 * 60.0 * 40.0, 50.0);
 
-    // Add Counterbore Hole + Edge Blend + Shell
     FeatureRecord holeRec;
     holeRec.kind = FeatureKind::Hole;
     holeRec.name = "沉头孔(3)";
@@ -182,19 +180,16 @@ TEST(M3_ParametricFrecModeling, FullFeatureChainRegenerationRollbackAndPersisten
     const double volWithHole = AnalysisOps::computeMassProperties(part.primarySolidBody()->brep).volumeMm3;
     EXPECT_LT(volWithHole, volBefore - 3000.0);
 
-    // Edit upstream expression box_h: 40 -> 60 and regenerate entire FREC tree!
     part.pushUndoMark("修改高度表达式");
     ASSERT_TRUE(part.expressions().setExpression("box_h", "60").ok());
     EXPECT_EQ(part.regenerateAll(nullptr), ErrorCode::Ok);
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 60.0, 1e-2);
 
-    // Undo restores height back to 40!
     ASSERT_TRUE(part.performUndo());
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 40.0, 1e-2);
     ASSERT_TRUE(part.performRedo());
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 60.0, 1e-2);
 
-    // .ugnx full serialization & reopen round-trip
     const std::string savedJson = part.serializeToJsonString();
     PartDocument reopened;
     std::string err;
@@ -207,7 +202,6 @@ TEST(M3_ParametricFrecModeling, FullFeatureChainRegenerationRollbackAndPersisten
 // M4: Synchronous Modeling (BRepAlgoAPI_Defeaturing Heal!) & Freeform Surfaces
 // ============================================================================
 TEST(M4_SyncAndSurfaces, DeleteHoleFaceAndHealOnHistoryFreeSolidPlusHelixAndLoft) {
-    // Build a block with a through-hole, strip history (simulating imported external STEP)
     auto blk = ModelingOps::makeBlock({-40, -40, 0}, 80, 80, 30);
     ASSERT_TRUE(blk.ok());
     HoleParams hp;
@@ -221,7 +215,6 @@ TEST(M4_SyncAndSurfaces, DeleteHoleFaceAndHealOnHistoryFreeSolidPlusHelixAndLoft
 
     const double volWithHole = AnalysisOps::computeMassProperties(*perforated.value).volumeMm3;
 
-    // Locate cylindrical hole face on the history-free solid and delete-and-heal it!
     std::vector<int> cylFaces;
     for (int i = 1; i <= perforated.value->faceCount(); ++i) {
         if (perforated.value->inspectFace(i).kind == AnalyticSurfaceKind::Cylinder) {
@@ -235,7 +228,6 @@ TEST(M4_SyncAndSurfaces, DeleteHoleFaceAndHealOnHistoryFreeSolidPlusHelixAndLoft
     EXPECT_NEAR(volHealed, 80.0 * 80.0 * 30.0, 50.0);
     EXPECT_GT(volHealed, volWithHole + 5000.0);
 
-    // Freeform Studio Splines -> Through Curves Surface -> Thicken into Solid!
     auto s1 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-30, -20, 0}, {0, -20, 10}, {30, -20, 0}});
     auto s2 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-30, 20, 0}, {0, 20, 15}, {30, 20, 0}});
     ASSERT_TRUE(s1.ok() && s2.ok());
@@ -288,7 +280,6 @@ TEST(M6_AssembliesAndReuse, StandardGearBoltGenerationAnd6DofMateSolving) {
     auto boltDoc = ReuseLibrary::generateStandardPart(boltP);
     ASSERT_NE(boltDoc->primarySolidBody(), nullptr);
 
-    // Solve Distance Mate between two blocks starting from arbitrary offset
     auto bA = std::make_shared<PartDocument>("plateA");
     FeatureRecord fA; fA.kind = FeatureKind::Block; fA.name = "A";
     fA.paramsJson = nlohmann::json{{"corner", {0, 0, 0}}, {"dx", 40}, {"dy", 40}, {"dz", 10}}.dump();
@@ -304,7 +295,6 @@ TEST(M6_AssembliesAndReuse, StandardGearBoltGenerationAnd6DofMateSolving) {
     assy.findComponent(tA)->fixed = true;
     const SafeTag tB = assy.addComponent(bB, "PlateB", RigidTransform::translation({5.0, -3.0, 42.0}));
 
-    // Find top +Z face of A and bottom -Z face of B
     int topA = 1, botB = 1;
     for (int i = 1; i <= bA->primarySolidBody()->brep.faceCount(); ++i) {
         if (bA->primarySolidBody()->brep.inspectFace(i).outwardNormal.z > 0.99) topA = i;
@@ -378,37 +368,261 @@ TEST(M7_DraftingAndExchange, HlrThreeViewsSectionAndAllFileFormatsRoundTrip) {
 }
 
 // ============================================================================
+// Batch 1 Gate: Dual-Entity Measure (Hole-to-Hole Center Distance), Section Cap & Multi-Slot Auto-Advance
+// ============================================================================
+TEST(V3_Batch1_InteractionAndMeasure, DualEntityHoleCenterDistanceSectionCapAndSlotAutoAdvance) {
+    auto blk = ModelingOps::makeBlock({-60.0, -30.0, 0.0}, 120.0, 60.0, 25.0);
+    ASSERT_TRUE(blk.ok());
+
+    HoleParams hp;
+    hp.type = HoleType::Simple;
+    hp.diameterMm = 12.0;
+    hp.throughAll = true;
+    hp.centers = {{-35.0, 0.0, 25.0}, {35.0, 0.0, 25.0}};
+    hp.axisDirection = {0.0, 0.0, -1.0};
+    auto drilled = ModelingOps::makeHoles(*blk.value, hp);
+    ASSERT_TRUE(drilled.ok());
+    const BrepBody& body = *drilled.value;
+
+    std::vector<int> cylFaces;
+    int topFace = -1, frontFace = -1;
+    for (int i = 1; i <= body.faceCount(); ++i) {
+        const auto fi = body.inspectFace(i);
+        if (fi.kind == AnalyticSurfaceKind::Cylinder) cylFaces.push_back(i);
+        if (fi.kind == AnalyticSurfaceKind::Plane && fi.outwardNormal.z > 0.99) topFace = i;
+        if (fi.kind == AnalyticSurfaceKind::Plane && fi.outwardNormal.y < -0.99) frontFace = i;
+    }
+    ASSERT_EQ(cylFaces.size(), 2u);
+    ASSERT_GE(topFace, 1);
+    ASSERT_GE(frontFace, 1);
+
+    // 1. Measure between two cylindrical holes: min wall-to-wall = 70 - 12 = 58 mm, center-to-center = 70 mm!
+    const TopoRef rHoleA = body.makeFaceRef(cylFaces[0]);
+    const TopoRef rHoleB = body.makeFaceRef(cylFaces[1]);
+    const auto distRes = AnalysisOps::measureBetweenRefs(body, rHoleA, body, rHoleB);
+    ASSERT_TRUE(distRes.ok()) << distRes.message;
+    EXPECT_NEAR(distRes.value->minDistanceMm, 58.0, 0.05);
+    EXPECT_TRUE(distRes.value->hasAxisOrCenterDistance);
+    EXPECT_NEAR(distRes.value->centerOrAxisDistanceMm, 70.0, 0.05);
+
+    // 2. Measure between perpendicular planar faces: angle = 90 deg
+    const auto angRes = AnalysisOps::measureBetweenRefs(body, body.makeFaceRef(topFace), body, body.makeFaceRef(frontFace));
+    ASSERT_TRUE(angRes.ok());
+    EXPECT_NEAR(angRes.value->angleBetweenNormalsOrAxesDeg, 90.0, 0.05);
+
+    // 3. True Solid Section Cap Mesh onZX cutting plane through both holes
+    const RenderMesh capMesh = Tessellator::computeSectionCapMesh(body, CoordinateSystem::worldZX());
+    EXPECT_GT(capMesh.triangleCount(), 2u);
+    EXPECT_FALSE(capMesh.edges.empty());
+
+    // 4. Multi-Slot BlockUI Auto-Advance (Slot 1 Orange -> Slot 2 Cyan)
+    ui::BlockUiDialogPanel panel;
+    panel.beginCommand("UG_ANALYZE_MEASURE", "测量");
+    auto* grp = panel.addBlockGroup("对象");
+    auto* c1 = panel.addCollector(grp, "obj1", "对象 1", SubshapeKind::Face, false);
+    auto* c2 = panel.addCollector(grp, "obj2", "对象 2", SubshapeKind::Face, false);
+    EXPECT_EQ(c1->slotColorIndex(), 0);
+    EXPECT_EQ(c2->slotColorIndex(), 1);
+    panel.activateCollector("obj1");
+    ASSERT_EQ(panel.activeCollector(), c1);
+    c1->addOrToggleRef(rHoleA);
+    EXPECT_EQ(panel.activeCollector(), c2); // Auto-advanced to Slot 2!
+}
+
+// ============================================================================
+// Batch 2 Gate: Scale-Invariant TNaming (3.5x Dimension Jump), Multi-Body & 3D Sketch Snap
+// ============================================================================
+TEST(V3_Batch2_TNamingAndSketch3D, Survives3xDimensionJumpMultiBodyBooleanAnd3DBackgroundSnap) {
+    PartDocument part("tnaming_scale_test");
+    part.expressions().setExpression("L", "100");
+    part.expressions().setExpression("W", "60");
+    part.expressions().setExpression("H", "30");
+
+    FeatureRecord blk;
+    blk.kind = FeatureKind::Block;
+    blk.name = "基座";
+    blk.paramsJson = nlohmann::json{
+        {"corner", {-50.0, -30.0, 0.0}}, {"dx", "L"}, {"dy", "W"}, {"dz", "H"}, {"booleanMode", 0}
+    }.dump();
+    part.addFeature(std::move(blk), true);
+    ASSERT_NE(part.primarySolidBody(), nullptr);
+
+    // Pick top +Z face and a top edge via TopoRef (recording normalizedBBoxUVW)
+    const BrepBody& b0 = part.primarySolidBody()->brep;
+    int topFace = 1, topEdge = 1;
+    for (int i = 1; i <= b0.faceCount(); ++i) {
+        if (b0.inspectFace(i).outwardNormal.z > 0.99) topFace = i;
+    }
+    for (int e = 1; e <= b0.edgeCount(); ++e) {
+        if (b0.inspectEdge(e).midPt.z > 29.0) { topEdge = e; break; }
+    }
+    const TopoRef topEdgeRef = b0.makeEdgeRef(topEdge);
+    const TopoRef topFaceRef = b0.makeFaceRef(topFace);
+
+    FeatureRecord blend;
+    blend.kind = FeatureKind::EdgeBlend;
+    blend.name = "顶部圆角";
+    blend.topoRefs = {topEdgeRef};
+    blend.paramsJson = nlohmann::json{{"radiusStartMm", 4.0}, {"radiusEndMm", 4.0}}.dump();
+    part.addFeature(std::move(blend), true);
+
+    // Jump L from 100 -> 350 mm (3.5x scale!) and H from 30 -> 110 mm!
+    ASSERT_TRUE(part.expressions().setExpression("L", "350").ok());
+    ASSERT_TRUE(part.expressions().setExpression("H", "110").ok());
+    ASSERT_EQ(part.regenerateAll(nullptr), ErrorCode::Ok);
+    for (const auto& f : part.features()) {
+        EXPECT_FALSE(f.failed) << f.name << " failed after 3.5x dimension jump: " << f.errorMessage;
+    }
+    EXPECT_GE(part.primarySolidBody()->brep.resolveFaceRef(topFaceRef), 1);
+
+    // Test 3D Background Snap & Interactive Constraints in Sketcher
+    Sketch sk(CoordinateSystem::worldXY());
+    const std::vector<const BrepBody*> bg{&part.primarySolidBody()->brep};
+    const auto snap = SketchSolverAndTools::snapCursorWith3DBackground(sk, {-49.2, -29.4}, 3.0, bg);
+    EXPECT_NE(snap.kind, SketchSnapKind::None);
+
+    const int l1 = sk.addLineSegment({0.0, 0.0}, {40.0, 2.0});
+    const int l2 = sk.addLineSegment({0.0, 0.0}, {3.0, 35.0});
+    ASSERT_TRUE(SketchSolverAndTools::applyInteractiveConstraint(sk, SketchConstraintKind::Horizontal, {{l1, false}}).ok());
+    ASSERT_TRUE(SketchSolverAndTools::applyInteractiveConstraint(sk, SketchConstraintKind::Perpendicular, {{l1, false}, {l2, false}}).ok());
+    ASSERT_TRUE(SketchSolverAndTools::applyInteractiveConstraint(sk, SketchConstraintKind::EqualLength, {{l1, false}, {l2, false}}).ok());
+}
+
+// ============================================================================
+// Batch 3 Gate: GB/ISO StandardsDb (ISO 286 Fits, Threads, 12 Standard Parts) & SMD Edge Pick
+// ============================================================================
+TEST(V3_Batch3_StandardsDbSmdAndAssembly, Iso286FitsThreads12StandardPartsAndEdgePickedFlange) {
+    // 1. Thread & Counterbore Standard Lookup
+    const auto m8 = StandardsDb::findThread("M8");
+    EXPECT_NEAR(m8.nominalDiaMm, 8.0, 1e-3);
+    EXPECT_NEAR(m8.pitchMm, 1.25, 1e-3);
+    EXPECT_NEAR(m8.tapDrillDiaMm, 6.8, 0.05);
+    EXPECT_GT(m8.cboreDiaSocketMm, 12.5);
+
+    // 2. ISO 286 / GB/T 1800 Limits & Fits Lookup (47 H7/g6)
+    const auto fitH7 = StandardsDb::computeIsoFit(47.0, "H7");
+    ASSERT_TRUE(fitH7.valid);
+    EXPECT_NEAR(fitH7.upperDeviationMm, 0.025, 1e-4);
+    EXPECT_NEAR(fitH7.lowerDeviationMm, 0.000, 1e-4);
+
+    const auto paired = StandardsDb::computePairedFit(47.0, "H7", "g6");
+    ASSERT_TRUE(paired.valid);
+    EXPECT_NEAR(paired.shaft.upperDeviationMm, -0.009, 1e-4);
+    EXPECT_NEAR(paired.shaft.lowerDeviationMm, -0.025, 1e-4);
+    EXPECT_EQ(paired.fitCategoryZh, "间隙配合");
+
+    // 3. Bearing 6204 & All 12 ReuseLibrary Standard Part Families
+    const auto brg6204 = StandardsDb::findBearing("6204");
+    EXPECT_NEAR(brg6204.innerBoreMm, 20.0, 1e-3);
+    EXPECT_NEAR(brg6204.outerDiaMm, 47.0, 1e-3);
+    EXPECT_NEAR(brg6204.widthMm, 14.0, 1e-3);
+
+    const std::vector<StandardPartKind> allKinds = {
+        StandardPartKind::HexBolt_GB5783,
+        StandardPartKind::SocketCapScrew_GB70,
+        StandardPartKind::HexNut_GB6170,
+        StandardPartKind::FlatWasher_GB97,
+        StandardPartKind::CylindricalPin_GB119,
+        StandardPartKind::DeepGrooveBearing_GB276,
+        StandardPartKind::InvoluteSpurGear,
+        StandardPartKind::CountersunkScrew_GB70_3,
+        StandardPartKind::SpringWasher_GB93,
+        StandardPartKind::FlatKey_GB1096,
+        StandardPartKind::RetainingRing_GB894,
+        StandardPartKind::StructuralProfileBeam,
+    };
+    for (StandardPartKind k : allKinds) {
+        StandardPartParams sp;
+        sp.kind = k;
+        sp.nominalDiaMm = 8.0;
+        sp.lengthMm = 30.0;
+        sp.standardCode = (k == StandardPartKind::DeepGrooveBearing_GB276) ? "6204"
+                        : (k == StandardPartKind::StructuralProfileBeam ? "4040铝型材" : "M8");
+        auto doc = ReuseLibrary::generateStandardPart(sp);
+        ASSERT_NE(doc, nullptr);
+        ASSERT_NE(doc->primarySolidBody(), nullptr) << "Failed StandardPartKind=" << static_cast<int>(k);
+        EXPECT_GT(AnalysisOps::computeMassProperties(doc->primarySolidBody()->brep).volumeMm3, 1.0);
+    }
+
+    // 4. Sheet Metal Direct 3D Edge Pick Flange
+    SheetMetalPartModel sm;
+    sm.baseTabPolygonUV = {{-40, -25}, {40, -25}, {40, 25}, {-40, 25}};
+    auto baseBody = SheetMetalOps::buildSheetMetalBody(sm);
+    ASSERT_TRUE(baseBody.ok());
+    int longHorizontalEdge = 1;
+    for (int e = 1; e <= baseBody.value->edgeCount(); ++e) {
+        if (baseBody.value->inspectEdge(e).lengthMm > 70.0) { longHorizontalEdge = e; break; }
+    }
+    auto addFlRes = SheetMetalOps::addFlangeOnPickedEdge(sm, *baseBody.value, longHorizontalEdge, 22.0, 90.0, 1.0, FlangeInsetMode::MaterialInside, true, 5.0);
+    ASSERT_TRUE(addFlRes.ok()) << addFlRes.message;
+    auto bentBody = SheetMetalOps::buildSheetMetalBody(sm);
+    ASSERT_TRUE(bentBody.ok()) << bentBody.message;
+    EXPECT_GT(bentBody.value->boundingBox().size().z, 15.0);
+}
+
+// ============================================================================
+// Batch 4 Gate: GB/T Multi-Material Hatching, Centerlines & 100% 98-Command Audit!
+// ============================================================================
+TEST(V3_Batch4_DraftingAndAll98CommandsGate, MaterialHatchesCenterlinesAndZeroDeadCommands) {
+    EXPECT_EQ(DraftingEngine::hatchPatternForMaterial(MaterialLibrary::findById("brass_h62")), HatchPatternKind::CopperAlloy);
+    EXPECT_EQ(DraftingEngine::hatchPatternForMaterial(MaterialLibrary::findById("plastic_abs")), HatchPatternKind::PolymerCross45);
+    EXPECT_EQ(DraftingEngine::hatchPatternForMaterial(MaterialLibrary::findById("cast_ht250")), HatchPatternKind::CastIron);
+    EXPECT_EQ(DraftingEngine::hatchPatternForMaterial(MaterialLibrary::findById("al_6061")), HatchPatternKind::AluminumLight);
+
+    ui::MainWindow win;
+    win.setInteractivePromptsSuppressed(true);
+    win.show();
+    QApplication::processEvents();
+
+    const auto& allCmds = ui::CommandRegistry::allCommands();
+    EXPECT_GE(allCmds.size(), 98u);
+
+    std::vector<std::string> unhandledIds;
+    for (const auto& cmd : allCmds) {
+        const bool handled = win.executeCommandHandled(cmd.id);
+        if (!handled) {
+            unhandledIds.push_back(cmd.id.toStdString());
+        }
+        if (win.blockUiPanel()->isCommandActive()) {
+            win.blockUiPanel()->cancelRequested();
+        }
+        QApplication::processEvents();
+    }
+
+    ASSERT_TRUE(unhandledIds.empty())
+        << "Found " << unhandledIds.size() << " unhandled command(s), first is: " << unhandledIds.front();
+}
+
+// ============================================================================
 // M8: Live Desktop MainWindow All-Workbench Integration Test
 // ============================================================================
 TEST(M8_GuiIntegration, MainWindowSwitchesAllWorkbenchesAndExecutesShowcasesCleanly) {
     ui::MainWindow win;
+    win.setInteractivePromptsSuppressed(true);
     win.show();
     QApplication::processEvents();
 
-    // Gearbox showcase starts loaded with zero failed features
+    win.executeCommand("UG_DEMO_GEARBOX");
     EXPECT_GE(win.partDoc().features().size(), 6u);
     for (const auto& f : win.partDoc().features()) {
         EXPECT_FALSE(f.failed) << f.name << ": " << f.errorMessage;
     }
 
-    // Open Block UI Extrude dialog, verify active state, then cancel cleanly
     win.executeCommand("UG_MODELING_EXTRUDED_FEATURE");
     EXPECT_TRUE(win.blockUiPanel()->isCommandActive());
     win.blockUiPanel()->cancelRequested();
     EXPECT_FALSE(win.blockUiPanel()->isCommandActive());
 
-    // Sheet metal showcase + Flat pattern
     win.executeCommand("UG_DEMO_SHEETMETAL");
     ASSERT_NE(win.partDoc().primarySolidBody(), nullptr);
     win.executeCommand("UG_SMD_FLAT_PATTERN");
     EXPECT_EQ(win.currentWorkbench(), ui::AppWorkbench::Drafting);
 
-    // Multi-component Assembly showcase
     win.executeCommand("UG_DEMO_ASSEMBLY");
     EXPECT_EQ(win.currentWorkbench(), ui::AppWorkbench::Assemblies);
     EXPECT_GE(win.assyDoc().components().size(), 6u);
+    EXPECT_FALSE(win.assyDoc().computeExplosionTraceLines().empty());
 
-    // National Standard Drawing showcase
     win.executeCommand("UG_DEMO_DRAWING");
     EXPECT_EQ(win.currentWorkbench(), ui::AppWorkbench::Drafting);
     EXPECT_GE(win.activeSheet().views.size(), 4u);

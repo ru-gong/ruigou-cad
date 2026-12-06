@@ -57,6 +57,16 @@ struct ProjectedLine2D {
     double endAngleRad = 0.0;
 };
 
+// GB/T 4457.4 Material-Specific Section Hatch Patterns
+enum class HatchPatternKind {
+    Metal45,        // 金属材料通用 45° 等距细实线
+    CastIron,       // 铸铁/通用金属加密剖面线
+    CopperAlloy,    // 铜合金 (实线 + 虚线交替 45°)
+    PolymerCross45, // 非金属/工程塑料/橡胶 (45° + 135° 交叉网纹)
+    AluminumLight,  // 轻合金双联线剖面
+    None,
+};
+
 struct DraftingView {
     SafeTag viewId = kNullTag;
     std::string name = "主视图";
@@ -71,6 +81,9 @@ struct DraftingView {
     // Section A-A parameters (when orientation == SectionAA)
     std::string sectionLabel = "A";
     CoordinateSystem sectionPlane = CoordinateSystem::worldZX();
+    HatchPatternKind hatchPattern = HatchPatternKind::Metal45;
+    double hatchPitchMm = 3.0;
+    std::vector<Vec2> sectionCutLineSheetMm; // Cutting line vertices in sheet mm drawn on parent view!
 
     // Detail View parameters (when orientation == DetailMagnified)
     std::string detailLabel = "B";
@@ -193,6 +206,13 @@ public:
         const PartDocument& part,
         double scale = 1.0,
         bool includeSectionAA = false);
+
+    // GB/T 4457.4 Material Hatch Lookup & Interactive Centerline Builders
+    static HatchPatternKind hatchPatternForMaterial(const EngineeringMaterial& mat);
+    static void addSymmetryCenterlineBetweenParallelLines(
+        DrawingSheet& sheet, SafeTag viewId, const Vec2& a1LocalMm, const Vec2& a2LocalMm, const Vec2& b1LocalMm, const Vec2& b2LocalMm);
+    static void addBoltCircleCenterline(
+        DrawingSheet& sheet, SafeTag viewId, const std::vector<Vec2>& holeCentersLocalMm);
 
     // Production Vector Exports
     static ErrorCode exportSheetToDxf(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);

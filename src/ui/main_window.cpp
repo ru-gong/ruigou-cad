@@ -1,5 +1,6 @@
 #include "ugnx/ui/main_window.h"
 
+#include "ugnx/core/standards_db.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
 #include "ugnx/kernel/curve_surface_ops.h"
@@ -9,11 +10,18 @@
 #include "ugnx/sketch/sketch_solver.h"
 #include "ugnx/ui/vector_icons.h"
 
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
+
 #include <QApplication>
+#include <QColorDialog>
 #include <QCompleter>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -21,24 +29,44 @@
 #include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QStringListModel>
+#include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <numbers>
+#include <set>
+
 namespace ugnx::ui {
 
 namespace {
 using json = nlohmann::json;
 
+constexpr int kRoleFeatureTag = Qt::UserRole;
+constexpr int kRoleBodyTag    = Qt::UserRole + 1;
+constexpr int kRoleNodeKind   = Qt::UserRole + 2;
+
 json vec3Arr(const Vec3& v) { return json::array({v.x, v.y, v.z}); }
 json vec2Arr(const Vec2& v) { return json::array({v.x, v.y}); }
+
+Vec3 jsonVec3(const json& j, const Vec3& def = {0.0, 0.0, 0.0}) {
+    if (!j.is_array() || j.size() < 3) return def;
+    return {j[0].get<double>(), j[1].get<double>(), j[2].get<double>()};
+}
+
 json csysJson(const CoordinateSystem& c) {
     return {
         {"origin", vec3Arr(c.origin)},
@@ -47,13 +75,420 @@ json csysJson(const CoordinateSystem& c) {
         {"zAxis", vec3Arr(c.zAxis)},
     };
 }
+
+CoordinateSystem makeOrthonormalCsysFromOriginAndZ(const Vec3& origin, const Vec3& zRaw, const Vec3& xHintRaw = {1.0, 0.0, 0.0}) {
+    const Vec3 z = zRaw.normalized();
+    Vec3 xProj = xHintRaw - z * xHintRaw.dot(z);
+    if (xProj.lengthSq() < 1e-10) {
+        const Vec3 alt = (std::abs(z.z) < 0.85) ? Vec3{0.0, 0.0, 1.0} : Vec3{1.0, 0.0, 0.0};
+        xProj = alt - z * alt.dot(z);
+    }
+    const Vec3 x = xProj.normalized();
+    const Vec3 y = z.cross(x).normalized();
+    return CoordinateSystem{origin, x, y, z};
+}
+
+Vec3 projectPointOntoPlane(const Vec3& pt, const Vec3& planeOrigin, const Vec3& planeNormal) {
+    const Vec3 n = planeNormal.normalized();
+    return pt - n * (pt - planeOrigin).dot(n);
+}
+
+bool sameRefIdentity(const TopoRef& a, const TopoRef& b) {
+    return a.bodyFeatureTag == b.bodyFeatureTag &&
+           a.sceneBodyTag == b.sceneBodyTag &&
+           a.componentInstanceTag == b.componentInstanceTag &&
+           a.kind == b.kind &&
+           a.transientIndex == b.transientIndex;
+}
+
+// Per-window transient state for non-modal Assembly/PMI/Section/BoxSelect interactions
+struct WindowTransientState {
+    bool boxSelectSyncGuard = false;
+    std::map<SafeTag, RigidTransform> savedAssyTransforms;
+    SafeTag previewPmiTag = kNullTag;
+    bool priorSectionEnabled = false;
+    CoordinateSystem priorSectionPlane = CoordinateSystem::worldZX();
+};
+
+std::map<const MainWindow*, WindowTransientState>& transientStateMap() {
+    static std::map<const MainWindow*, WindowTransientState> sMap;
+    return sMap;
+}
+
+WindowTransientState& winState(const MainWindow* w) {
+    return transientStateMap()[w];
+}
+
+struct ResolvedEntityContext {
+    const BrepBody* body = nullptr;
+    RigidTransform worldXf = RigidTransform::identity();
+    EngineeringMaterial material = MaterialLibrary::defaultMaterial();
+    std::string ownerName;
+    SafeTag sceneBodyTag = kNullTag;
+};
+
+ResolvedEntityContext resolveEntityContext(
+    const TopoRef& ref,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb) {
+    ResolvedEntityContext ctx;
+    if ((currentWb == AppWorkbench::Assemblies || ref.componentInstanceTag != kNullTag) && assyDoc != nullptr) {
+        if (const auto* comp = assyDoc->findComponent(ref.componentInstanceTag)) {
+            ctx.worldXf = assyDoc->effectiveTransform(*comp);
+            ctx.ownerName = comp->instanceName;
+            if (comp->part) {
+                ctx.material = comp->part->material();
+                const SceneBodyObject* bObj = (ref.sceneBodyTag != kNullTag)
+                    ? comp->part->findBody(ref.sceneBodyTag)
+                    : nullptr;
+                if (!bObj) bObj = comp->part->primarySolidBody();
+                if (bObj) {
+                    ctx.body = &bObj->brep;
+                    ctx.sceneBodyTag = bObj->bodyTag;
+                    return ctx;
+                }
+            }
+        }
+    }
+
+    ctx.material = partDoc.material();
+    const SceneBodyObject* bObj = (ref.sceneBodyTag != kNullTag) ? partDoc.findBody(ref.sceneBodyTag) : nullptr;
+    if (!bObj && ref.bodyFeatureTag != kNullTag) {
+        bObj = partDoc.findBody(ref.bodyFeatureTag);
+    }
+    if (!bObj) {
+        bObj = partDoc.primarySolidBody();
+    }
+    if (bObj) {
+        ctx.body = &bObj->brep;
+        ctx.ownerName = bObj->name.empty() ? partDoc.partName() : bObj->name;
+        ctx.sceneBodyTag = bObj->bodyTag;
+    }
+    return ctx;
+}
+
+const SceneBodyObject* resolvePartBodyForRef(const PartDocument& partDoc, const TopoRef& ref) {
+    if (ref.sceneBodyTag != kNullTag) {
+        if (const auto* b = partDoc.findBody(ref.sceneBodyTag)) return b;
+    }
+    if (ref.bodyFeatureTag != kNullTag) {
+        if (const auto* b = partDoc.findBody(ref.bodyFeatureTag)) return b;
+    }
+    return partDoc.primarySolidBody();
+}
+
+QStringList buildStandardThreadComboItems() {
+    QStringList items{
+        QStringLiteral("自定义"),
+        QStringLiteral("M3"),
+        QStringLiteral("M4"),
+        QStringLiteral("M5"),
+        QStringLiteral("M6"),
+        QStringLiteral("M8"),
+        QStringLiteral("M10"),
+        QStringLiteral("M12"),
+        QStringLiteral("M16"),
+        QStringLiteral("M20"),
+        QStringLiteral("M24"),
+        QStringLiteral("G1/4"),
+        QStringLiteral("G1/2"),
+    };
+    for (const auto& t : StandardsDb::allThreads()) {
+        const QString des = QString::fromStdString(t.designation);
+        if (!items.contains(des, Qt::CaseInsensitive)) {
+            items << des;
+        }
+    }
+    return items;
+}
+
+bool isNonFeatureInteractivePanelCmd(const QString& cid) {
+    return cid == QStringLiteral("UG_ANALYZE_MEASURE") ||
+           cid == QStringLiteral("UG_ANALYZE_MASS_PROPS") ||
+           cid == QStringLiteral("UG_ANALYZE_DEVIATION") ||
+           cid == QStringLiteral("UG_SKETCH_CONSTRAINT") ||
+           cid == QStringLiteral("UG_SKETCH_OFFSET") ||
+           cid == QStringLiteral("UG_ASSY_ADD_COMPONENT") ||
+           cid == QStringLiteral("UG_ASSY_MOVE_COMPONENT") ||
+           cid == QStringLiteral("UG_ASSY_MATE_TOUCH") ||
+           cid == QStringLiteral("UG_ASSY_MATE_CONCENTRIC") ||
+           cid == QStringLiteral("UG_ASSY_MATE_DISTANCE") ||
+           cid == QStringLiteral("UG_PMI_LINEAR_DIM") ||
+           cid == QStringLiteral("UG_PMI_GDT_FCF") ||
+           cid == QStringLiteral("UG_VIEW_SECTION_TOGGLE");
+}
+
+bool isSheetMetalMutatingSubCmd(const QString& cid) {
+    return cid == QStringLiteral("UG_SMD_FLANGE") ||
+           cid == QStringLiteral("UG_SMD_HEM") ||
+           cid == QStringLiteral("UG_SMD_CUTOUT") ||
+           cid == QStringLiteral("UG_SMD_DIMPLE");
+}
+
+FeatureRecord* findOrCreateSheetMetalFeature(PartDocument& partDoc) {
+    for (const auto& f : partDoc.features()) {
+        if (f.kind == FeatureKind::SheetMetalPart) {
+            return partDoc.findFeature(f.tag);
+        }
+    }
+    FeatureRecord smRec;
+    smRec.tag = partDoc.allocateTag();
+    smRec.kind = FeatureKind::SheetMetalPart;
+    smRec.name = "钣金突出块基体 (T=1.5mm)";
+    smRec.ownedSheetMetal = std::make_shared<SheetMetalPartModel>();
+    smRec.ownedSheetMetal->baseTabPolygonUV = {{-60.0, -40.0}, {60.0, -40.0}, {60.0, 40.0}, {-60.0, 40.0}};
+    const SafeTag addedTag = partDoc.addFeature(std::move(smRec), true);
+    return partDoc.findFeature(addedTag);
+}
+
+QString formatSketchConstraintPanelHtml(const Sketch* sk, const std::vector<std::pair<int, bool>>& picked) {
+    QString html = QStringLiteral("<div style='line-height:1.45;'>");
+    if (picked.empty()) {
+        html += QStringLiteral("<span style='color:#64748B;'>当前未选草图图元 — 请在草图视口点击 1~3 个点或曲线</span>");
+    } else {
+        html += QStringLiteral("<b>已选图元 (%1):</b> ").arg(picked.size());
+        QStringList tags;
+        for (const auto& [id, isPt] : picked) {
+            tags << (isPt ? QStringLiteral("<span style='color:#E87400;'>点 #%1</span>").arg(id)
+                          : QStringLiteral("<span style='color:#0284C7;'>曲线 #%1</span>").arg(id));
+        }
+        html += tags.join(QStringLiteral(" , "));
+    }
+    if (sk) {
+        html += QStringLiteral("<hr style='border:none;border-top:1px solid #CBD5E1;margin:5px 0;'/>");
+        html += QStringLiteral("<b>已有几何约束 (%1):</b><br/>").arg(sk->constraints().size());
+        if (sk->constraints().empty()) {
+            html += QStringLiteral("<span style='color:#64748B;'>暂无显式几何约束</span>");
+        } else {
+            int shown = 0;
+            for (const auto& c : sk->constraints()) {
+                if (shown >= 12) {
+                    html += QStringLiteral("<div>... 共 %1 项约束</div>").arg(sk->constraints().size());
+                    break;
+                }
+                const QString cname = QString::fromStdString(SketchSolverAndTools::constraintDisplayNameZh(c.kind));
+                html += QStringLiteral("<div>• #%1 <b>%2</b> (%3%4")
+                    .arg(c.id)
+                    .arg(cname)
+                    .arg(c.entityAIsPoint ? "P" : "C")
+                    .arg(c.entityA);
+                if (c.entityB > 0) {
+                    html += QStringLiteral(" ↔ %1%2").arg(c.entityBIsPoint ? "P" : "C").arg(c.entityB);
+                }
+                if (c.entityC > 0) {
+                    html += QStringLiteral(" [轴 C%1]").arg(c.entityC);
+                }
+                html += QStringLiteral(")</div>");
+                ++shown;
+            }
+        }
+    }
+    html += QStringLiteral("</div>");
+    return html;
+}
+
+// Updates 3D Manipulator origin & direction dynamically from live selected sketch/face/edge!
+void syncDynamicManipulator(
+    const QString& cid,
+    BlockUiDialogPanel* panel,
+    Viewport3D* vp,
+    const PartDocument& partDoc) {
+    if (!panel || !vp || !panel->isCommandActive()) return;
+
+    const SceneBodyObject* primaryObj = partDoc.primarySolidBody();
+    const BrepBody* primaryBrep = primaryObj ? &primaryObj->brep : nullptr;
+
+    ManipulatorHandle3D h;
+    h.visible = false;
+
+    if (cid == QStringLiteral("UG_MODELING_EXTRUDED_FEATURE")) {
+        h.visible = true;
+        h.parameterKey = QStringLiteral("endDistanceMm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 30.0);
+        h.origin = {0.0, 0.0, 0.0};
+        h.direction = {0.0, 0.0, 1.0};
+
+        std::vector<const FeatureRecord*> skFeats;
+        for (const auto& f : partDoc.features()) {
+            if (f.kind == FeatureKind::Sketch && f.ownedSketch) skFeats.push_back(&f);
+        }
+        const int skIdx = panel->enumIndex(QStringLiteral("sketchIdx"));
+        if (!skFeats.empty() && skIdx >= 0 && skIdx < static_cast<int>(skFeats.size())) {
+            const Sketch& sk = *skFeats[static_cast<std::size_t>(skIdx)]->ownedSketch;
+            Vec2 avgUV{0.0, 0.0};
+            if (!sk.points().empty()) {
+                for (const auto& p : sk.points()) avgUV = avgUV + p.pos;
+                avgUV = avgUV / static_cast<double>(sk.points().size());
+            }
+            h.origin = sk.plane().toWorld(avgUV);
+            h.direction = panel->boolValue(QStringLiteral("reverseDirection"))
+                ? -sk.plane().zAxis.normalized()
+                : sk.plane().zAxis.normalized();
+        } else if (primaryBrep) {
+            const auto bb = primaryBrep->boundingBox();
+            h.origin = {bb.center().x, bb.center().y, bb.maxPt.z};
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_MODELING_HOLE_FEATURE")) {
+        h.visible = true;
+        h.parameterKey = QStringLiteral("depthMm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 24.0);
+        h.origin = {0.0, 0.0, 20.0};
+        h.direction = {0.0, 0.0, -1.0};
+
+        const auto refs = panel->collectorRefs(QStringLiteral("face"));
+        if (!refs.empty()) {
+            const auto* bObj = resolvePartBodyForRef(partDoc, refs.front());
+            if (bObj) {
+                const int fIdx = bObj->brep.resolveFaceRef(refs.front());
+                if (fIdx >= 1) {
+                    const auto fi = bObj->brep.inspectFace(fIdx);
+                    h.origin = (refs.front().hasExactPickPoint && fi.kind == AnalyticSurfaceKind::Plane)
+                        ? projectPointOntoPlane(refs.front().exactPickPoint, fi.centroid, fi.outwardNormal)
+                        : fi.centroid;
+                    h.direction = -fi.outwardNormal.normalized();
+                }
+            }
+        } else if (primaryBrep) {
+            const auto bb = primaryBrep->boundingBox();
+            h.origin = {bb.center().x, bb.center().y, bb.maxPt.z};
+            h.direction = {0.0, 0.0, -1.0};
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_MODELING_BLENDS_EDGE") ||
+        cid == QStringLiteral("UG_MODELING_CHAMFER_FEATURE")) {
+        h.visible = true;
+        h.parameterKey = (cid == QStringLiteral("UG_MODELING_BLENDS_EDGE"))
+            ? QStringLiteral("radiusStartMm")
+            : QStringLiteral("distance1Mm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 3.0);
+        h.origin = {20.0, 0.0, 12.0};
+        h.direction = {1.0, 0.0, 0.0};
+
+        const auto refs = panel->collectorRefs(QStringLiteral("edges"));
+        const SceneBodyObject* bObj = !refs.empty() ? resolvePartBodyForRef(partDoc, refs.front()) : primaryObj;
+        if (bObj && bObj->brep.edgeCount() >= 1) {
+            int eIdx = !refs.empty() ? bObj->brep.resolveEdgeRef(refs.front()) : 1;
+            if (eIdx < 1) eIdx = 1;
+            const auto ei = bObj->brep.inspectEdge(eIdx);
+            h.origin = ei.midPt;
+            const Vec3 bbCenter = bObj->brep.boundingBox().center();
+            Vec3 radial = ei.midPt - bbCenter;
+            radial = radial - ei.midTangent * radial.dot(ei.midTangent);
+            h.direction = (radial.lengthSq() > 1e-6) ? radial.normalized() : Vec3{0.707, 0.0, 0.707};
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_MODELING_HOLLOW_FEATURE") ||
+        cid == QStringLiteral("UG_ADM_PULL_FACE") ||
+        cid == QStringLiteral("UG_ADM_RESIZE_FACE") ||
+        cid == QStringLiteral("UG_ADM_RESIZE_BLEND") ||
+        cid == QStringLiteral("UG_SURF_OFFSET") ||
+        cid == QStringLiteral("UG_MODELING_DRAFT_FEATURE")) {
+        h.visible = true;
+        if (cid == QStringLiteral("UG_MODELING_HOLLOW_FEATURE")) h.parameterKey = QStringLiteral("thicknessMm");
+        else if (cid == QStringLiteral("UG_ADM_PULL_FACE")) h.parameterKey = QStringLiteral("offsetDistanceMm");
+        else if (cid == QStringLiteral("UG_ADM_RESIZE_FACE")) h.parameterKey = QStringLiteral("newDiameterMm");
+        else if (cid == QStringLiteral("UG_ADM_RESIZE_BLEND")) h.parameterKey = QStringLiteral("newRadiusMm");
+        else if (cid == QStringLiteral("UG_SURF_OFFSET")) h.parameterKey = QStringLiteral("offsetMm");
+        else { h.parameterKey = QStringLiteral("angleDeg"); h.unitSuffix = QStringLiteral("deg"); }
+
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 4.0);
+        const QString colKey = (cid == QStringLiteral("UG_SURF_OFFSET"))
+            ? QStringLiteral("faceOrSheet")
+            : ((cid == QStringLiteral("UG_MODELING_DRAFT_FEATURE")) ? QStringLiteral("draftFaces") : QStringLiteral("faces"));
+        const auto refs = panel->collectorRefs(colKey);
+        const SceneBodyObject* bObj = !refs.empty() ? resolvePartBodyForRef(partDoc, refs.front()) : primaryObj;
+        if (bObj && bObj->brep.faceCount() >= 1) {
+            int fIdx = !refs.empty() ? bObj->brep.resolveFaceRef(refs.front()) : 1;
+            if (fIdx < 1) fIdx = 1;
+            const auto fi = bObj->brep.inspectFace(fIdx);
+            h.origin = fi.centroid;
+            h.direction = (cid == QStringLiteral("UG_MODELING_HOLLOW_FEATURE"))
+                ? -fi.outwardNormal.normalized()
+                : fi.outwardNormal.normalized();
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_SURF_THICKEN")) {
+        h.visible = true;
+        h.parameterKey = QStringLiteral("thickness1Mm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 2.5);
+        const SceneBodyObject* shObj = nullptr;
+        for (const auto& b : partDoc.activeBodies()) {
+            if (b.isSheet && b.brep.faceCount() >= 1) { shObj = &b; break; }
+        }
+        if (!shObj) shObj = primaryObj;
+        if (shObj && shObj->brep.faceCount() >= 1) {
+            const auto fi = shObj->brep.inspectFace(1);
+            h.origin = fi.centroid;
+            h.direction = fi.outwardNormal.normalized();
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_SMD_FLANGE") || cid == QStringLiteral("UG_SMD_HEM")) {
+        h.visible = true;
+        h.parameterKey = QStringLiteral("lengthMm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 25.0);
+        const auto refs = panel->collectorRefs(QStringLiteral("edge"));
+        if (primaryBrep && primaryBrep->edgeCount() >= 1) {
+            int eIdx = !refs.empty() ? primaryBrep->resolveEdgeRef(refs.front()) : 1;
+            if (eIdx < 1) eIdx = 1;
+            const auto ei = primaryBrep->inspectEdge(eIdx);
+            h.origin = ei.midPt;
+            const double ang = panel->evalDouble(QStringLiteral("bendAngleDeg"), partDoc.expressions(), 90.0);
+            h.direction = (ang >= 0.0) ? Vec3{0.0, 0.0, 1.0} : Vec3{0.0, 0.0, -1.0};
+        }
+        vp->setManipulator(h);
+        return;
+    }
+
+    if (cid == QStringLiteral("UG_DATUM_PLANE")) {
+        h.visible = true;
+        h.parameterKey = QStringLiteral("offsetMm");
+        h.currentValue = panel->evalDouble(h.parameterKey, partDoc.expressions(), 40.0);
+        const auto refs = panel->collectorRefs(QStringLiteral("faceA"));
+        if (!refs.empty() && primaryBrep) {
+            const int fIdx = primaryBrep->resolveFaceRef(refs.front());
+            if (fIdx >= 1) {
+                const auto fi = primaryBrep->inspectFace(fIdx);
+                h.origin = fi.centroid;
+                h.direction = fi.outwardNormal.normalized();
+                vp->setManipulator(h);
+                return;
+            }
+        }
+        const int preset = panel->enumIndex(QStringLiteral("basePlanePreset"));
+        h.origin = {0.0, 0.0, 0.0};
+        h.direction = (preset == 1) ? Vec3{1.0, 0.0, 0.0} : ((preset == 2) ? Vec3{0.0, 1.0, 0.0} : Vec3{0.0, 0.0, 1.0});
+        vp->setManipulator(h);
+        return;
+    }
+}
+
 } // namespace
 
+// ============================================================================
+// MainWindow Lifecycle & Setup
+// ============================================================================
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
       partDoc_(std::make_shared<PartDocument>("gearbox_housing", UnitSystem::MillimeterGramSecond)),
       assyDoc_(std::make_unique<AssemblyDocument>("transmission_assy")) {
-    setWindowTitle("Siemens UG / NX Studio 2.0 — 本地工业三维 CAD 设计制造一体化平台");
+    setWindowTitle("Siemens UG / NX Studio 3.0 — 本地工业三维 CAD 设计制造一体化平台");
     setWindowIcon(VectorIcons::icon(CadIconId::AppLogo, false));
     resize(1600, 960);
 
@@ -92,21 +527,43 @@ MainWindow::MainWindow(QWidget* parent)
         }
     }
     auto* undoSc = new QShortcut(QKeySequence::Undo, this);
-    connect(undoSc, &QShortcut::activated, this, [this]() {
-        if (partDoc_->performUndo()) refreshAllNavigatorsAndViewport(false);
-    });
+    connect(undoSc, &QShortcut::activated, this, [this]() { executeCommand("UG_EDIT_UNDO"); });
     auto* redoSc = new QShortcut(QKeySequence::Redo, this);
-    connect(redoSc, &QShortcut::activated, this, [this]() {
-        if (partDoc_->performRedo()) refreshAllNavigatorsAndViewport(false);
+    connect(redoSc, &QShortcut::activated, this, [this]() { executeCommand("UG_EDIT_REDO"); });
+
+    // NX Ctrl+B (Hide selected body), Ctrl+Shift+B (Invert hidden), Ctrl+Shift+U (Show All), Ctrl+J (Object Display)
+    auto* hideSc = new QShortcut(QKeySequence("Ctrl+B"), this);
+    connect(hideSc, &QShortcut::activated, this, [this]() {
+        if (!viewport3D_) return;
+        std::vector<SafeTag> tags;
+        for (const auto& r : viewport3D_->currentSelection()) {
+            if (r.sceneBodyTag != kNullTag) tags.push_back(r.sceneBodyTag);
+            else if (r.bodyFeatureTag != kNullTag) tags.push_back(r.bodyFeatureTag);
+        }
+        if (!tags.empty()) {
+            partDoc_->layers().hideObjects(tags);
+            viewport3D_->clearSelection();
+            refreshAllNavigatorsAndViewport(false);
+        }
+    });
+    auto* showAllSc = new QShortcut(QKeySequence("Ctrl+Shift+U"), this);
+    connect(showAllSc, &QShortcut::activated, this, [this]() {
+        partDoc_->layers().showAll();
+        refreshAllNavigatorsAndViewport(false);
+    });
+    auto* invHideSc = new QShortcut(QKeySequence("Ctrl+Shift+B"), this);
+    connect(invHideSc, &QShortcut::activated, this, [this]() {
+        partDoc_->layers().invertShownAndHidden();
+        refreshAllNavigatorsAndViewport(false);
     });
 
-    // Boot directly with the rich Parametric Gearbox Housing in Modeling so the user immediately sees
-    // a real industrial 3D CAD model, full parametric Feature Tree, Expressions, and interactive tools!
     buildParametricGearboxHousingShowcase();
     switchWorkbench(AppWorkbench::Modeling);
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow() {
+    transientStateMap().erase(this);
+}
 
 DrawingSheet& MainWindow::activeSheet() noexcept {
     if (drawingSheets_.empty()) {
@@ -129,7 +586,6 @@ void MainWindow::setupTopChromeAndRibbon() {
 
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
 
-    // Brand Badge (Siemens NX Petrol Accent)
     auto* brandBtn = new QPushButton(" NX STUDIO ", topChromeWidget_);
     brandBtn->setStyleSheet(
         "QPushButton { background:#006487; color:#FFFFFF; font-weight:800; font-size:13px; "
@@ -139,7 +595,6 @@ void MainWindow::setupTopChromeAndRibbon() {
     connect(brandBtn, &QPushButton::clicked, this, [this]() { switchWorkbench(AppWorkbench::Gateway); });
     topLayout->addWidget(brandBtn);
 
-    // Quick Access Toolbar Buttons
     auto addQuickBtn = [&](CadIconId icon, const QString& tip, const QString& cmdId) {
         auto* btn = new QToolButton(topChromeWidget_);
         btn->setIcon(VectorIcons::icon(icon, dark));
@@ -158,7 +613,6 @@ void MainWindow::setupTopChromeAndRibbon() {
 
     topLayout->addSpacing(10);
 
-    // Multi-Application Environment Switcher Pills
     struct WbTab { AppWorkbench wb; const char* zh; CadIconId icon; };
     const std::vector<WbTab> wbList = {
         {AppWorkbench::Gateway, "开始", CadIconId::AppGateway},
@@ -184,9 +638,8 @@ void MainWindow::setupTopChromeAndRibbon() {
 
     topLayout->addStretch(1);
 
-    // NX Command Finder (Search Box with live QCompleter)
     commandFinderEdit_ = new QLineEdit(topChromeWidget_);
-    commandFinderEdit_->setPlaceholderText("🔍 查找命令 (如: 拉伸 / 圆角 / 抽壳 / 弯边 / 剖视图)...");
+    commandFinderEdit_->setPlaceholderText("🔍 查找命令 (如: 测量 / 沉头孔 / 配合 / 弯边 / 剖视图)...");
     commandFinderEdit_->setFixedWidth(290);
     QStringList completions;
     for (const auto& c : CommandRegistry::allCommands()) {
@@ -207,24 +660,14 @@ void MainWindow::setupTopChromeAndRibbon() {
     });
     topLayout->addWidget(commandFinderEdit_);
 
-    // Horizon Light / Dark Theme Switch
     auto* themeBtn = new QToolButton(topChromeWidget_);
     themeBtn->setIcon(VectorIcons::icon(CadIconId::ThemeSwitch, dark));
     themeBtn->setText("主题");
     themeBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     themeBtn->setToolTip("切换 NX Horizon 亮色 / 暗黑工程主题");
-    connect(themeBtn, &QToolButton::clicked, this, [this]() {
-        themeMode_ = (themeMode_ == ThemeMode::HorizonLight) ? ThemeMode::HorizonDark : ThemeMode::HorizonLight;
-        if (auto* app = qobject_cast<QApplication*>(QApplication::instance())) {
-            HorizonTheme::applyToApplication(*app, themeMode_);
-        }
-        if (viewport3D_) viewport3D_->setThemeMode(themeMode_);
-        if (draftingCanvas_) draftingCanvas_->setThemeMode(themeMode_);
-        rebuildRibbonForWorkbench(currentWorkbench_);
-    });
+    connect(themeBtn, &QToolButton::clicked, this, [this]() { executeCommand("UG_UI_THEME_TOGGLE"); });
     topLayout->addWidget(themeBtn);
 
-    // Ribbon Tab Widget
     ribbonTabs_ = new QTabWidget(this);
     ribbonTabs_->setObjectName("UgRibbonTabs");
     ribbonTabs_->setFixedHeight(114);
@@ -235,7 +678,6 @@ void MainWindow::rebuildRibbonForWorkbench(AppWorkbench wb) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
     const auto cmds = CommandRegistry::commandsForWorkbench(wb);
 
-    // Preserve tab & group insertion order matching NX .rtb / .grb definitions
     std::vector<QString> tabOrder;
     std::map<QString, std::vector<QString>> groupOrderPerTab;
     std::map<QString, std::map<QString, std::vector<const CommandDef*>>> tree;
@@ -327,7 +769,6 @@ void MainWindow::rebuildRibbonForWorkbench(AppWorkbench wb) {
         ribbonTabs_->addTab(page, tName);
     }
 
-    // Automatically select the primary functional Ribbon tab for the active workbench!
     QString preferredTab;
     switch (wb) {
     case AppWorkbench::Gateway:     preferredTab = "样板工程"; break;
@@ -348,63 +789,123 @@ void MainWindow::rebuildRibbonForWorkbench(AppWorkbench wb) {
 }
 
 // ============================================================================
-// Top Viewport Selection & Display Bar (NX Top Border Bar)
+// Top Viewport Selection, Point Snap Constructor & Vector Bar (NX Top Border Bar)
 // ============================================================================
 void MainWindow::setupSelectionBar() {
     selectionBar_ = new QWidget(this);
     selectionBar_->setObjectName("SelectionBorderBar");
     selectionBar_->setFixedHeight(34);
     auto* h = new QHBoxLayout(selectionBar_);
-    h->setContentsMargins(10, 2, 10, 2);
-    h->setSpacing(8);
+    h->setContentsMargins(8, 2, 8, 2);
+    h->setSpacing(6);
 
-    h->addWidget(new QLabel("选择过滤器:", selectionBar_));
+    h->addWidget(new QLabel("选择过滤:", selectionBar_));
     auto* filterCombo = new QComboBox(selectionBar_);
-    filterCombo->addItems({"无选择过滤器 (智能)", "仅面 (Face)", "仅边 (Edge)", "实体/片体 (Body)", "点/顶点 (Vertex)", "基准 (Datum)"});
+    filterCombo->addItems({"智能全选", "仅面 (Face)", "仅边 (Edge)", "实体/片体 (Body)", "点/顶点 (Vertex)", "基准 (Datum)"});
     connect(filterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (viewport3D_) viewport3D_->setSelectionFilter(static_cast<SelectionFilterKind>(idx));
     });
     h->addWidget(filterCombo);
 
-    h->addWidget(new QLabel("边链规则:", selectionBar_));
+    h->addWidget(new QLabel("边链:", selectionBar_));
     auto* chainCombo = new QComboBox(selectionBar_);
-    chainCombo->addItems({"单条边", "相切边链 (Tangent Edges)", "面边界环 (Face Edges)"});
+    chainCombo->addItems({"单条边", "相切边链", "面边界环"});
     connect(chainCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (viewport3D_) viewport3D_->setEdgeChainIntent(static_cast<EdgeChainIntent>(idx));
     });
     h->addWidget(chainCombo);
 
-    h->addSpacing(12);
-    h->addWidget(new QLabel("渲染样式:", selectionBar_));
+    // Point Snap Constructor (点捕捉构造器)
+    h->addWidget(new QLabel("点捕捉:", selectionBar_));
+    auto* snapCombo = new QComboBox(selectionBar_);
+    snapCombo->setToolTip("NX 三维点捕捉构造器：自动推理 / 端点 / 中点 / 圆心孔心 / 象限点 / 面上精确点");
+    snapCombo->addItems({"自动推理", "端点", "中点", "圆心/孔心", "象限点", "面上精确点"});
+    connect(snapCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!viewport3D_) return;
+        PointSnapMode mode = PointSnapMode::AutoInfer;
+        switch (idx) {
+        case 0: mode = PointSnapMode::AutoInfer; break;
+        case 1: mode = PointSnapMode::Endpoint; break;
+        case 2: mode = PointSnapMode::Midpoint; break;
+        case 3: mode = PointSnapMode::ArcCenter; break;
+        case 4: mode = PointSnapMode::Quadrant; break;
+        case 5: mode = PointSnapMode::FacePoint; break;
+        default: mode = PointSnapMode::AutoInfer; break;
+        }
+        viewport3D_->setPointSnapMode(mode);
+    });
+    h->addWidget(snapCombo);
+
+    // Vector Constructor (矢量方向构造器)
+    h->addWidget(new QLabel("矢量:", selectionBar_));
+    auto* vecCombo = new QComboBox(selectionBar_);
+    vecCombo->setToolTip("NX 矢量方向构造器：用于拉伸、拔模、阵列与剖切法向控制");
+    vecCombo->addItems({"+ZC", "-ZC", "+XC", "-XC", "+YC", "-YC", "所选面法向/边方向"});
+    connect(vecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        switch (idx) {
+        case 0: activeVectorDir_ = {0.0, 0.0, 1.0}; break;
+        case 1: activeVectorDir_ = {0.0, 0.0, -1.0}; break;
+        case 2: activeVectorDir_ = {1.0, 0.0, 0.0}; break;
+        case 3: activeVectorDir_ = {-1.0, 0.0, 0.0}; break;
+        case 4: activeVectorDir_ = {0.0, 1.0, 0.0}; break;
+        case 5: activeVectorDir_ = {0.0, -1.0, 0.0}; break;
+        case 6: {
+            std::vector<TopoRef> refs = viewport3D_ ? viewport3D_->currentSelection() : std::vector<TopoRef>{};
+            if (refs.empty() && blockUiPanel_) refs = blockUiPanel_->slotRefsByIndex(0);
+            if (!refs.empty()) {
+                const auto ctx = resolveEntityContext(refs.front(), *partDoc_, assyDoc_.get(), currentWorkbench_);
+                if (ctx.body && refs.front().kind == SubshapeKind::Face) {
+                    const int fIdx = ctx.body->resolveFaceRef(refs.front());
+                    if (fIdx >= 1) {
+                        activeVectorDir_ = ctx.worldXf.applyVector(ctx.body->inspectFace(fIdx).outwardNormal).normalized();
+                        break;
+                    }
+                } else if (ctx.body && refs.front().kind == SubshapeKind::Edge) {
+                    const int eIdx = ctx.body->resolveEdgeRef(refs.front());
+                    if (eIdx >= 1) {
+                        activeVectorDir_ = ctx.worldXf.applyVector(ctx.body->inspectEdge(eIdx).midTangent).normalized();
+                        break;
+                    }
+                }
+                if (refs.front().direction.lengthSq() > 1e-8) {
+                    activeVectorDir_ = refs.front().direction.normalized();
+                }
+            }
+            break;
+        }
+        default: break;
+        }
+        if (blockUiPanel_ && blockUiPanel_->isCommandActive()) {
+            onBlockUiPreviewChanged();
+        }
+    });
+    h->addWidget(vecCombo);
+
+    h->addWidget(new QLabel("样式:", selectionBar_));
     auto* styleCombo = new QComboBox(selectionBar_);
-    styleCombo->addItems({"带边着色 (NX标准)", "艺术外观着色", "静态线框", "半透明透视 (X-Ray)", "斑马纹反射分析", "分析云图模式"});
+    styleCombo->addItems({"带边着色", "艺术外观", "静态线框", "半透明 (X-Ray)", "斑马纹分析", "分析云图"});
     connect(styleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (viewport3D_) viewport3D_->setRenderStyle(static_cast<RenderStyleMode>(idx));
     });
     h->addWidget(styleCombo);
 
     auto* fitBtn = new QPushButton("适合窗口 (F)", selectionBar_);
-    connect(fitBtn, &QPushButton::clicked, this, [this]() {
-        if (currentWorkbench_ == AppWorkbench::Drafting && draftingCanvas_) draftingCanvas_->zoomToFitSheet();
-        else if (viewport3D_) viewport3D_->fitViewToScene();
-    });
+    connect(fitBtn, &QPushButton::clicked, this, [this]() { executeCommand("UG_VIEW_FIT"); });
     h->addWidget(fitBtn);
 
-    auto* orthoSnapBtn = new QPushButton("正视对齐 (F8)", selectionBar_);
-    connect(orthoSnapBtn, &QPushButton::clicked, this, [this]() {
-        if (viewport3D_) viewport3D_->snapToClosestOrthographicView();
-    });
+    auto* orthoSnapBtn = new QPushButton("正视 (F8)", selectionBar_);
+    connect(orthoSnapBtn, &QPushButton::clicked, this, [this]() { executeCommand("UG_VIEW_SNAP_ORTHO"); });
     h->addWidget(orthoSnapBtn);
 
-    auto* secCheck = new QCheckBox("动态剖切", selectionBar_);
+    auto* secCheck = new QCheckBox("剖切", selectionBar_);
     auto* secSlider = new QSlider(Qt::Horizontal, selectionBar_);
     secSlider->setRange(-150, 150);
     secSlider->setValue(0);
-    secSlider->setFixedWidth(120);
+    secSlider->setFixedWidth(90);
     secSlider->setEnabled(false);
     connect(secCheck, &QCheckBox::toggled, this, [this, secSlider](bool on) {
         secSlider->setEnabled(on);
-        if (viewport3D_) viewport3D_->setDynamicSectionEnabled(on, CoordinateSystem::worldZX());
+        if (viewport3D_) viewport3D_->setDynamicSectionEnabled(on, viewport3D_->sectionPlane());
     });
     connect(secSlider, &QSlider::valueChanged, this, [this](int val) {
         if (viewport3D_) viewport3D_->setSectionOffset(static_cast<double>(val));
@@ -414,19 +915,18 @@ void MainWindow::setupSelectionBar() {
 
     h->addStretch(1);
 
-    // Quick Demo Switcher Buttons on right side of Top Border Bar for effortless inspection!
     auto addDemoChip = [&](const QString& label, const QString& cmdId) {
         auto* b = new QPushButton(label, selectionBar_);
         b->setStyleSheet(
-            "QPushButton { padding:2px 8px; font-size:11px; border:1px solid #006487; "
+            "QPushButton { padding:2px 7px; font-size:11px; border:1px solid #006487; "
             "border-radius:3px; color:#006487; background:transparent; }"
             "QPushButton:hover { background:#006487; color:#FFFFFF; }");
         connect(b, &QPushButton::clicked, this, [this, cmdId]() { executeCommand(cmdId); });
         h->addWidget(b);
     };
-    addDemoChip("样板1: 减速箱体", "UG_DEMO_GEARBOX");
-    addDemoChip("样板2: 钣金电控盒", "UG_DEMO_SHEETMETAL");
-    addDemoChip("样板3: 齿轮轴总成", "UG_DEMO_ASSEMBLY");
+    addDemoChip("样板1: 减速箱", "UG_DEMO_GEARBOX");
+    addDemoChip("样板2: 钣金机箱", "UG_DEMO_SHEETMETAL");
+    addDemoChip("样板3: 齿轮总成", "UG_DEMO_ASSEMBLY");
     addDemoChip("样板4: 国标工程图", "UG_DEMO_DRAWING");
 }
 
@@ -436,20 +936,17 @@ void MainWindow::setupSelectionBar() {
 void MainWindow::setupCentralWorkspace() {
     centralStack_ = new QStackedWidget(this);
 
-    // Page 0: Gateway Welcome Screen
     setupGatewayWelcomePage();
 
-    // Page 1 & 2 Shared Left Resource Bar + Non-Modal Block UI + Right Viewport/Drafting Splitter
     auto* mainWorkspace = new QSplitter(Qt::Horizontal, centralStack_);
     mainWorkspace->setChildrenCollapsible(false);
 
     setupLeftResourceBar();
     mainWorkspace->addWidget(resourceTabs_);
 
-    // Non-Modal Left-Docked NX Block UI Panel (hidden when no command dialog active)
     blockUiPanel_ = new BlockUiDialogPanel(mainWorkspace);
     blockUiPanel_->setMinimumWidth(330);
-    blockUiPanel_->setMaximumWidth(380);
+    blockUiPanel_->setMaximumWidth(390);
     blockUiPanel_->setVisible(false);
     connect(blockUiPanel_, &BlockUiDialogPanel::parametersChanged, this, &MainWindow::onBlockUiPreviewChanged);
     connect(blockUiPanel_, &BlockUiDialogPanel::okRequested, this, [this]() { onBlockUiCommit(false); });
@@ -457,7 +954,6 @@ void MainWindow::setupCentralWorkspace() {
     connect(blockUiPanel_, &BlockUiDialogPanel::cancelRequested, this, &MainWindow::onBlockUiCancel);
     mainWorkspace->addWidget(blockUiPanel_);
 
-    // Right Viewport Container switching between 3D OpenGL Viewport and 2D Paper-Space Drafting Canvas
     auto* viewportStack = new QStackedWidget(mainWorkspace);
     viewportStack->setObjectName("ViewportCanvasStack");
 
@@ -468,24 +964,114 @@ void MainWindow::setupCentralWorkspace() {
     draftingCanvas_->setSheet(&activeSheet());
     draftingCanvas_->setSourceDocuments(partDoc_.get(), assyDoc_.get());
 
-    viewportStack->addWidget(viewport3D_);   // index 0
+    viewportStack->addWidget(viewport3D_);    // index 0
     viewportStack->addWidget(draftingCanvas_); // index 1
     mainWorkspace->addWidget(viewportStack);
 
     mainWorkspace->setStretchFactor(0, 0);
     mainWorkspace->setStretchFactor(1, 0);
     mainWorkspace->setStretchFactor(2, 1);
-    mainWorkspace->setSizes({280, 305, 1015});
+    mainWorkspace->setSizes({280, 325, 995});
 
     centralStack_->addWidget(mainWorkspace); // index 1
 
-    // Wire Viewport3D signals to Block UI Collector, Manipulator, and Status Bar
+    // Multi-Slot Orange (#F57C00) + Cyan (#0284C7) Live Highlights in 3D Viewport!
+    connect(blockUiPanel_, &BlockUiDialogPanel::collectorSlotsUpdated,
+            viewport3D_, &Viewport3D::setDualSlotHighlights);
+
+    // Single-Entity 3D Pick -> Active Collector (with Box-Selection sync guard so box-selected items never double-toggle)
     connect(viewport3D_, &Viewport3D::entityPicked, this, [this](const TopoRef& ref, bool /*multi*/) {
-        if (blockUiPanel_->isCommandActive() && blockUiPanel_->activeCollector()) {
-            blockUiPanel_->activeCollector()->addOrToggleRef(ref);
-            onBlockUiPreviewChanged();
+        if (!blockUiPanel_->isCommandActive()) return;
+        if (winState(this).boxSelectSyncGuard) return;
+
+        if (blockUiPanel_->activeCommandId() == QStringLiteral("UG_ASSY_MOVE_COMPONENT") &&
+            ref.componentInstanceTag != kNullTag) {
+            viewport3D_->setAssemblyMoveComponentTag(ref.componentInstanceTag);
+            for (int i = 0; i < static_cast<int>(assyDoc_->components().size()); ++i) {
+                if (assyDoc_->components()[static_cast<std::size_t>(i)].instanceTag == ref.componentInstanceTag) {
+                    blockUiPanel_->setEnumIndex(QStringLiteral("compIdx"), i);
+                    break;
+                }
+            }
+            return;
+        }
+
+        if (auto* col = blockUiPanel_->activeCollector()) {
+            col->addOrToggleRef(ref);
         }
     });
+
+    // Rubber-Band Box Selection -> Multi-Collectors!
+    connect(viewport3D_, &Viewport3D::boxSelectionCompleted,
+            this, [this](const std::vector<TopoRef>& refs, bool additive) {
+        if (!blockUiPanel_->isCommandActive()) return;
+        auto* col = blockUiPanel_->activeCollector();
+        if (!col || refs.empty()) return;
+
+        std::vector<TopoRef> matching;
+        for (const auto& r : refs) {
+            if (col->expectedKind() == SubshapeKind::Solid || r.kind == col->expectedKind()) {
+                matching.push_back(r);
+            }
+        }
+        const std::vector<TopoRef>& chosen = matching.empty() ? refs : matching;
+
+        if (col->allowMultiple()) {
+            std::vector<TopoRef> merged = additive ? col->selectedRefs() : std::vector<TopoRef>{};
+            for (const auto& r : chosen) {
+                const bool exists = std::any_of(merged.begin(), merged.end(), [&](const TopoRef& e) {
+                    return sameRefIdentity(e, r);
+                });
+                if (!exists) merged.push_back(r);
+            }
+            winState(this).boxSelectSyncGuard = true;
+            col->setSelectedRefs(merged);
+            QTimer::singleShot(0, this, [this]() { winState(this).boxSelectSyncGuard = false; });
+        } else {
+            winState(this).boxSelectSyncGuard = true;
+            col->addOrToggleRef(chosen.front());
+            QTimer::singleShot(0, this, [this]() { winState(this).boxSelectSyncGuard = false; });
+        }
+    });
+
+    // Sketch Constraint Entity Picking -> Live Update in UG_SKETCH_CONSTRAINT Panel
+    connect(viewport3D_, &Viewport3D::sketchConstraintEntitiesPicked,
+            this, [this](const std::vector<std::pair<int, bool>>& picked) {
+        if (blockUiPanel_->isCommandActive() &&
+            blockUiPanel_->activeCommandId() == QStringLiteral("UG_SKETCH_CONSTRAINT")) {
+            blockUiPanel_->setInfoBoxHtml(
+                QStringLiteral("constraintPickedHtml"),
+                formatSketchConstraintPanelHtml(viewport3D_->activeSketch(), picked));
+        }
+    });
+
+    // Assembly 6-DOF Viewport Triad Drag -> Sync Transform Fields & Live Clash Check
+    connect(viewport3D_, &Viewport3D::assemblyComponentMoved,
+            this, [this](SafeTag instanceTag, const RigidTransform& newXf) {
+        if (blockUiPanel_->isCommandActive() &&
+            blockUiPanel_->activeCommandId() == QStringLiteral("UG_ASSY_MOVE_COMPONENT")) {
+            QSignalBlocker blk(blockUiPanel_);
+            blockUiPanel_->setTextValue(QStringLiteral("transX"), QString::number(newXf.trans.x, 'f', 2));
+            blockUiPanel_->setTextValue(QStringLiteral("transY"), QString::number(newXf.trans.y, 'f', 2));
+            blockUiPanel_->setTextValue(QStringLiteral("transZ"), QString::number(newXf.trans.z, 'f', 2));
+            if (blockUiPanel_->boolValue(QStringLiteral("liveClashCheck"))) {
+                const auto pairs = assyDoc_->runInterferenceCheck();
+                std::vector<BrepBody> clashes;
+                for (const auto& p : pairs) {
+                    if (p.interferes) clashes.push_back(p.interferenceVolumeBody);
+                }
+                viewport3D_->setInterferenceBodies(clashes);
+                blockUiPanel_->setInfoBoxHtml(
+                    QStringLiteral("moveClashHtml"),
+                    clashes.empty()
+                        ? QStringLiteral("<b style='color:#15803D;'>✓ 实时间隙检测：无碰撞干涉</b>")
+                        : QStringLiteral("<b style='color:#DC2626;'>⚠ 检测到 %1 处碰撞干涉（已在视口亮红标出）</b>").arg(clashes.size()));
+            }
+        }
+        (void)instanceTag;
+        refreshAllNavigatorsAndViewport(false);
+    });
+
     connect(viewport3D_, &Viewport3D::manipulatorDragged, this, [this](const QString& key, double newVal) {
         if (blockUiPanel_->isCommandActive() && !key.isEmpty()) {
             blockUiPanel_->setTextValue(key, QString::number(newVal, 'f', 2));
@@ -516,7 +1102,7 @@ void MainWindow::setupGatewayWelcomePage() {
     v->setContentsMargins(48, 36, 48, 36);
     v->setSpacing(24);
 
-    auto* heroTitle = new QLabel("欢迎使用 UG / NX Studio 2.0 本地三维工程设计平台", gatewayPage);
+    auto* heroTitle = new QLabel("欢迎使用 UG / NX Studio 3.0 本地三维工程设计平台", gatewayPage);
     heroTitle->setStyleSheet("font-size:24px; font-weight:700; color:#006487;");
     auto* heroSub = new QLabel(
         "基于 OpenCASCADE 8.0.2 工业级 B-Rep 内核与 NX2007 架构规范构建 · 100% 本地离线运行 · 覆盖草图/参数化实体/同步建模/曲面/钣金/装配/国标工程图",
@@ -525,7 +1111,6 @@ void MainWindow::setupGatewayWelcomePage() {
     v->addWidget(heroTitle);
     v->addWidget(heroSub);
 
-    // Row 1: New Blank Templates
     auto* tplGroup = new QGroupBox("新建空白工程模板 (从基准坐标系开始正向设计)", gatewayPage);
     auto* tplRow = new QHBoxLayout(tplGroup);
     auto addCardBtn = [&](QHBoxLayout* row, CadIconId ic, const QString& title, const QString& desc, std::function<void()> fn) {
@@ -561,7 +1146,6 @@ void MainWindow::setupGatewayWelcomePage() {
     });
     v->addWidget(tplGroup);
 
-    // Row 2: Built-in Complete Engineering Showcases
     auto* demoGroup = new QGroupBox("一键加载完整工业样板工程 (全参数化可编辑 / 可展开 / 可爆炸 / 可出图)", gatewayPage);
     auto* demoRow = new QHBoxLayout(demoGroup);
     addCardBtn(demoRow, CadIconId::Extrude, "精密减速器壳体", "表达式+草图+拉伸+孔系+圆角+抽壳", [this]() {
@@ -583,7 +1167,7 @@ void MainWindow::setupGatewayWelcomePage() {
 }
 
 // ============================================================================
-// Left Resource Bar (Part Navigator + Rollback + Assembly + Reuse + Expressions + Sheets)
+// Left Resource Bar (Multi-Body Part Navigator + Assembly + 12x Reuse + Expressions + Sheets)
 // ============================================================================
 void MainWindow::setupLeftResourceBar() {
     resourceTabs_ = new QTabWidget(this);
@@ -591,17 +1175,16 @@ void MainWindow::setupLeftResourceBar() {
     resourceTabs_->setMinimumWidth(265);
     resourceTabs_->setMaximumWidth(360);
 
-    // 1. Part Navigator (FREC Feature Tree + Rollback Bar + Details Table)
+    // 1. Part Navigator (Solid Bodies + Sheet/Curve Bodies + FREC History + Rollback + Details)
     auto* partNavPage = new QWidget(resourceTabs_);
     auto* pnVBox = new QVBoxLayout(partNavPage);
     pnVBox->setContentsMargins(4, 4, 4, 4);
     pnVBox->setSpacing(4);
 
-    auto* pnHeader = new QLabel("部件导航器 (模型历史记录)", partNavPage);
+    auto* pnHeader = new QLabel("部件导航器 (多实体目录与特征历史)", partNavPage);
     pnHeader->setStyleSheet("font-weight:700; color:#006487; padding:2px;");
     pnVBox->addWidget(pnHeader);
 
-    // Rollback Bar Control
     auto* rbFrame = new QFrame(partNavPage);
     auto* rbLayout = new QHBoxLayout(rbFrame);
     rbLayout->setContentsMargins(4, 2, 4, 2);
@@ -617,13 +1200,34 @@ void MainWindow::setupLeftResourceBar() {
     pnVBox->addWidget(rbFrame);
 
     partNavTree_ = new QTreeWidget(partNavPage);
-    partNavTree_->setHeaderLabels({"特征名称 (双击编辑参数)", "状态"});
+    partNavTree_->setHeaderLabels({"实体 / 特征名称", "状态"});
     partNavTree_->header()->setStretchLastSection(false);
     partNavTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     partNavTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     partNavTree_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(partNavTree_, &QTreeWidget::itemDoubleClicked, this, &MainWindow::onPartTreeItemDoubleClicked);
     connect(partNavTree_, &QTreeWidget::customContextMenuRequested, this, &MainWindow::onPartTreeContextMenu);
+    connect(partNavTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item || !viewport3D_) return;
+        const SafeTag bodyTag = static_cast<SafeTag>(item->data(0, kRoleBodyTag).toULongLong());
+        if (bodyTag == kNullTag) return;
+        if (const auto* b = partDoc_->findBody(bodyTag)) {
+            TopoRef ref;
+            ref.kind = b->isSheet ? SubshapeKind::Shell : SubshapeKind::Solid;
+            ref.sceneBodyTag = bodyTag;
+            ref.bodyFeatureTag = b->ownerFeatureTag;
+            ref.transientIndex = 1;
+            ref.centroid = b->brep.boundingBox().center();
+            viewport3D_->setCurrentSelection({ref});
+            if (blockUiPanel_->isCommandActive() && blockUiPanel_->activeCollector()) {
+                const auto ek = blockUiPanel_->activeCollector()->expectedKind();
+                if (ek == SubshapeKind::Solid || ek == SubshapeKind::Shell ||
+                    blockUiPanel_->activeCommandId() == QStringLiteral("UG_ANALYZE_MEASURE")) {
+                    blockUiPanel_->activeCollector()->addOrToggleRef(ref);
+                }
+            }
+        }
+    });
     pnVBox->addWidget(partNavTree_, 2);
 
     detailsPropTable_ = new QTableWidget(0, 2, partNavPage);
@@ -636,37 +1240,115 @@ void MainWindow::setupLeftResourceBar() {
 
     resourceTabs_->addTab(partNavPage, "部件导航器");
 
-    // 2. Assembly & Mates Navigator
+    // 2. Assembly & Mates Navigator (with Context Menus!)
     auto* assyPage = new QWidget(resourceTabs_);
     auto* asVBox = new QVBoxLayout(assyPage);
     asVBox->setContentsMargins(4, 4, 4, 4);
-    asVBox->addWidget(new QLabel("装配组件树 (Assembly Navigator)", assyPage));
+    asVBox->addWidget(new QLabel("装配组件树 (右键固定/隐藏/移动)", assyPage));
     assyNavTree_ = new QTreeWidget(assyPage);
-    assyNavTree_->setHeaderLabels({"组件实例", "材质"});
+    assyNavTree_->setHeaderLabels({"组件实例", "材质 / 状态"});
     assyNavTree_->header()->setStretchLastSection(false);
     assyNavTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     assyNavTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    assyNavTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(assyNavTree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        auto* item = assyNavTree_->itemAt(pos);
+        if (!item) return;
+        const SafeTag instTag = static_cast<SafeTag>(item->data(0, Qt::UserRole).toULongLong());
+        auto* comp = assyDoc_->findComponent(instTag);
+        if (!comp) return;
+
+        QMenu menu(this);
+        menu.addAction(comp->fixed ? "解除固定为浮动组件 (Float)" : "固定空间位姿 (Fix)", [this, instTag]() {
+            if (auto* c = assyDoc_->findComponent(instTag)) {
+                c->fixed = !c->fixed;
+                assyDoc_->solveMates();
+                refreshAllNavigatorsAndViewport(false);
+            }
+        });
+        menu.addAction(comp->visible ? "隐藏组件 (Hide)" : "显示组件 (Show)", [this, instTag]() {
+            if (auto* c = assyDoc_->findComponent(instTag)) {
+                c->visible = !c->visible;
+                refreshAllNavigatorsAndViewport(false);
+            }
+        });
+        menu.addAction("移动组件 (6-DOF Move Triad)...", [this, instTag]() {
+            switchWorkbench(AppWorkbench::Assemblies);
+            viewport3D_->setAssemblyMoveComponentTag(instTag);
+            openBlockUiForCommand("UG_ASSY_MOVE_COMPONENT", kNullTag);
+        });
+        menu.addSeparator();
+        menu.addAction("从装配体移除组件 (Delete)", [this, instTag]() {
+            assyDoc_->removeComponent(instTag);
+            refreshAllNavigatorsAndViewport(false);
+        });
+        menu.exec(assyNavTree_->viewport()->mapToGlobal(pos));
+    });
     asVBox->addWidget(assyNavTree_, 2);
 
-    asVBox->addWidget(new QLabel("装配约束导航器 (Constraint Navigator)", assyPage));
+    asVBox->addWidget(new QLabel("装配约束导航器 (右键翻转对齐/删除)", assyPage));
     mateNavTree_ = new QTreeWidget(assyPage);
     mateNavTree_->setHeaderLabels({"配合类型", "残差 / 状态"});
+    mateNavTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(mateNavTree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        auto* item = mateNavTree_->itemAt(pos);
+        if (!item) return;
+        const SafeTag mateTag = static_cast<SafeTag>(item->data(0, Qt::UserRole).toULongLong());
+        const int rowIdx = mateNavTree_->indexOfTopLevelItem(item);
+        if (rowIdx < 0 || rowIdx >= static_cast<int>(assyDoc_->mates().size())) return;
+
+        QMenu menu(this);
+        menu.addAction("⇄ 反转配合对齐方向 (Flip Alignment)", [this, rowIdx]() {
+            if (rowIdx >= 0 && rowIdx < static_cast<int>(assyDoc_->matesMut().size())) {
+                auto& m = assyDoc_->matesMut()[static_cast<std::size_t>(rowIdx)];
+                m.flipAlignment = !m.flipAlignment;
+                assyDoc_->solveMates();
+                refreshAllNavigatorsAndViewport(false);
+            }
+        });
+        menu.addAction("切换抑制状态 (Suppress / Unsuppress)", [this, rowIdx]() {
+            if (rowIdx >= 0 && rowIdx < static_cast<int>(assyDoc_->matesMut().size())) {
+                auto& m = assyDoc_->matesMut()[static_cast<std::size_t>(rowIdx)];
+                m.suppressed = !m.suppressed;
+                assyDoc_->solveMates();
+                refreshAllNavigatorsAndViewport(false);
+            }
+        });
+        menu.addSeparator();
+        menu.addAction("删除装配约束 (Delete Mate)", [this, mateTag, rowIdx]() {
+            if (mateTag != kNullTag) {
+                assyDoc_->removeMate(mateTag, true);
+            } else if (rowIdx >= 0 && rowIdx < static_cast<int>(assyDoc_->matesMut().size())) {
+                assyDoc_->matesMut().erase(assyDoc_->matesMut().begin() + rowIdx);
+                assyDoc_->solveMates();
+            }
+            refreshAllNavigatorsAndViewport(false);
+        });
+        menu.exec(mateNavTree_->viewport()->mapToGlobal(pos));
+    });
     asVBox->addWidget(mateNavTree_, 1);
     resourceTabs_->addTab(assyPage, "装配导航");
 
-    // 3. Standard Parts Reuse Library
+    // 3. Complete 12-Category GB/ISO Standard Parts Reuse Library
     auto* reusePage = new QWidget(resourceTabs_);
     auto* ruVBox = new QVBoxLayout(reusePage);
     ruVBox->setContentsMargins(4, 4, 4, 4);
-    ruVBox->addWidget(new QLabel("GB/ISO 标准件重用库 (双击生成)", reusePage));
+    ruVBox->addWidget(new QLabel("GB/ISO 标准件重用库 (全12类 · 双击配置生成)", reusePage));
     reuseLibraryList_ = new QListWidget(reusePage);
     struct ReuseEntry { const char* label; const char* cmd; CadIconId icon; };
     const std::vector<ReuseEntry> reuseItems = {
-        {"GB/T 5783 外六角头螺栓 (M4~M24)", "UG_REUSE_HEX_BOLT", CadIconId::ReuseBolt},
-        {"GB/T 70.1 内六角圆柱头螺钉 (M3~M20)", "UG_REUSE_SOCKET_SCREW", CadIconId::ReuseBolt},
-        {"GB/T 6170 I型六角螺母 (M4~M24)", "UG_REUSE_HEX_NUT", CadIconId::ReuseNut},
-        {"GB/T 276 深沟球轴承 (6000~6308)", "UG_REUSE_BEARING", CadIconId::ReuseBearing},
-        {"标准渐开线直齿圆柱齿轮 (参数化齿数/模数)", "UG_REUSE_SPUR_GEAR", CadIconId::ReuseGear},
+        {"GB/T 5783 外六角头螺栓 (M3~M36)", "UG_REUSE_HEX_BOLT", CadIconId::ReuseBolt},
+        {"GB/T 70.1 内六角圆柱头螺钉 (M3~M30)", "UG_REUSE_SOCKET_SCREW", CadIconId::ReuseBolt},
+        {"GB/T 70.3 内六角90°沉头螺钉 (M3~M20)", "UG_REUSE_CSINK_SCREW", CadIconId::ReuseBolt},
+        {"GB/T 6170 I型六角螺母 (M3~M36)", "UG_REUSE_HEX_NUT", CadIconId::ReuseNut},
+        {"GB/T 97.1 标准平垫圈 (M3~M36)", "UG_REUSE_FLAT_WASHER", CadIconId::ReuseNut},
+        {"GB/T 93 标准型弹簧垫圈 (M3~M30)", "UG_REUSE_SPRING_WASHER", CadIconId::ReuseNut},
+        {"GB/T 119.1 圆柱定位销", "UG_REUSE_CYL_PIN", CadIconId::Cylinder},
+        {"GB/T 1096 普通A型圆头平键", "UG_REUSE_FLAT_KEY", CadIconId::Block},
+        {"GB/T 894 轴用弹性挡圈 (卡簧)", "UG_REUSE_RETAINING_RING", CadIconId::ReuseBearing},
+        {"GB/T 276 深沟球轴承 (6000~6310 查表)", "UG_REUSE_BEARING", CadIconId::ReuseBearing},
+        {"标准渐开线直齿/斜齿圆柱齿轮 (含GB1096键槽)", "UG_REUSE_SPUR_GEAR", CadIconId::ReuseGear},
+        {"GB/T 706 型钢与工业铝型材 (角钢/槽钢/工字钢/2020/4040)", "UG_REUSE_STRUCTURAL_BEAM", CadIconId::Extrude},
     };
     for (const auto& r : reuseItems) {
         auto* it = new QListWidgetItem(VectorIcons::icon(r.icon, false), QString::fromUtf8(r.label), reuseLibraryList_);
@@ -707,18 +1389,27 @@ void MainWindow::setupLeftResourceBar() {
             if (!drawingSheets_.empty()) DraftingEngine::updateSheetFromPart(activeSheet(), *partDoc_);
             refreshAllNavigatorsAndViewport(false);
         } else {
-            QMessageBox::warning(this, "表达式错误", QString::fromStdString(res.message));
+            if (!suppressPromptsForTests_) {
+                QMessageBox::warning(this, "表达式错误", QString::fromStdString(res.message));
+            }
             refreshAllNavigatorsAndViewport(false);
         }
     });
     exVBox->addWidget(expressionsTable_, 1);
     resourceTabs_->addTab(exprPage, "表达式");
 
-    // 5. Drawing Sheets Navigator
+    // 5. Drawing Sheets Navigator + Centerline & Annotation Quick Tools
     auto* sheetPage = new QWidget(resourceTabs_);
     auto* shVBox = new QVBoxLayout(sheetPage);
     shVBox->setContentsMargins(4, 4, 4, 4);
-    shVBox->addWidget(new QLabel("工程图纸页导航器", sheetPage));
+    shVBox->setSpacing(5);
+    auto* shTop = new QHBoxLayout();
+    shTop->addWidget(new QLabel("工程图纸页导航器", sheetPage));
+    auto* newSheetBtn = new QPushButton("+ 新建图纸", sheetPage);
+    connect(newSheetBtn, &QPushButton::clicked, this, [this]() { executeCommand("UG_DRAFT_NEW_SHEET"); });
+    shTop->addWidget(newSheetBtn);
+    shVBox->addLayout(shTop);
+
     sheetNavList_ = new QListWidget(sheetPage);
     connect(sheetNavList_, &QListWidget::currentRowChanged, this, [this](int row) {
         if (row >= 0 && row < static_cast<int>(drawingSheets_.size())) {
@@ -728,6 +1419,22 @@ void MainWindow::setupLeftResourceBar() {
         }
     });
     shVBox->addWidget(sheetNavList_, 1);
+
+    auto* clGroup = new QGroupBox("国标中心线与符号辅助工具", sheetPage);
+    auto* clLayout = new QVBoxLayout(clGroup);
+    clLayout->setContentsMargins(6, 6, 6, 6);
+    clLayout->setSpacing(4);
+    auto addDraftHelperBtn = [&](const QString& text, const QString& cmdId) {
+        auto* b = new QPushButton(text, clGroup);
+        connect(b, &QPushButton::clicked, this, [this, cmdId]() { executeCommand(cmdId); });
+        clLayout->addWidget(b);
+    };
+    addDraftHelperBtn("┼ 两平行线对称中心线", "UG_DRAFT_CENTERLINE_SYM");
+    addDraftHelperBtn("◎ 法兰螺栓孔圆周中心线", "UG_DRAFT_CENTERLINE_BOLT");
+    addDraftHelperBtn("R 半径尺寸标注", "UG_DRAFT_RADIUS_DIM");
+    addDraftHelperBtn("✎ 技术引线文字注释", "UG_DRAFT_LEADER_NOTE");
+    shVBox->addWidget(clGroup);
+
     resourceTabs_->addTab(sheetPage, "图纸页");
 }
 
@@ -744,7 +1451,7 @@ void MainWindow::setupStatusBar() {
 }
 
 // ============================================================================
-// Workbench Switching & Full Navigator Refresh
+// Workbench Switching & Multi-Body Navigator Refresh
 // ============================================================================
 void MainWindow::switchWorkbench(AppWorkbench wb) {
     if (currentWorkbench_ == AppWorkbench::SketchTask && wb != AppWorkbench::SketchTask) {
@@ -752,13 +1459,18 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
             viewport3D_->exitSketchTask();
             partDoc_->regenerateAll(nullptr);
         }
+        if (blockUiPanel_ &&
+            (blockUiPanel_->activeCommandId() == QStringLiteral("UG_SKETCH_CONSTRAINT") ||
+             blockUiPanel_->activeCommandId() == QStringLiteral("UG_SKETCH_OFFSET"))) {
+            blockUiPanel_->clearPanel();
+            blockUiPanel_->setVisible(false);
+        }
     }
     if (wb != AppWorkbench::Gateway && wb != AppWorkbench::SketchTask && wb != AppWorkbench::Drafting) {
         previous3DWorkbench_ = wb;
     }
     currentWorkbench_ = wb;
 
-    // Highlight active workbench button in TopChromeBar
     for (auto* btn : topChromeWidget_->findChildren<QToolButton*>()) {
         if (btn->property("ugWorkbench").isValid()) {
             btn->setChecked(btn->property("ugWorkbench").toInt() == static_cast<int>(wb));
@@ -801,27 +1513,89 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
 void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
 
-    // 1. Refresh Part Navigator Tree & Rollback Bar
+    // 1. Refresh Part Navigator Tree: Solid Bodies [N] + Sheet & Curve Bodies [M] + History
     partNavTree_->blockSignals(true);
     partNavTree_->clear();
+
+    std::vector<const SceneBodyObject*> solidBodies;
+    std::vector<const SceneBodyObject*> sheetAndCurveBodies;
+    for (const auto& b : partDoc_->activeBodies()) {
+        if (b.isSheet || b.isCurve) sheetAndCurveBodies.push_back(&b);
+        else solidBodies.push_back(&b);
+    }
+
+    auto* solidFolder = new QTreeWidgetItem(partNavTree_);
+    solidFolder->setText(0, QString("实体 (Solid Bodies [%1])").arg(solidBodies.size()));
+    solidFolder->setIcon(0, VectorIcons::icon(CadIconId::Block, dark));
+    solidFolder->setData(0, kRoleNodeKind, QStringLiteral("folder"));
+    solidFolder->setExpanded(true);
+    for (const auto* sb : solidBodies) {
+        auto* bi = new QTreeWidgetItem(solidFolder);
+        const QString bName = sb->name.empty()
+            ? QString("实体 #%1").arg(sb->bodyTag)
+            : QString::fromStdString(sb->name);
+        bi->setText(0, bName);
+        bi->setData(0, kRoleBodyTag, static_cast<qulonglong>(sb->bodyTag));
+        bi->setData(0, kRoleNodeKind, QStringLiteral("body"));
+        bi->setIcon(0, VectorIcons::icon(CadIconId::Block, dark));
+        const bool vis = partDoc_->layers().isObjectVisible(sb->bodyTag);
+        bi->setText(1, vis ? "👁 显示" : "🚫 隐藏");
+        if (!vis) {
+            bi->setForeground(0, QColor("#94A3B8"));
+            bi->setForeground(1, QColor("#94A3B8"));
+        }
+    }
+
+    auto* sheetFolder = new QTreeWidgetItem(partNavTree_);
+    sheetFolder->setText(0, QString("片体与曲线 (Sheet & Curve Bodies [%1])").arg(sheetAndCurveBodies.size()));
+    sheetFolder->setIcon(0, VectorIcons::icon(CadIconId::SurfThroughCurves, dark));
+    sheetFolder->setData(0, kRoleNodeKind, QStringLiteral("folder"));
+    sheetFolder->setExpanded(!sheetAndCurveBodies.empty());
+    for (const auto* scb : sheetAndCurveBodies) {
+        auto* bi = new QTreeWidgetItem(sheetFolder);
+        const QString bName = scb->name.empty()
+            ? QString("%1 #%2").arg(scb->isCurve ? "空间曲线" : "片体").arg(scb->bodyTag)
+            : QString::fromStdString(scb->name);
+        bi->setText(0, bName);
+        bi->setData(0, kRoleBodyTag, static_cast<qulonglong>(scb->bodyTag));
+        bi->setData(0, kRoleNodeKind, QStringLiteral("body"));
+        bi->setIcon(0, VectorIcons::icon(scb->isCurve ? CadIconId::Curve3DSpline : CadIconId::SurfThroughCurves, dark));
+        const bool vis = partDoc_->layers().isObjectVisible(scb->bodyTag);
+        bi->setText(1, vis ? (scb->isCurve ? "╱ 曲线" : "▱ 片体") : "🚫 隐藏");
+        if (!vis) {
+            bi->setForeground(0, QColor("#94A3B8"));
+        }
+    }
+
     const auto& feats = partDoc_->features();
     const int rbIdx = (partDoc_->rollbackIndex() < 0)
         ? static_cast<int>(feats.size()) - 1
         : partDoc_->rollbackIndex();
 
+    auto* historyFolder = new QTreeWidgetItem(partNavTree_);
+    historyFolder->setText(0, QString("模型特征历史 (History [%1])").arg(feats.size()));
+    historyFolder->setIcon(0, VectorIcons::icon(CadIconId::AppModeling, dark));
+    historyFolder->setData(0, kRoleNodeKind, QStringLiteral("folder"));
+    historyFolder->setExpanded(true);
+
     for (int i = 0; i < static_cast<int>(feats.size()); ++i) {
-        const auto& f = feats[i];
-        auto* item = new QTreeWidgetItem(partNavTree_);
+        const auto& f = feats[static_cast<std::size_t>(i)];
+        auto* item = new QTreeWidgetItem(historyFolder);
         item->setText(0, QString::fromStdString(f.name));
-        item->setData(0, Qt::UserRole, static_cast<qulonglong>(f.tag));
+        item->setData(0, kRoleFeatureTag, static_cast<qulonglong>(f.tag));
+        item->setData(0, kRoleNodeKind, QStringLiteral("feature"));
 
         CadIconId ic = CadIconId::Extrude;
         switch (f.kind) {
         case FeatureKind::DatumCsys: ic = CadIconId::DatumCsys; break;
         case FeatureKind::DatumPlane: ic = CadIconId::DatumPlane; break;
+        case FeatureKind::DatumAxis: ic = CadIconId::DatumAxis; break;
         case FeatureKind::Sketch: ic = CadIconId::SketchCreate; break;
         case FeatureKind::Extrude: ic = CadIconId::Extrude; break;
         case FeatureKind::Revolve: ic = CadIconId::Revolve; break;
+        case FeatureKind::Sweep: ic = CadIconId::Sweep; break;
+        case FeatureKind::Tube: ic = CadIconId::Tube; break;
+        case FeatureKind::Loft: ic = CadIconId::Loft; break;
         case FeatureKind::Hole: ic = CadIconId::Hole; break;
         case FeatureKind::HelicalThread: ic = CadIconId::Thread; break;
         case FeatureKind::EdgeBlend: ic = CadIconId::EdgeBlend; break;
@@ -829,13 +1603,25 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
         case FeatureKind::Shell: ic = CadIconId::Shell; break;
         case FeatureKind::Draft: ic = CadIconId::Draft; break;
         case FeatureKind::Rib: ic = CadIconId::Rib; break;
+        case FeatureKind::Boolean: ic = CadIconId::BoolSubtract; break;
+        case FeatureKind::SplitBody: ic = CadIconId::SplitBody; break;
         case FeatureKind::Pattern: ic = CadIconId::PatternCircular; break;
         case FeatureKind::Mirror: ic = CadIconId::MirrorBody; break;
+        case FeatureKind::Cone: ic = CadIconId::Cone; break;
+        case FeatureKind::Sphere: ic = CadIconId::Sphere; break;
+        case FeatureKind::Cylinder: ic = CadIconId::Cylinder; break;
+        case FeatureKind::Curve3D: ic = CadIconId::CurveHelix; break;
+        case FeatureKind::SurfaceBuilder: ic = CadIconId::SurfThroughCurves; break;
+        case FeatureKind::TrimSheet: ic = CadIconId::SurfTrim; break;
+        case FeatureKind::SewSheets: ic = CadIconId::SurfSew; break;
+        case FeatureKind::ThickenSheet: ic = CadIconId::SurfThicken; break;
         case FeatureKind::SheetMetalPart:
         case FeatureKind::ContourFlange: ic = CadIconId::SmdFlange; break;
         case FeatureKind::SyncDeleteFace: ic = CadIconId::SyncDeleteFace; break;
         case FeatureKind::SyncPullFace: ic = CadIconId::SyncPullFace; break;
         case FeatureKind::SyncMoveFace: ic = CadIconId::SyncMoveFace; break;
+        case FeatureKind::SyncResizeCylinder: ic = CadIconId::SyncResizeFace; break;
+        case FeatureKind::SyncResizeBlend: ic = CadIconId::SyncResizeBlend; break;
         default: ic = CadIconId::Block; break;
         }
         item->setIcon(0, VectorIcons::icon(ic, dark));
@@ -875,6 +1661,7 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
     };
     addPropRow("当前零件", QString::fromStdString(partDoc_->partName()));
     addPropRow("工程材料", QString::fromStdString(partDoc_->material().nameZh));
+    addPropRow("活动实体/片体", QString("%1 实体 / %2 片体曲线").arg(solidBodies.size()).arg(sheetAndCurveBodies.size()));
     if (const auto* bodyObj = partDoc_->primarySolidBody()) {
         const auto mp = AnalysisOps::computeMassProperties(bodyObj->brep, partDoc_->material());
         addPropRow("拓扑面 / 边数", QString("%1 面 / %2 边").arg(bodyObj->brep.faceCount()).arg(bodyObj->brep.edgeCount()));
@@ -908,15 +1695,30 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
     assyNavTree_->clear();
     for (const auto& c : assyDoc_->components()) {
         auto* it = new QTreeWidgetItem(assyNavTree_);
+        it->setData(0, Qt::UserRole, static_cast<qulonglong>(c.instanceTag));
         it->setIcon(0, VectorIcons::icon(CadIconId::AppModeling, dark));
         it->setText(0, QString::fromStdString(c.instanceName));
-        it->setText(1, c.part ? QString::fromStdString(c.part->material().nameZh) : "组件");
+        QString state = c.part ? QString::fromStdString(c.part->material().nameZh) : QStringLiteral("组件");
+        if (c.fixed) state += QStringLiteral(" [固定]");
+        if (!c.visible) {
+            state += QStringLiteral(" [隐藏]");
+            it->setForeground(0, QColor("#94A3B8"));
+        }
+        it->setText(1, state);
     }
     mateNavTree_->clear();
     for (const auto& m : assyDoc_->mates()) {
         auto* it = new QTreeWidgetItem(mateNavTree_);
-        it->setText(0, QString::fromStdString(m.name));
-        it->setText(1, m.satisfied ? QString("✓ 满足 (err=%1)").arg(m.residualError, 0, 'g', 2) : "⚠ 冲突");
+        it->setData(0, Qt::UserRole, static_cast<qulonglong>(m.mateTag));
+        QString label = QString::fromStdString(m.name);
+        if (m.flipAlignment) label += QStringLiteral(" [反向]");
+        it->setText(0, label);
+        if (m.suppressed) {
+            it->setText(1, "⏸ 抑制");
+            it->setForeground(0, QColor("#94A3B8"));
+        } else {
+            it->setText(1, m.satisfied ? QString("✓ 满足 (err=%1)").arg(m.residualError, 0, 'g', 2) : "⚠ 冲突");
+        }
     }
 
     // 5. Refresh Drawing Sheets List
@@ -938,7 +1740,7 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
 }
 
 // ============================================================================
-// Part Navigator Interactions (Double-Click Parametric Edit, Context Menu, Rollback)
+// Part Navigator Interactions (Body Context Menu + Parametric Feature Edit)
 // ============================================================================
 void MainWindow::onRollbackSliderChanged(int value) {
     const int lastIdx = static_cast<int>(partDoc_->features().size()) - 1;
@@ -948,30 +1750,66 @@ void MainWindow::onRollbackSliderChanged(int value) {
 
 void MainWindow::onPartTreeItemDoubleClicked(QTreeWidgetItem* item, int /*column*/) {
     if (!item) return;
-    const SafeTag tag = static_cast<SafeTag>(item->data(0, Qt::UserRole).toULongLong());
+
+    const SafeTag bodyTag = static_cast<SafeTag>(item->data(0, kRoleBodyTag).toULongLong());
+    if (bodyTag != kNullTag) {
+        const bool vis = partDoc_->layers().isObjectVisible(bodyTag);
+        if (vis) partDoc_->layers().hideObjects({bodyTag});
+        else partDoc_->layers().showObjects({bodyTag});
+        refreshAllNavigatorsAndViewport(false);
+        return;
+    }
+
+    const SafeTag tag = static_cast<SafeTag>(item->data(0, kRoleFeatureTag).toULongLong());
+    if (tag == kNullTag) return;
     auto* f = partDoc_->findFeature(tag);
     if (!f) return;
 
     if (f->kind == FeatureKind::Sketch && f->ownedSketch) {
         switchWorkbench(AppWorkbench::SketchTask);
         viewport3D_->enterSketchTask(f->ownedSketch.get(), f->tag);
-        promptStatusLabel_->setText(QString("已进入【%1】交互草图环境 — 绘制或修改尺寸后点击【完成草图】自动更新下游特征").arg(QString::fromStdString(f->name)));
+        promptStatusLabel_->setText(
+            QString("已进入【%1】交互草图环境 — 绘制或修改尺寸后点击【完成草图】自动更新下游特征")
+                .arg(QString::fromStdString(f->name)));
         return;
     }
 
-    // Map FeatureKind back to its Block UI command for true in-place historical editing!
     switch (f->kind) {
-    case FeatureKind::Extrude: openBlockUiForCommand("UG_MODELING_EXTRUDED_FEATURE", tag); break;
-    case FeatureKind::Revolve: openBlockUiForCommand("UG_MODELING_REVOLVED_FEATURE", tag); break;
-    case FeatureKind::Hole: openBlockUiForCommand("UG_MODELING_HOLE_FEATURE", tag); break;
-    case FeatureKind::EdgeBlend: openBlockUiForCommand("UG_MODELING_BLENDS_EDGE", tag); break;
-    case FeatureKind::Chamfer: openBlockUiForCommand("UG_MODELING_CHAMFER_FEATURE", tag); break;
-    case FeatureKind::Shell: openBlockUiForCommand("UG_MODELING_HOLLOW_FEATURE", tag); break;
-    case FeatureKind::Block: openBlockUiForCommand("UG_MODELING_BLOCK_FEATURE", tag); break;
-    case FeatureKind::Cylinder: openBlockUiForCommand("UG_MODELING_CYLINDER_FEATURE", tag); break;
-    case FeatureKind::Pattern: openBlockUiForCommand("UG_MODELING_PATTERN_CIRCULAR", tag); break;
-    case FeatureKind::SyncPullFace: openBlockUiForCommand("UG_ADM_PULL_FACE", tag); break;
+    case FeatureKind::Extrude:            openBlockUiForCommand("UG_MODELING_EXTRUDED_FEATURE", tag); break;
+    case FeatureKind::Revolve:            openBlockUiForCommand("UG_MODELING_REVOLVED_FEATURE", tag); break;
+    case FeatureKind::Sweep:              openBlockUiForCommand("UG_MODELING_SWEEP_FEATURE", tag); break;
+    case FeatureKind::Tube:               openBlockUiForCommand("UG_MODELING_TUBE_FEATURE", tag); break;
+    case FeatureKind::Loft:               openBlockUiForCommand("UG_MODELING_LOFT_FEATURE", tag); break;
+    case FeatureKind::Hole:               openBlockUiForCommand("UG_MODELING_HOLE_FEATURE", tag); break;
+    case FeatureKind::HelicalThread:      openBlockUiForCommand("UG_MODELING_THREAD_FEATURE", tag); break;
+    case FeatureKind::EdgeBlend:          openBlockUiForCommand("UG_MODELING_BLENDS_EDGE", tag); break;
+    case FeatureKind::Chamfer:            openBlockUiForCommand("UG_MODELING_CHAMFER_FEATURE", tag); break;
+    case FeatureKind::Shell:              openBlockUiForCommand("UG_MODELING_HOLLOW_FEATURE", tag); break;
+    case FeatureKind::Draft:              openBlockUiForCommand("UG_MODELING_DRAFT_FEATURE", tag); break;
+    case FeatureKind::Rib:                openBlockUiForCommand("UG_MODELING_RIB_FEATURE", tag); break;
+    case FeatureKind::Block:              openBlockUiForCommand("UG_MODELING_BLOCK_FEATURE", tag); break;
+    case FeatureKind::Cylinder:           openBlockUiForCommand("UG_MODELING_CYLINDER_FEATURE", tag); break;
+    case FeatureKind::Cone:               openBlockUiForCommand("UG_MODELING_CONE_FEATURE", tag); break;
+    case FeatureKind::Sphere:             openBlockUiForCommand("UG_MODELING_SPHERE_FEATURE", tag); break;
+    case FeatureKind::Boolean:            openBlockUiForCommand("UG_MODELING_SUBTRACT", tag); break;
+    case FeatureKind::SplitBody:          openBlockUiForCommand("UG_MODELING_SPLIT_FEATURE", tag); break;
+    case FeatureKind::Pattern:            openBlockUiForCommand("UG_MODELING_PATTERN_CIRCULAR", tag); break;
+    case FeatureKind::Mirror:             openBlockUiForCommand("UG_MODELING_MIRROR_FEATURE", tag); break;
+    case FeatureKind::DatumPlane:         openBlockUiForCommand("UG_DATUM_PLANE", tag); break;
+    case FeatureKind::DatumAxis:          openBlockUiForCommand("UG_DATUM_AXIS", tag); break;
+    case FeatureKind::DatumCsys:          openBlockUiForCommand("UG_DATUM_CSYS", tag); break;
+    case FeatureKind::SyncDeleteFace:     openBlockUiForCommand("UG_ADM_DELETE_FACE", tag); break;
+    case FeatureKind::SyncPullFace:       openBlockUiForCommand("UG_ADM_PULL_FACE", tag); break;
+    case FeatureKind::SyncMoveFace:       openBlockUiForCommand("UG_ADM_MOVE_FACE", tag); break;
+    case FeatureKind::SyncResizeCylinder: openBlockUiForCommand("UG_ADM_RESIZE_FACE", tag); break;
+    case FeatureKind::SyncResizeBlend:    openBlockUiForCommand("UG_ADM_RESIZE_BLEND", tag); break;
+    case FeatureKind::Curve3D:            openBlockUiForCommand("UG_CURVE_HELIX", tag); break;
+    case FeatureKind::ThickenSheet:       openBlockUiForCommand("UG_SURF_THICKEN", tag); break;
+    case FeatureKind::TrimSheet:          openBlockUiForCommand("UG_SURF_TRIM", tag); break;
+    case FeatureKind::ContourFlange:      openBlockUiForCommand("UG_SMD_CONTOUR_FLANGE", tag); break;
+    case FeatureKind::SheetMetalPart:     openBlockUiForCommand("UG_SMD_TAB", tag); break;
     default: {
+        if (suppressPromptsForTests_) return;
         bool ok = false;
         const QString edited = QInputDialog::getMultiLineText(
             this,
@@ -992,7 +1830,104 @@ void MainWindow::onPartTreeItemDoubleClicked(QTreeWidgetItem* item, int /*column
 void MainWindow::onPartTreeContextMenu(const QPoint& pos) {
     auto* item = partNavTree_->itemAt(pos);
     if (!item) return;
-    const SafeTag tag = static_cast<SafeTag>(item->data(0, Qt::UserRole).toULongLong());
+
+    // 1. Multi-Body Node Context Menu (Show/Hide Ctrl+B, Color/Translucency Ctrl+J, Material, Mass, Export STEP/STL)
+    const SafeTag bodyTag = static_cast<SafeTag>(item->data(0, kRoleBodyTag).toULongLong());
+    if (bodyTag != kNullTag) {
+        const auto* bodyObj = partDoc_->findBody(bodyTag);
+        if (!bodyObj) return;
+
+        QMenu bMenu(this);
+        const bool isVis = partDoc_->layers().isObjectVisible(bodyTag);
+        bMenu.addAction(isVis ? "隐藏此实体/片体 (Ctrl+B)" : "显示此实体/片体 (Ctrl+B)", [this, bodyTag, isVis]() {
+            if (isVis) partDoc_->layers().hideObjects({bodyTag});
+            else partDoc_->layers().showObjects({bodyTag});
+            refreshAllNavigatorsAndViewport(false);
+        });
+        bMenu.addAction("颜色与透明度设置 (Ctrl+J)...", [this, bodyTag]() {
+            ObjectDisplayProps props = partDoc_->layers().objectProps(bodyTag);
+            if (!suppressPromptsForTests_) {
+                QDialog dlg(this);
+                dlg.setWindowTitle("编辑对象显示 — 颜色、图层与透明度 (Ctrl+J)");
+                auto* form = new QFormLayout(&dlg);
+                QColor chosenColor = QColor::fromRgbF(props.color.r, props.color.g, props.color.b);
+                auto* colorBtn = new QPushButton("选择外观颜色...", &dlg);
+                colorBtn->setStyleSheet(QString("background-color:%1; color:#FFFFFF; font-weight:bold;").arg(chosenColor.name()));
+                connect(colorBtn, &QPushButton::clicked, &dlg, [&]() {
+                    const QColor c = QColorDialog::getColor(chosenColor, &dlg, "选择实体表面颜色");
+                    if (c.isValid()) {
+                        chosenColor = c;
+                        colorBtn->setStyleSheet(QString("background-color:%1; color:#FFFFFF; font-weight:bold;").arg(chosenColor.name()));
+                    }
+                });
+                auto* transSpin = new QSpinBox(&dlg);
+                transSpin->setRange(0, 90);
+                transSpin->setSuffix(" %");
+                transSpin->setValue(props.translucencyPercent);
+                auto* layerSpin = new QSpinBox(&dlg);
+                layerSpin->setRange(1, 256);
+                layerSpin->setValue(props.layer);
+                form->addRow("实体颜色:", colorBtn);
+                form->addRow("半透明度 (0~90%):", transSpin);
+                form->addRow("所属图层 (1~256):", layerSpin);
+                auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+                connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+                connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+                form->addRow(bb);
+                if (dlg.exec() != QDialog::Accepted) return;
+                props.color = ColorRgba{
+                    static_cast<float>(chosenColor.redF()),
+                    static_cast<float>(chosenColor.greenF()),
+                    static_cast<float>(chosenColor.blueF()),
+                    1.0f};
+                props.hasCustomColor = true;
+                props.translucencyPercent = transSpin->value();
+                props.layer = layerSpin->value();
+            } else {
+                props.hasCustomColor = true;
+                props.translucencyPercent = 30;
+            }
+            partDoc_->layers().setObjectProps(bodyTag, props);
+            refreshAllNavigatorsAndViewport(false);
+        });
+        bMenu.addAction("指派工程材料...", [this]() { executeCommand("UG_TOOLS_MATERIAL"); });
+        bMenu.addAction("测量该实体质量属性与惯性张量...", [this, bodyTag]() {
+            if (const auto* b = partDoc_->findBody(bodyTag)) {
+                TopoRef r;
+                r.kind = SubshapeKind::Solid;
+                r.sceneBodyTag = bodyTag;
+                viewport3D_->setCurrentSelection({r});
+                executeCommand("UG_ANALYZE_MASS_PROPS");
+            }
+        });
+        bMenu.addSeparator();
+        bMenu.addAction("单独导出此实体为 STEP / STL...", [this, bodyTag]() {
+            const auto* b = partDoc_->findBody(bodyTag);
+            if (!b) return;
+            const QString defName = QString::fromStdString((b->name.empty() ? "body" : b->name) + ".step");
+            const QString path = suppressPromptsForTests_
+                ? QDir::temp().filePath("ugnx_single_body_export.step")
+                : QFileDialog::getSaveFileName(this, "单独导出选定实体", defName, "STEP AP242 (*.step);;STL 网格 (*.stl)");
+            if (path.isEmpty()) return;
+            std::string err;
+            ErrorCode rc = ErrorCode::Ok;
+            if (path.endsWith(".stl", Qt::CaseInsensitive)) {
+                rc = CadExchange::exportStl(path.toStdString(), {b->brep}, true, 0.05, &err);
+            } else {
+                std::vector<ImportedStepItem> items{{b->name, b->brep, partDoc_->material().baseColor, true}};
+                rc = CadExchange::exportStep(path.toStdString(), items, StepSchemaVersion::AP242, &err);
+            }
+            promptStatusLabel_->setText(rc == ErrorCode::Ok
+                ? ("已单独导出实体至: " + path)
+                : ("导出失败: " + QString::fromStdString(err)));
+        });
+        bMenu.exec(partNavTree_->viewport()->mapToGlobal(pos));
+        return;
+    }
+
+    // 2. Feature History Item Context Menu
+    const SafeTag tag = static_cast<SafeTag>(item->data(0, kRoleFeatureTag).toULongLong());
+    if (tag == kNullTag) return;
     auto* f = partDoc_->findFeature(tag);
     if (!f) return;
 
@@ -1031,9 +1966,253 @@ void MainWindow::onCommandFinderReturnPressed() {
 }
 
 // ============================================================================
-// Non-Modal Block UI Styler Dialog Construction & Live 3D SIMPL Preview
+// True Non-Modal Dual-Slot 【测量 (UG_ANALYZE_MEASURE)】 Panel & 3D Overlay
+// ============================================================================
+void MainWindow::updateMeasurePanelAndOverlay() {
+    if (!blockUiPanel_ || !viewport3D_ ||
+        blockUiPanel_->activeCommandId() != QStringLiteral("UG_ANALYZE_MEASURE")) {
+        return;
+    }
+
+    const auto refs1 = blockUiPanel_->collectorRefs(QStringLiteral("obj1"));
+    const auto refs2 = blockUiPanel_->collectorRefs(QStringLiteral("obj2"));
+    const bool showDelta = blockUiPanel_->boolValue(QStringLiteral("showDeltaXYZ"));
+
+    // Case 0: Neither slot picked yet -> show whole-part summary & clear 3D overlay
+    if (refs1.empty() && refs2.empty()) {
+        viewport3D_->clearMeasurementOverlay();
+        QString html = QStringLiteral(
+            "<div style='line-height:1.5;'>"
+            "<b>操作提示：</b><br/>"
+            "1. 在三维视口点选<span style='color:#E87400;font-weight:bold;'>【对象 1 (橙色)】</span>查看单图元直径 Φ、面积、长度或质心；<br/>"
+            "2. 自动切换后点选<span style='color:#0284C7;font-weight:bold;'>【对象 2 (青色)】</span>实时测量<b>最小空间距离</b>、<b>圆孔轴心距</b>、<b>法向夹角</b>与 <b>ΔX/ΔY/ΔZ</b>。");
+        if (const auto* b = partDoc_->primarySolidBody()) {
+            const auto mp = AnalysisOps::computeMassProperties(b->brep, partDoc_->material());
+            const auto bb = b->brep.boundingBox();
+            html += QStringLiteral(
+                "<hr style='border:none;border-top:1px solid #CBD5E1;margin:6px 0;'/>"
+                "<b>当前主实体概览 (%1):</b><br/>"
+                "• 包络尺寸: %2 × %3 × %4 mm<br/>"
+                "• 精确体积: %5 mm³ (%6 cm³)<br/>"
+                "• 精确质量: <b>%7 kg</b> (%8)")
+                .arg(QString::fromStdString(partDoc_->partName()))
+                .arg(bb.size().x, 0, 'f', 2).arg(bb.size().y, 0, 'f', 2).arg(bb.size().z, 0, 'f', 2)
+                .arg(mp.volumeMm3, 0, 'f', 2).arg(mp.volumeMm3 / 1000.0, 0, 'f', 3)
+                .arg(mp.massKg, 0, 'f', 4)
+                .arg(QString::fromStdString(partDoc_->material().nameZh));
+        }
+        html += QStringLiteral("</div>");
+        blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
+        blockUiPanel_->setStatusBanner(QStringLiteral("请在视口点选【对象 1】开始精确 B-Rep 测量"), false);
+        return;
+    }
+
+    // Case 1: Single entity picked (either obj1 or obj2)
+    if (refs1.empty() || refs2.empty()) {
+        const TopoRef& singleRef = !refs1.empty() ? refs1.front() : refs2.front();
+        const bool isObj1 = !refs1.empty();
+        const auto ctx = resolveEntityContext(singleRef, *partDoc_, assyDoc_.get(), currentWorkbench_);
+        if (!ctx.body) {
+            viewport3D_->clearMeasurementOverlay();
+            blockUiPanel_->setStatusBanner(QStringLiteral("未找到可解析的目标实体"), true);
+            return;
+        }
+
+        const SingleEntityMeasurement m = AnalysisOps::inspectSingleEntity(
+            *ctx.body, singleRef, ctx.material, ctx.worldXf);
+
+        QString html = QStringLiteral("<table width='100%' cellspacing='2' cellpadding='2' style='font-size:8.8pt;'>");
+        html += QStringLiteral("<tr><td colspan='2'><b style='color:%1;'>[%2] %3</b> <span style='color:#64748B;'>(%4)</span></td></tr>")
+            .arg(isObj1 ? "#E87400" : "#0284C7")
+            .arg(isObj1 ? "对象 1" : "对象 2")
+            .arg(QString::fromStdString(m.summaryTitleZh.empty() ? "几何图元" : m.summaryTitleZh))
+            .arg(QString::fromStdString(ctx.ownerName));
+
+        if (m.hasDiameter) {
+            html += QStringLiteral(
+                "<tr><td><b>直径 Φ / 半径 R:</b></td>"
+                "<td><b style='color:#0284C7;font-size:10pt;'>Φ %1 mm</b> (R %2 mm)</td></tr>")
+                .arg(m.diameterMm, 0, 'f', 4)
+                .arg(m.radiusMm, 0, 'f', 4);
+        }
+        if (m.areaMm2 > 1e-9) {
+            html += QStringLiteral("<tr><td>精确表面积:</td><td><b>%1 mm²</b> (%2 cm²)</td></tr>")
+                .arg(m.areaMm2, 0, 'f', 3)
+                .arg(m.areaMm2 / 100.0, 0, 'f', 3);
+        }
+        if (m.lengthOrPerimeterMm > 1e-9) {
+            html += QStringLiteral("<tr><td>弧长 / 周长:</td><td><b>%1 mm</b></td></tr>")
+                .arg(m.lengthOrPerimeterMm, 0, 'f', 4);
+        }
+        if (m.volumeMm3 > 1e-9) {
+            html += QStringLiteral("<tr><td>体积 / 质量:</td><td><b>%1 cm³</b> / <b>%2 kg</b></td></tr>")
+                .arg(m.volumeMm3 / 1000.0, 0, 'f', 3)
+                .arg(m.massKg, 0, 'f', 4);
+        }
+        html += QStringLiteral("<tr><td>特征关键点:</td><td>(%1, %2, %3) mm</td></tr>")
+            .arg(m.keyPoint.x, 0, 'f', 3)
+            .arg(m.keyPoint.y, 0, 'f', 3)
+            .arg(m.keyPoint.z, 0, 'f', 3);
+        html += QStringLiteral("<tr><td>法向 / 轴向:</td><td>(%1, %2, %3)</td></tr>")
+            .arg(m.directionOrNormal.x, 0, 'f', 3)
+            .arg(m.directionOrNormal.y, 0, 'f', 3)
+            .arg(m.directionOrNormal.z, 0, 'f', 3);
+        html += QStringLiteral(
+            "<tr><td colspan='2' style='color:#006487;padding-top:4px;'>"
+            "💡 继续点选第二个特征即可测最小距离、孔心距与夹角</td></tr></table>");
+
+        blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
+
+        MeasurementOverlay3D ov;
+        ov.active = true;
+        ov.isDualEntity = false;
+        ov.pointA = m.keyPoint;
+        if (m.hasDiameter) {
+            ov.primaryValueMm = m.diameterMm;
+            ov.badgeText = QStringLiteral("Φ%1 mm (R%2)")
+                .arg(m.diameterMm, 0, 'f', 3)
+                .arg(m.radiusMm, 0, 'f', 3);
+        } else if (m.areaMm2 > 1e-6) {
+            ov.primaryValueMm = m.areaMm2;
+            ov.badgeText = QStringLiteral("面积 %1 mm²").arg(m.areaMm2, 0, 'f', 2);
+        } else if (m.lengthOrPerimeterMm > 1e-6) {
+            ov.primaryValueMm = m.lengthOrPerimeterMm;
+            ov.badgeText = QStringLiteral("长度 %1 mm").arg(m.lengthOrPerimeterMm, 0, 'f', 3);
+        } else {
+            ov.badgeText = QStringLiteral("点 (%1, %2, %3)")
+                .arg(m.keyPoint.x, 0, 'f', 2)
+                .arg(m.keyPoint.y, 0, 'f', 2)
+                .arg(m.keyPoint.z, 0, 'f', 2);
+        }
+        ov.subBadgeText = QStringLiteral("XYZ: (%1, %2, %3) mm")
+            .arg(m.keyPoint.x, 0, 'f', 2)
+            .arg(m.keyPoint.y, 0, 'f', 2)
+            .arg(m.keyPoint.z, 0, 'f', 2);
+        viewport3D_->setMeasurementOverlay(ov);
+        blockUiPanel_->setStatusBanner(ov.badgeText + QStringLiteral(" — 请继续点选【对象 2】"), false);
+        return;
+    }
+
+    // Case 2: Dual-Entity Measurement (Object 1 Orange <-> Object 2 Cyan)
+    const TopoRef& refA = refs1.front();
+    const TopoRef& refB = refs2.front();
+    const auto ctxA = resolveEntityContext(refA, *partDoc_, assyDoc_.get(), currentWorkbench_);
+    const auto ctxB = resolveEntityContext(refB, *partDoc_, assyDoc_.get(), currentWorkbench_);
+    if (!ctxA.body || !ctxB.body) {
+        viewport3D_->clearMeasurementOverlay();
+        blockUiPanel_->setStatusBanner(QStringLiteral("无法解析所选测量实体"), true);
+        return;
+    }
+
+    const auto dmRes = AnalysisOps::measureBetweenRefs(
+        *ctxA.body, refA, *ctxB.body, refB, ctxA.worldXf, ctxB.worldXf);
+    if (!dmRes.ok()) {
+        viewport3D_->clearMeasurementOverlay();
+        blockUiPanel_->setStatusBanner(QString::fromStdString(dmRes.message), true);
+        return;
+    }
+
+    const DistanceMeasurement& dm = *dmRes.value;
+    const SingleEntityMeasurement mA = AnalysisOps::inspectSingleEntity(*ctxA.body, refA, ctxA.material, ctxA.worldXf);
+    const SingleEntityMeasurement mB = AnalysisOps::inspectSingleEntity(*ctxB.body, refB, ctxB.material, ctxB.worldXf);
+
+    QString relationText = QString::fromStdString(dm.relationSummaryZh);
+    if (relationText.trimmed().isEmpty()) {
+        if (dm.isConcentricOrCoaxial) relationText = QStringLiteral("同轴 / 同心");
+        else if (dm.isParallel) relationText = QStringLiteral("平行");
+        else if (std::abs(dm.angleBetweenNormalsOrAxesDeg - 90.0) < 0.05) relationText = QStringLiteral("垂直 (90°)");
+        else if (dm.minDistanceMm < 1e-5) relationText = QStringLiteral("相交 / 贴合接触");
+        else relationText = QStringLiteral("空间一般位置");
+    }
+
+    QString html = QStringLiteral("<table width='100%' cellspacing='2' cellpadding='2' style='font-size:8.8pt;'>"
+        "<tr><td><span style='color:#E87400;font-weight:700;'>● 对象 1:</span></td><td>%1%2</td></tr>"
+        "<tr><td><span style='color:#0284C7;font-weight:700;'>● 对象 2:</span></td><td>%3%4</td></tr>"
+        "<tr><td colspan='2'><hr style='border:none;border-top:1px solid #CBD5E1;margin:3px 0;'/></td></tr>"
+        "<tr><td><b>最小空间距离 d<sub>min</sub>:</b></td>"
+        "<td><b style='font-size:10.5pt;color:#0F172A;'>%5 mm</b></td></tr>")
+        .arg(QString::fromStdString(mA.summaryTitleZh.empty() ? ctxA.ownerName : mA.summaryTitleZh))
+        .arg(mA.hasDiameter ? QStringLiteral(" (Φ%1)").arg(mA.diameterMm, 0, 'f', 2) : QString())
+        .arg(QString::fromStdString(mB.summaryTitleZh.empty() ? ctxB.ownerName : mB.summaryTitleZh))
+        .arg(mB.hasDiameter ? QStringLiteral(" (Φ%1)").arg(mB.diameterMm, 0, 'f', 2) : QString())
+        .arg(dm.minDistanceMm, 0, 'f', 4);
+
+    if (dm.hasAxisOrCenterDistance) {
+        html += QStringLiteral(
+            "<tr><td><b style='color:#0284C7;'>孔轴心距 / 圆心距 d<sub>center</sub>:</b></td>"
+            "<td><b style='font-size:10.8pt;color:#0284C7;'>%1 mm</b></td></tr>")
+            .arg(dm.centerOrAxisDistanceMm, 0, 'f', 4);
+    }
+    html += QStringLiteral(
+        "<tr><td><b>法向 / 轴线夹角 θ:</b></td><td><b>%1°</b></td></tr>"
+        "<tr><td><b>几何关系:</b></td><td><b style='color:#006487;'>%2</b></td></tr>")
+        .arg(dm.angleBetweenNormalsOrAxesDeg, 0, 'f', 3)
+        .arg(relationText);
+
+    if (showDelta) {
+        html += QStringLiteral(
+            "<tr><td><b>正交分量 ΔXYZ:</b></td>"
+            "<td><span style='color:#DC2626;font-weight:700;'>ΔX=%1</span>  "
+            "<span style='color:#16A34A;font-weight:700;'>ΔY=%2</span>  "
+            "<span style='color:#2563EB;font-weight:700;'>ΔZ=%3</span> mm</td></tr>")
+            .arg(dm.deltaXYZ.x, 0, 'f', 3)
+            .arg(dm.deltaXYZ.y, 0, 'f', 3)
+            .arg(dm.deltaXYZ.z, 0, 'f', 3);
+    }
+    html += QStringLiteral(
+        "<tr><td>最近点 P1:</td><td>(%1, %2, %3) mm</td></tr>"
+        "<tr><td>最近点 P2:</td><td>(%4, %5, %6) mm</td></tr></table>")
+        .arg(dm.pointOnA.x, 0, 'f', 2).arg(dm.pointOnA.y, 0, 'f', 2).arg(dm.pointOnA.z, 0, 'f', 2)
+        .arg(dm.pointOnB.x, 0, 'f', 2).arg(dm.pointOnB.y, 0, 'f', 2).arg(dm.pointOnB.z, 0, 'f', 2);
+
+    blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
+
+    MeasurementOverlay3D ov;
+    ov.active = true;
+    ov.isDualEntity = true;
+    ov.pointA = dm.pointOnA;
+    ov.pointB = dm.pointOnB;
+    ov.showDeltaXYZ = showDelta;
+    ov.hasCenterAxis = dm.hasAxisOrCenterDistance;
+    ov.centerA = dm.centerPointA;
+    ov.centerB = dm.centerPointB;
+    ov.primaryValueMm = dm.minDistanceMm;
+    ov.secondaryAngleDeg = dm.angleBetweenNormalsOrAxesDeg;
+    ov.badgeText = dm.hasAxisOrCenterDistance
+        ? QStringLiteral("d_min = %1 mm  |  中心距 = %2 mm")
+            .arg(dm.minDistanceMm, 0, 'f', 3)
+            .arg(dm.centerOrAxisDistanceMm, 0, 'f', 3)
+        : QStringLiteral("最小距离 d = %1 mm").arg(dm.minDistanceMm, 0, 'f', 3);
+    ov.subBadgeText = QStringLiteral("θ = %1° (%2)  Δ(%3, %4, %5)")
+        .arg(dm.angleBetweenNormalsOrAxesDeg, 0, 'f', 2)
+        .arg(relationText)
+        .arg(dm.deltaXYZ.x, 0, 'f', 2)
+        .arg(dm.deltaXYZ.y, 0, 'f', 2)
+        .arg(dm.deltaXYZ.z, 0, 'f', 2);
+    viewport3D_->setMeasurementOverlay(ov);
+
+    blockUiPanel_->setStatusBanner(QStringLiteral("✓ ") + ov.badgeText, false);
+}
+
+// ============================================================================
+// Non-Modal Block UI Styler Dialog Construction (All Modeling, Curve, Surface,
+// SMD, Assembly, Analysis, PMI & Section Commands)
 // ============================================================================
 void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFeatureTag) {
+    // Capture pre-selection BEFORE clearing previous panel state
+    const std::vector<TopoRef> preSelection = viewport3D_ ? viewport3D_->currentSelection() : std::vector<TopoRef>{};
+
+    if (viewport3D_) {
+        viewport3D_->clearPreviewBody();
+        viewport3D_->hideManipulator();
+        viewport3D_->clearMeasurementOverlay();
+        if (commandId != QStringLiteral("UG_ASSY_MOVE_COMPONENT")) {
+            viewport3D_->setAssemblyMoveComponentTag(kNullTag);
+        }
+    }
+    winState(this).previewPmiTag = kNullTag;
+    winState(this).savedAssyTransforms.clear();
+
     previewUndoMark_ = partDoc_->undoManager().setMark(
         UndoVisibility::InternalMark, "DialogPreview", partDoc_->serializeToJsonString());
 
@@ -1051,6 +2230,175 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         }
     }
 
+    // --- 1. Non-Modal Dual-Entity Measure ---
+    if (commandId == "UG_ANALYZE_MEASURE") {
+        auto* gSel = blockUiPanel_->addBlockGroup("双槽智能测量选择 (橙色对象1 ↔ 青色对象2)");
+        auto* c1 = blockUiPanel_->addCollector(gSel, "obj1", "对象 1 — 点选任意面 / 边 / 顶点 / 实体", SubshapeKind::Face, false);
+        auto* c2 = blockUiPanel_->addCollector(gSel, "obj2", "对象 2 — 再点选第二个特征测距离/孔心距/夹角", SubshapeKind::Face, false);
+        blockUiPanel_->addToggle(gSel, "showDeltaXYZ", "显示 ΔX / ΔY / ΔZ 正交分量", true);
+        blockUiPanel_->addActionButton(gSel, "清空重选 (Clear && Re-pick)", [this, c1, c2]() {
+            {
+                QSignalBlocker b1(c1);
+                QSignalBlocker b2(c2);
+                c1->clearRefs();
+                c2->clearRefs();
+            }
+            blockUiPanel_->activateCollector("obj1");
+            viewport3D_->setDualSlotHighlights({}, {});
+            viewport3D_->clearMeasurementOverlay();
+            updateMeasurePanelAndOverlay();
+        });
+
+        auto* gOut = blockUiPanel_->addBlockGroup("精确 B-Rep 几何与工程测量读数");
+        blockUiPanel_->addReadOnlyInfoBox(gOut, "measureHtml", "");
+
+        if (preSelection.size() == 1) {
+            c1->setSelectedRefs({preSelection[0]});
+            blockUiPanel_->activateCollector("obj2");
+        } else if (preSelection.size() >= 2) {
+            c1->setSelectedRefs({preSelection[0]});
+            c2->setSelectedRefs({preSelection[1]});
+            blockUiPanel_->activateCollector("obj2");
+        } else {
+            blockUiPanel_->activateCollector("obj1");
+        }
+        updateMeasurePanelAndOverlay();
+        return;
+    }
+
+    // --- 2. Mass Properties + Full 3x3 Inertia Tensor Report ---
+    if (commandId == "UG_ANALYZE_MASS_PROPS") {
+        auto* g = blockUiPanel_->addBlockGroup("精确体积 / 质心 / 3×3 惯性张量分析 (BRepGProp)");
+        auto* col = blockUiPanel_->addCollector(g, "targetBody", "指定单个实体 (留空则汇总当前主实体)", SubshapeKind::Solid, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        blockUiPanel_->addReadOnlyInfoBox(g, "massHtml", "");
+        onBlockUiPreviewChanged();
+        return;
+    }
+
+    // --- 3. 2-Body 3D Deviation Gauge Heatmap ---
+    if (commandId == "UG_ANALYZE_DEVIATION") {
+        auto* g = blockUiPanel_->addBlockGroup("双实体三维法向偏差云图比对 (Deviation Gauge)");
+        auto* cRef = blockUiPanel_->addCollector(g, "refBody", "基准参考体 (Reference Body — 橙色)", SubshapeKind::Solid, false);
+        auto* cCmp = blockUiPanel_->addCollector(g, "cmpBody", "待检比对体 (Compared Body — 青色)", SubshapeKind::Solid, false);
+        if (preSelection.size() >= 2) {
+            cRef->setSelectedRefs({preSelection[0]});
+            cCmp->setSelectedRefs({preSelection[1]});
+        } else if (partDoc_->activeBodies().size() >= 2) {
+            TopoRef r0; r0.kind = SubshapeKind::Solid; r0.sceneBodyTag = partDoc_->activeBodies()[0].bodyTag;
+            TopoRef r1; r1.kind = SubshapeKind::Solid; r1.sceneBodyTag = partDoc_->activeBodies()[1].bodyTag;
+            cRef->setSelectedRefs({r0});
+            cCmp->setSelectedRefs({r1});
+        }
+        blockUiPanel_->addReadOnlyInfoBox(g, "devStatsHtml", "");
+        onBlockUiPreviewChanged();
+        return;
+    }
+
+    // --- 4. Sketch Constraint Interactive Panel & Sketch Offset Panel ---
+    if (commandId == "UG_SKETCH_CONSTRAINT") {
+        auto* gPick = blockUiPanel_->addBlockGroup("草图几何约束构建器 (视口点选 1~3 个图元)");
+        blockUiPanel_->addReadOnlyInfoBox(
+            gPick, "constraintPickedHtml",
+            formatSketchConstraintPanelHtml(viewport3D_->activeSketch(), viewport3D_->pickedSketchEntities()));
+
+        const std::vector<std::pair<QString, SketchConstraintKind>> kConstraintOptions = {
+            {"水平 (Horizontal — 单直线/两点)", SketchConstraintKind::Horizontal},
+            {"竖直 (Vertical — 单直线/两点)", SketchConstraintKind::Vertical},
+            {"固定 (Fixed — 点或曲线)", SketchConstraintKind::Fixed},
+            {"重合 (Coincident — 两点)", SketchConstraintKind::Coincident},
+            {"点在曲线上 (Point on Curve)", SketchConstraintKind::PointOnCurve},
+            {"相切 (Tangent — 两曲线)", SketchConstraintKind::Tangent},
+            {"同心 (Concentric — 两圆/圆弧)", SketchConstraintKind::Concentric},
+            {"平行 (Parallel — 两直线)", SketchConstraintKind::Parallel},
+            {"垂直 (Perpendicular — 两直线)", SketchConstraintKind::Perpendicular},
+            {"共线 (Collinear — 两直线)", SketchConstraintKind::Collinear},
+            {"中点 (Midpoint — 点与直线)", SketchConstraintKind::Midpoint},
+            {"等长 (Equal Length — 两直线)", SketchConstraintKind::EqualLength},
+            {"等半径 (Equal Radius — 两圆弧)", SketchConstraintKind::EqualRadius},
+            {"对称 (Symmetric — 2图元+对称轴)", SketchConstraintKind::Symmetric},
+        };
+        QStringList cLabels;
+        for (const auto& kv : kConstraintOptions) cLabels << kv.first;
+        blockUiPanel_->addEnumCombo(gPick, "constraintKindIdx", "几何约束类型", cLabels, 3);
+
+        auto applyChosenKind = [this, kConstraintOptions](SketchConstraintKind kind) {
+            Sketch* sk = viewport3D_->activeSketch();
+            if (!sk) return;
+            const auto picked = viewport3D_->pickedSketchEntities();
+            auto res = SketchSolverAndTools::applyInteractiveConstraint(*sk, kind, picked);
+            if (res.ok()) {
+                viewport3D_->clearPickedSketchEntities();
+                viewport3D_->reSolveActiveSketch();
+                blockUiPanel_->setStatusBanner(
+                    QStringLiteral("✓ 已施加【%1】并重算自由度")
+                        .arg(QString::fromStdString(SketchSolverAndTools::constraintDisplayNameZh(kind))),
+                    false);
+            } else {
+                blockUiPanel_->setStatusBanner(QString::fromStdString(res.message), true);
+            }
+            blockUiPanel_->setInfoBoxHtml(
+                "constraintPickedHtml",
+                formatSketchConstraintPanelHtml(sk, viewport3D_->pickedSketchEntities()));
+        };
+
+        blockUiPanel_->addActionButton(gPick, "✓ 对已选草图图元施加上述约束", [this, kConstraintOptions, applyChosenKind]() {
+            const int idx = std::clamp(blockUiPanel_->enumIndex("constraintKindIdx"), 0, static_cast<int>(kConstraintOptions.size()) - 1);
+            applyChosenKind(kConstraintOptions[static_cast<std::size_t>(idx)].second);
+        });
+        blockUiPanel_->addActionButton(gPick, "快捷: 水平 (H)", [applyChosenKind]() { applyChosenKind(SketchConstraintKind::Horizontal); });
+        blockUiPanel_->addActionButton(gPick, "快捷: 竖直 (V)", [applyChosenKind]() { applyChosenKind(SketchConstraintKind::Vertical); });
+        blockUiPanel_->addActionButton(gPick, "快捷: 相切 (Tangent)", [applyChosenKind]() { applyChosenKind(SketchConstraintKind::Tangent); });
+        blockUiPanel_->addActionButton(gPick, "快捷: 垂直 (⊥)", [applyChosenKind]() { applyChosenKind(SketchConstraintKind::Perpendicular); });
+        blockUiPanel_->addActionButton(gPick, "快捷: 同心 (◎)", [applyChosenKind]() { applyChosenKind(SketchConstraintKind::Concentric); });
+        blockUiPanel_->addActionButton(gPick, "清空已选图元", [this]() {
+            viewport3D_->clearPickedSketchEntities();
+            blockUiPanel_->setInfoBoxHtml(
+                "constraintPickedHtml",
+                formatSketchConstraintPanelHtml(viewport3D_->activeSketch(), {}));
+        });
+
+        auto* gDel = blockUiPanel_->addBlockGroup("管理与删除已有约束");
+        blockUiPanel_->addExpressionField(gDel, "deleteConstraintId", "要删除的约束 #ID (0=末尾)", "0", "");
+        blockUiPanel_->addActionButton(gDel, "删除指定草图约束", [this]() {
+            Sketch* sk = viewport3D_->activeSketch();
+            if (!sk || sk->constraints().empty()) return;
+            int targetId = static_cast<int>(blockUiPanel_->evalDouble("deleteConstraintId", partDoc_->expressions(), 0.0));
+            if (targetId <= 0) targetId = sk->constraints().back().id;
+            if (sk->removeConstraint(targetId)) {
+                viewport3D_->reSolveActiveSketch();
+                blockUiPanel_->setInfoBoxHtml(
+                    "constraintPickedHtml",
+                    formatSketchConstraintPanelHtml(sk, viewport3D_->pickedSketchEntities()));
+                blockUiPanel_->setStatusBanner(QStringLiteral("已删除约束 #%1").arg(targetId), false);
+            }
+        });
+        blockUiPanel_->setStatusBanner("草图几何约束模式已开启：在视口点选点/曲线后点击施加约束", false);
+        return;
+    }
+
+    if (commandId == "UG_SKETCH_OFFSET") {
+        auto* g = blockUiPanel_->addBlockGroup("草图等距偏置曲线 (Offset Curve)");
+        blockUiPanel_->addExpressionField(g, "offsetDistMm", "偏置距离", "5.0", "mm");
+        blockUiPanel_->addToggle(g, "reverseOffset", "反向内侧偏置", false);
+        blockUiPanel_->addActionButton(g, "一键等距偏置当前草图轮廓链", [this]() {
+            Sketch* sk = viewport3D_->activeSketch();
+            if (!sk) return;
+            std::vector<int> ids;
+            for (const auto& c : sk->curves()) {
+                if (!c.construction) ids.push_back(c.id);
+            }
+            const double d = blockUiPanel_->evalDouble("offsetDistMm", partDoc_->expressions(), 5.0)
+                * (blockUiPanel_->boolValue("reverseOffset") ? -1.0 : 1.0);
+            const auto created = SketchSolverAndTools::offsetChain(*sk, ids, d);
+            viewport3D_->reSolveActiveSketch();
+            blockUiPanel_->setStatusBanner(QStringLiteral("已生成 %1 条等距偏置草图曲线").arg(created.size()), false);
+        });
+        blockUiPanel_->setStatusBanner("可在视口直接点击草图曲线偏置，或点击上方按钮整链等距偏置", false);
+        return;
+    }
+
+    // --- 5. Parametric Solid Modeling & Datums ---
     if (commandId == "UG_MODELING_EXTRUDED_FEATURE") {
         auto* gSec = blockUiPanel_->addBlockGroup("截面与方向 (Section)");
         QStringList skNames;
@@ -1060,12 +2408,12 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         for (const auto& f : partDoc_->features()) {
             if (f.kind == FeatureKind::Sketch) {
                 if (f.tag == existingSkTag) defSkIdx = static_cast<int>(skTags.size());
-                else if (existingSkTag == kNullTag) defSkIdx = static_cast<int>(skTags.size()); // latest sketch
+                else if (existingSkTag == kNullTag) defSkIdx = static_cast<int>(skTags.size());
                 skNames << QString("%1 [#%2]").arg(QString::fromStdString(f.name)).arg(f.tag);
                 skTags.push_back(f.tag);
             }
         }
-        if (skNames.isEmpty()) skNames << "(自动创建默认矩形截面 80x50)";
+        if (skNames.isEmpty()) skNames << "(自动创建默认矩形截面 80×50)";
         blockUiPanel_->addEnumCombo(gSec, "sketchIdx", "草图截面", skNames, defSkIdx);
         blockUiPanel_->addToggle(gSec, "reverseDirection", "反向拉伸方向", existingPj.value("reverseDirection", false));
 
@@ -1083,15 +2431,6 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         blockUiPanel_->addExpressionField(gBool, "draftAngleDeg", "侧面拔模角", QString::number(existingPj.value("draftAngleDeg", 0.0)), "deg");
         blockUiPanel_->addToggle(gBool, "thinWall", "薄壁偏置拉伸", existingPj.value("thinWall", false));
         blockUiPanel_->addExpressionField(gBool, "thinWallOuterOffsetMm", "薄壁厚度", QString::number(existingPj.value("thinWallOuterOffsetMm", 2.0)), "mm");
-
-        // Show 3D Direct Manipulation Arrow Handle in Viewport3D!
-        ManipulatorHandle3D h;
-        h.visible = true;
-        h.origin = {0.0, 0.0, 0.0};
-        h.direction = {0.0, 0.0, 1.0};
-        h.currentValue = blockUiPanel_->evalDouble("endDistanceMm", partDoc_->expressions(), 30.0);
-        h.parameterKey = "endDistanceMm";
-        viewport3D_->setManipulator(h);
     }
     else if (commandId == "UG_MODELING_REVOLVED_FEATURE") {
         auto* g = blockUiPanel_->addBlockGroup("旋转截面与轴 (Section & Axis)");
@@ -1103,48 +2442,165 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         blockUiPanel_->addEnumCombo(g, "sketchIdx", "草图截面", skNames, std::max(0, static_cast<int>(skNames.size()) - 1));
         blockUiPanel_->addEnumCombo(g, "axisPreset", "旋转轴方向", {"YC 轴", "XC 轴", "ZC 轴"}, 0);
         blockUiPanel_->addExpressionField(g, "endAngleDeg", "旋转角度", QString::number(existingPj.value("endAngleDeg", 360.0)), "deg");
-        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
+        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建独立体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
     }
     else if (commandId == "UG_MODELING_HOLE_FEATURE") {
-        auto* gPos = blockUiPanel_->addBlockGroup("位置与规格 (Position & Form)");
-        auto* col = blockUiPanel_->addCollector(gPos, "face", "点选打孔放置平面 (可选)", SubshapeKind::Face, false);
+        auto* gPos = blockUiPanel_->addBlockGroup("打孔位置与国标规格 (GB/ISO StandardsDb)");
+        auto* col = blockUiPanel_->addCollector(gPos, "face", "点选打孔平面 (精确落点即为孔中心!)", SubshapeKind::Face, false);
         if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
-        else if (!viewport3D_->currentSelection().empty()) col->setSelectedRefs({viewport3D_->currentSelection().front()});
+        else if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
         blockUiPanel_->activateCollector("face");
 
-        blockUiPanel_->addEnumCombo(gPos, "holeType", "孔类型", {"常规简单孔", "沉头孔 (Counterbore)", "埋头孔 (Countersink)", "国标公制螺纹孔 (Tapped M)"}, existingPj.value("holeType", 1));
-        blockUiPanel_->addExpressionField(gPos, "diameterMm", "主孔径 / 螺纹公称直径", QString::number(existingPj.value("diameterMm", 10.0)), "mm");
+        auto* holeTypeCb = blockUiPanel_->addEnumCombo(
+            gPos, "holeType", "孔类型",
+            {"常规简单通孔", "沉头孔 (GB/T 70.1)", "埋头孔 (GB/T 70.3 90°)", "国标公制螺纹孔 (Tapped M)"},
+            existingPj.value("holeType", 1));
+
+        const QStringList stdItems = buildStandardThreadComboItems();
+        auto* stdCb = blockUiPanel_->addEnumCombo(gPos, "stdSpecIdx", "国标规格 (GB/ISO)", stdItems, 0);
+
+        blockUiPanel_->addExpressionField(gPos, "diameterMm", "主孔径 / 螺纹公称直径", QString::number(existingPj.value("diameterMm", 9.0)), "mm");
         blockUiPanel_->addExpressionField(gPos, "depthMm", "孔深", QString::number(existingPj.value("depthMm", 24.0)), "mm");
         blockUiPanel_->addToggle(gPos, "throughAll", "贯通全部 (Through Body)", existingPj.value("throughAll", false));
-        auto* gCb = blockUiPanel_->addBlockGroup("沉头 / 埋头 / 钻尖参数");
-        blockUiPanel_->addExpressionField(gCb, "cboreDiameterMm", "沉头直径", QString::number(existingPj.value("cboreDiameterMm", 18.0)), "mm");
-        blockUiPanel_->addExpressionField(gCb, "cboreDepthMm", "沉头深度", QString::number(existingPj.value("cboreDepthMm", 6.0)), "mm");
-        blockUiPanel_->addExpressionField(gCb, "threadPitchMm", "螺距 (螺纹孔时)", QString::number(existingPj.value("threadPitchMm", 1.5)), "mm");
+
+        auto* gCb = blockUiPanel_->addBlockGroup("沉头 / 埋头 / 螺纹底孔参数");
+        blockUiPanel_->addExpressionField(gCb, "cboreDiameterMm", "沉头直径 Φ", QString::number(existingPj.value("cboreDiameterMm", 14.5)), "mm");
+        blockUiPanel_->addExpressionField(gCb, "cboreDepthMm", "沉头深度 H", QString::number(existingPj.value("cboreDepthMm", 8.4)), "mm");
+        blockUiPanel_->addExpressionField(gCb, "csinkDiameterMm", "埋头直径 Φ", QString::number(existingPj.value("csinkDiameterMm", 16.5)), "mm");
+        blockUiPanel_->addExpressionField(gCb, "csinkAngleDeg", "埋头锥角", QString::number(existingPj.value("csinkAngleDeg", 90.0)), "deg");
+        blockUiPanel_->addExpressionField(gCb, "threadPitchMm", "螺距 P", QString::number(existingPj.value("threadPitchMm", 1.25)), "mm");
         blockUiPanel_->addToggle(gCb, "modelHelicalThread", "切削真实三维螺旋螺纹牙", existingPj.value("modelHelicalThread", false));
+        blockUiPanel_->addReadOnlyInfoBox(gCb, "stdHoleInfoHtml",
+            "<span style='color:#64748B;'>选择上方【国标规格 (M3~M24 / G1/4)】自动查表填入底孔、通孔与沉头尺寸</span>");
+
+        auto applyStdHoleSpec = [this, stdItems]() {
+            const int sIdx = blockUiPanel_->enumIndex("stdSpecIdx");
+            if (sIdx <= 0 || sIdx >= stdItems.size()) return;
+            const QString des = stdItems[sIdx];
+            const MetricThreadSpec sp = StandardsDb::findThread(des.toStdString());
+            const int hType = blockUiPanel_->enumIndex("holeType");
+
+            QSignalBlocker blk(blockUiPanel_);
+            if (hType == static_cast<int>(HoleType::TappedMetric)) {
+                blockUiPanel_->setTextValue("diameterMm", QString::number(sp.nominalDiaMm, 'f', 3));
+            } else {
+                blockUiPanel_->setTextValue("diameterMm", QString::number(sp.clearanceMediumMm, 'f', 2));
+            }
+            blockUiPanel_->setTextValue("cboreDiameterMm", QString::number(sp.cboreDiaSocketMm, 'f', 2));
+            blockUiPanel_->setTextValue("cboreDepthMm", QString::number(sp.cboreDepthSocketMm, 'f', 2));
+            blockUiPanel_->setTextValue("csinkDiameterMm", QString::number(sp.csinkDia90Mm, 'f', 2));
+            blockUiPanel_->setTextValue("threadPitchMm", QString::number(sp.pitchMm, 'f', 3));
+            blockUiPanel_->setInfoBoxHtml(
+                "stdHoleInfoHtml",
+                QStringLiteral(
+                    "<b>GB/T 196 · %1 查表参数:</b><br/>"
+                    "• 攻丝钻头底孔 D1 = <b style='color:#0284C7;'>Φ%2 mm</b> (螺距 P=%3)<br/>"
+                    "• GB/T 5277 中级装配通孔 = <b>Φ%4 mm</b> (精级 Φ%5)<br/>"
+                    "• GB/T 70.1 内六角沉头 = <b>Φ%6 × 深 %7 mm</b><br/>"
+                    "• GB/T 70.3 90°埋头直径 = <b>Φ%8 mm</b>")
+                    .arg(QString::fromStdString(sp.designation))
+                    .arg(sp.tapDrillDiaMm, 0, 'f', 2)
+                    .arg(sp.pitchMm, 0, 'f', 2)
+                    .arg(sp.clearanceMediumMm, 0, 'f', 2)
+                    .arg(sp.clearanceCloseMm, 0, 'f', 2)
+                    .arg(sp.cboreDiaSocketMm, 0, 'f', 2)
+                    .arg(sp.cboreDepthSocketMm, 0, 'f', 2)
+                    .arg(sp.csinkDia90Mm, 0, 'f', 2));
+        };
+        connect(stdCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, applyStdHoleSpec](int) {
+            applyStdHoleSpec();
+            onBlockUiPreviewChanged();
+        });
+        connect(holeTypeCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, applyStdHoleSpec](int) {
+            applyStdHoleSpec();
+            onBlockUiPreviewChanged();
+        });
+    }
+    else if (commandId == "UG_MODELING_THREAD_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("三维螺旋牙型螺纹 (StandardsDb + cutHelicalThread)");
+        auto* col = blockUiPanel_->addCollector(g, "cylFace", "点选圆柱轴外表面或圆孔内壁", SubshapeKind::Face, false);
+        if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
+        else if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+
+        const QStringList stdItems = buildStandardThreadComboItems();
+        auto* stdCb = blockUiPanel_->addEnumCombo(g, "stdSpecIdx", "国标规格 (GB/ISO)", stdItems, 5); // M8 default
+        blockUiPanel_->addExpressionField(g, "nominalDiaMm", "公称直径 d", QString::number(existingPj.value("nominalDiaMm", 12.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "pitchMm", "螺距 P", QString::number(existingPj.value("pitchMm", 1.75)), "mm");
+        blockUiPanel_->addExpressionField(g, "lengthMm", "有效螺纹长度", QString::number(existingPj.value("lengthMm", 18.0)), "mm");
+        blockUiPanel_->addToggle(g, "internalThread", "内螺纹 (螺孔内壁牙型)", existingPj.value("internalThread", true));
+
+        connect(stdCb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, stdItems](int sIdx) {
+            if (sIdx <= 0 || sIdx >= stdItems.size()) return;
+            const auto sp = StandardsDb::findThread(stdItems[sIdx].toStdString());
+            {
+                QSignalBlocker blk(blockUiPanel_);
+                blockUiPanel_->setTextValue("nominalDiaMm", QString::number(sp.nominalDiaMm, 'f', 3));
+                blockUiPanel_->setTextValue("pitchMm", QString::number(sp.pitchMm, 'f', 3));
+            }
+            onBlockUiPreviewChanged();
+        });
+        connect(col, &SelectionCollectorWidget::selectionModified, this, [this, col]() {
+            if (col->selectedRefs().empty()) return;
+            const auto* bObj = resolvePartBodyForRef(*partDoc_, col->selectedRefs().front());
+            if (!bObj) return;
+            const int fIdx = bObj->brep.resolveFaceRef(col->selectedRefs().front());
+            if (fIdx >= 1) {
+                const auto fi = bObj->brep.inspectFace(fIdx);
+                if (fi.radius > 0.5) {
+                    const auto sp = StandardsDb::findClosestMetricCoarse(fi.radius * 2.0);
+                    QSignalBlocker blk(blockUiPanel_);
+                    blockUiPanel_->setTextValue("nominalDiaMm", QString::number(sp.nominalDiaMm, 'f', 3));
+                    blockUiPanel_->setTextValue("pitchMm", QString::number(sp.pitchMm, 'f', 3));
+                }
+            }
+        });
+    }
+    else if (commandId == "UG_MODELING_SWEEP_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("沿引导线扫掠 (Sweep Along Guide)");
+        auto* cSec = blockUiPanel_->addCollector(g, "secRef", "截面曲线/边 (留空则用下方圆截面)", SubshapeKind::Edge, false);
+        auto* cGuide = blockUiPanel_->addCollector(g, "guideRef", "三维引导路径边 (留空则用空间引导弧)", SubshapeKind::Edge, false);
+        if (preSelection.size() == 1) cGuide->setSelectedRefs({preSelection[0]});
+        else if (preSelection.size() >= 2) { cSec->setSelectedRefs({preSelection[0]}); cGuide->setSelectedRefs({preSelection[1]}); }
+        blockUiPanel_->addExpressionField(g, "sectionRadiusMm", "默认圆形截面半径", "5.0", "mm");
+        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建独立体)", "求和 (Unite)", "求差 (Subtract)", "求交 (Intersect)"}, 0);
+    }
+    else if (commandId == "UG_MODELING_TUBE_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("三维圆管 / 线缆特征 (Tube)");
+        auto* col = blockUiPanel_->addCollector(g, "pathEdge", "点选三维路径曲线或模型边", SubshapeKind::Edge, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        QStringList crvList{"(优先使用点选边，或自动空间弯管路径)"};
+        for (const auto& f : partDoc_->features()) {
+            if (f.kind == FeatureKind::Curve3D || f.kind == FeatureKind::Sketch) {
+                crvList << QString("%1 [#%2]").arg(QString::fromStdString(f.name)).arg(f.tag);
+            }
+        }
+        blockUiPanel_->addEnumCombo(g, "spineFeatIdx", "已有曲线特征", crvList, static_cast<int>(crvList.size()) - 1);
+        blockUiPanel_->addExpressionField(g, "outerDiameterMm", "外径 OD", QString::number(existingPj.value("outerDiameterMm", 10.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "innerDiameterMm", "内径 ID (0=实心杆)", QString::number(existingPj.value("innerDiameterMm", 6.0)), "mm");
+    }
+    else if (commandId == "UG_MODELING_LOFT_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("多截面放样通过曲线组 (Loft)");
+        auto* col = blockUiPanel_->addCollector(g, "loftRefs", "点选多个截面平面或环边 (或自动组合草图)", SubshapeKind::Face, true);
+        if (!preSelection.empty()) col->setSelectedRefs(preSelection);
+        blockUiPanel_->addExpressionField(g, "loftHeightMm", "自动双截面放样高度", "55.0", "mm");
+        blockUiPanel_->addExpressionField(g, "topScaleRatio", "顶部截面缩放比", "0.55", "");
+        blockUiPanel_->addToggle(g, "makeSolid", "生成封闭实体 (否则为片体)", existingPj.value("makeSolid", true));
+        blockUiPanel_->addToggle(g, "ruled", "直纹线性过渡 (Ruled)", existingPj.value("ruled", false));
     }
     else if (commandId == "UG_MODELING_BLENDS_EDGE") {
         auto* g = blockUiPanel_->addBlockGroup("要倒圆的边与半径 (Edge Blend)");
-        auto* col = blockUiPanel_->addCollector(g, "edges", "在视口点选一条或多条边", SubshapeKind::Edge, true);
+        auto* col = blockUiPanel_->addCollector(g, "edges", "在视口点选或框选一条或多条边", SubshapeKind::Edge, true);
         if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
-        else if (!viewport3D_->currentSelection().empty()) col->setSelectedRefs(viewport3D_->currentSelection());
+        else if (!preSelection.empty()) col->setSelectedRefs(preSelection);
         blockUiPanel_->activateCollector("edges");
-
         blockUiPanel_->addExpressionField(g, "radiusStartMm", "起始半径 R1", QString::number(existingPj.value("radiusStartMm", 4.0)), "mm");
         blockUiPanel_->addExpressionField(g, "radiusEndMm", "结束半径 R2 (不同则为变半径)", QString::number(existingPj.value("radiusEndMm", 4.0)), "mm");
-
-        ManipulatorHandle3D h;
-        h.visible = true;
-        h.origin = {0.0, 0.0, 20.0};
-        h.direction = {1.0, 0.0, 0.0};
-        h.currentValue = existingPj.value("radiusStartMm", 4.0);
-        h.parameterKey = "radiusStartMm";
-        viewport3D_->setManipulator(h);
     }
     else if (commandId == "UG_MODELING_CHAMFER_FEATURE") {
         auto* g = blockUiPanel_->addBlockGroup("边倒斜角 (Chamfer)");
-        auto* col = blockUiPanel_->addCollector(g, "edges", "点选要倒斜角的边", SubshapeKind::Edge, true);
+        auto* col = blockUiPanel_->addCollector(g, "edges", "点选或框选要倒斜角的边", SubshapeKind::Edge, true);
         if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
-        else if (!viewport3D_->currentSelection().empty()) col->setSelectedRefs(viewport3D_->currentSelection());
+        else if (!preSelection.empty()) col->setSelectedRefs(preSelection);
         blockUiPanel_->activateCollector("edges");
         blockUiPanel_->addEnumCombo(g, "mode", "横截面方式", {"对称 (Symmetric)", "非对称双距离", "偏置与角度"}, existingPj.value("mode", 0));
         blockUiPanel_->addExpressionField(g, "distance1Mm", "距离 1", QString::number(existingPj.value("distance1Mm", 2.0)), "mm");
@@ -1155,22 +2611,93 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         auto* g = blockUiPanel_->addBlockGroup("抽壳掏空 (Shell)");
         auto* col = blockUiPanel_->addCollector(g, "faces", "点选要移除穿透的表面", SubshapeKind::Face, true);
         if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
-        else if (!viewport3D_->currentSelection().empty()) col->setSelectedRefs(viewport3D_->currentSelection());
+        else if (!preSelection.empty()) col->setSelectedRefs(preSelection);
         blockUiPanel_->activateCollector("faces");
         blockUiPanel_->addExpressionField(g, "thicknessMm", "默认壁厚", QString::number(existingPj.value("thicknessMm", 3.0)), "mm");
     }
+    else if (commandId == "UG_MODELING_DRAFT_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("模具侧壁拔模斜度 (Draft)");
+        auto* cFaces = blockUiPanel_->addCollector(g, "draftFaces", "点选要赋予拔模斜度的侧壁面 (橙色)", SubshapeKind::Face, true);
+        auto* cNeut = blockUiPanel_->addCollector(g, "neutralFace", "点选中性基准面 (青色，可选)", SubshapeKind::Face, false);
+        if (!existingRefs.empty()) cFaces->setSelectedRefs(existingRefs);
+        else if (!preSelection.empty()) cFaces->setSelectedRefs(preSelection);
+        (void)cNeut;
+        blockUiPanel_->activateCollector("draftFaces");
+        blockUiPanel_->addEnumCombo(g, "pullPreset", "脱模方向", {"+ZC", "-ZC", "+XC", "-XC", "+YC", "-YC", "当前工具栏矢量方向"}, 0);
+        blockUiPanel_->addExpressionField(g, "angleDeg", "拔模角度", QString::number(existingPj.value("angleDeg", 3.0)), "deg");
+    }
+    else if (commandId == "UG_MODELING_RIB_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("加强筋板特征 (Rib)");
+        QStringList skNames{"(自动生成正中竖向加强筋截面)"};
+        for (const auto& f : partDoc_->features()) {
+            if (f.kind == FeatureKind::Sketch) skNames << QString("%1 [#%2]").arg(QString::fromStdString(f.name)).arg(f.tag);
+        }
+        blockUiPanel_->addEnumCombo(g, "sketchIdx", "筋板草图轮廓", skNames, static_cast<int>(skNames.size()) - 1);
+        blockUiPanel_->addExpressionField(g, "thicknessMm", "筋板壁厚", QString::number(existingPj.value("thicknessMm", 4.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "depthMm", "延伸高度", QString::number(existingPj.value("depthMm", 24.0)), "mm");
+    }
     else if (commandId == "UG_MODELING_BLOCK_FEATURE") {
         auto* g = blockUiPanel_->addBlockGroup("长方体尺寸与布尔 (Block)");
+        const Vec3 defC = jsonVec3(existingPj.value("corner", json::array()), {-50.0, -35.0, 0.0});
+        blockUiPanel_->addExpressionField(g, "cx", "原点 X (左下角)", QString::number(defC.x), "mm");
+        blockUiPanel_->addExpressionField(g, "cy", "原点 Y (左下角)", QString::number(defC.y), "mm");
+        blockUiPanel_->addExpressionField(g, "cz", "原点 Z", QString::number(defC.z), "mm");
         blockUiPanel_->addExpressionField(g, "dx", "长度 (XC)", QString::number(existingPj.value("dx", 100.0)), "mm");
         blockUiPanel_->addExpressionField(g, "dy", "宽度 (YC)", QString::number(existingPj.value("dy", 70.0)), "mm");
         blockUiPanel_->addExpressionField(g, "dz", "高度 (ZC)", QString::number(existingPj.value("dz", 45.0)), "mm");
-        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
+        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建独立体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
     }
     else if (commandId == "UG_MODELING_CYLINDER_FEATURE") {
         auto* g = blockUiPanel_->addBlockGroup("圆柱体尺寸与布尔 (Cylinder)");
         blockUiPanel_->addExpressionField(g, "diameter", "直径 Φ", QString::number(existingPj.value("diameter", 50.0)), "mm");
         blockUiPanel_->addExpressionField(g, "height", "高度 H", QString::number(existingPj.value("height", 60.0)), "mm");
-        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
+        blockUiPanel_->addEnumCombo(g, "booleanMode", "布尔运算", {"无 (新建独立体)", "求和", "求差", "求交"}, existingPj.value("booleanMode", 0));
+    }
+    else if (commandId == "UG_MODELING_CONE_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("圆锥 / 圆台基本体 (Cone)");
+        blockUiPanel_->addExpressionField(g, "baseDiameter", "底部直径 D1", QString::number(existingPj.value("baseDiameter", 54.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "topDiameter", "顶部直径 D2 (0=尖锥)", QString::number(existingPj.value("topDiameter", 18.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "height", "高度 H", QString::number(existingPj.value("height", 55.0)), "mm");
+    }
+    else if (commandId == "UG_MODELING_SPHERE_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("球体基本体 (Sphere)");
+        const Vec3 defCenter = jsonVec3(existingPj.value("center", json::array()), {0.0, 0.0, 25.0});
+        blockUiPanel_->addExpressionField(g, "cx", "球心 XC", QString::number(defCenter.x), "mm");
+        blockUiPanel_->addExpressionField(g, "cy", "球心 YC", QString::number(defCenter.y), "mm");
+        blockUiPanel_->addExpressionField(g, "cz", "球心 ZC", QString::number(defCenter.z), "mm");
+        blockUiPanel_->addExpressionField(g, "diameter", "球体直径 Φ", QString::number(existingPj.value("diameter", 50.0)), "mm");
+    }
+    else if (commandId == "UG_MODELING_UNITE" ||
+             commandId == "UG_MODELING_SUBTRACT" ||
+             commandId == "UG_MODELING_INTERSECT") {
+        const int defMode = (commandId == "UG_MODELING_UNITE") ? 1 : ((commandId == "UG_MODELING_SUBTRACT") ? 2 : 3);
+        auto* g = blockUiPanel_->addBlockGroup("多实体布尔组合运算 (橙色目标体 ⊕ 青色工具体)");
+        auto* cTarget = blockUiPanel_->addCollector(g, "targetBody", "目标体 (Target Body — 橙色)", SubshapeKind::Solid, false);
+        auto* cTool   = blockUiPanel_->addCollector(g, "toolBody", "工具体 (Tool Body — 青色)", SubshapeKind::Solid, false);
+        blockUiPanel_->addEnumCombo(g, "boolOpMode", "布尔方式", {"合并求并 (Unite)", "减去求差 (Subtract)", "公共求交 (Intersect)"}, defMode - 1);
+        blockUiPanel_->addToggle(g, "keepToolBody", "保留原工具体副本 (Keep Tool)", existingPj.value("keepToolBody", false));
+
+        if (preSelection.size() >= 2) {
+            cTarget->setSelectedRefs({preSelection[0]});
+            cTool->setSelectedRefs({preSelection[1]});
+        } else if (partDoc_->activeBodies().size() >= 2) {
+            TopoRef r0; r0.kind = SubshapeKind::Solid; r0.sceneBodyTag = partDoc_->activeBodies()[0].bodyTag;
+            TopoRef r1; r1.kind = SubshapeKind::Solid; r1.sceneBodyTag = partDoc_->activeBodies()[1].bodyTag;
+            cTarget->setSelectedRefs({r0});
+            cTool->setSelectedRefs({r1});
+        } else if (preSelection.size() == 1) {
+            cTarget->setSelectedRefs({preSelection[0]});
+            blockUiPanel_->activateCollector("toolBody");
+        }
+    }
+    else if (commandId == "UG_MODELING_SPLIT_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("拆分实体为多独立体 (Split Body)");
+        auto* cBody = blockUiPanel_->addCollector(g, "targetBody", "要拆分的实体 (橙色)", SubshapeKind::Solid, false);
+        auto* cFace = blockUiPanel_->addCollector(g, "splitFace", "分割参考平面 (青色，可选)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) cBody->setSelectedRefs({preSelection.front()});
+        (void)cFace;
+        blockUiPanel_->addEnumCombo(g, "planePreset", "分割平面方位", {"ZX 平面 (Y=偏置)", "YZ 平面 (X=偏置)", "XY 平面 (Z=偏置)", "使用所选平面"}, 0);
+        blockUiPanel_->addExpressionField(g, "offsetMm", "分割面偏置距离", "0.0", "mm");
     }
     else if (commandId == "UG_MODELING_PATTERN_LINEAR" || commandId == "UG_MODELING_PATTERN_CIRCULAR") {
         const int defType = (commandId == "UG_MODELING_PATTERN_CIRCULAR") ? 1 : 0;
@@ -1178,39 +2705,439 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         blockUiPanel_->addEnumCombo(g, "patternType", "阵列布局", {"线性矩形阵列 (Linear)", "圆形圆周阵列 (Circular)"}, existingPj.value("patternType", defType));
         blockUiPanel_->addExpressionField(g, "count1", "方向1 数量 / 圆周数量", QString::number(existingPj.value("count1", 4)), "");
         blockUiPanel_->addExpressionField(g, "pitch1Mm", "方向1 节距 (mm)", QString::number(existingPj.value("pitch1Mm", 35.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "count2", "方向2 数量 (线性阵列)", QString::number(existingPj.value("count2", 1)), "");
+        blockUiPanel_->addExpressionField(g, "pitch2Mm", "方向2 节距 (mm)", QString::number(existingPj.value("pitch2Mm", 35.0)), "mm");
         blockUiPanel_->addExpressionField(g, "spanAngleDeg", "圆周跨角 (deg)", QString::number(existingPj.value("spanAngleDeg", 360.0)), "deg");
         blockUiPanel_->addToggle(g, "uniteInstances", "与主体布尔合并", existingPj.value("uniteInstances", false));
     }
-    else if (commandId == "UG_ADM_DELETE_FACE" || commandId == "UG_ADM_PULL_FACE" || commandId == "UG_ADM_MOVE_FACE" || commandId == "UG_ADM_RESIZE_FACE") {
-        auto* g = blockUiPanel_->addBlockGroup("同步建模直接编辑 (无需历史树!)");
-        auto* col = blockUiPanel_->addCollector(g, "faces", "在模型上点选要修改的面 (孔壁/圆角/平面)", SubshapeKind::Face, true);
-        if (!viewport3D_->currentSelection().empty()) col->setSelectedRefs(viewport3D_->currentSelection());
+    else if (commandId == "UG_MODELING_MIRROR_FEATURE") {
+        auto* g = blockUiPanel_->addBlockGroup("镜像几何体 (Mirror Geometry)");
+        auto* col = blockUiPanel_->addCollector(g, "mirrorFace", "点选镜像对称平面 (可选)", SubshapeKind::Face, false);
+        if (!preSelection.empty() && preSelection.front().kind == SubshapeKind::Face) {
+            col->setSelectedRefs({preSelection.front()});
+        }
+        blockUiPanel_->addEnumCombo(g, "planePreset", "标准对称面", {"YZ 平面 (X=偏置)", "ZX 平面 (Y=偏置)", "XY 平面 (Z=偏置)", "使用所选平面"}, 0);
+        blockUiPanel_->addExpressionField(g, "offsetMm", "镜像面偏置", "0.0", "mm");
+        blockUiPanel_->addToggle(g, "uniteWithOriginal", "与原实体合并为一体", existingPj.value("uniteWithOriginal", true));
+    }
+    else if (commandId == "UG_DATUM_PLANE") {
+        auto* g = blockUiPanel_->addBlockGroup("参数化基准平面构造器 (Datum Plane)");
+        blockUiPanel_->addEnumCombo(
+            g, "datumMode", "构造方式",
+            {"按距离偏置 (Offset)", "按角度旋转 (Angle)", "两平面中分面 (Bisector)", "空间三点定面 (3 Points)"}, 0);
+        auto* cA = blockUiPanel_->addCollector(g, "faceA", "参考平面 1 (橙色，可选)", SubshapeKind::Face, false);
+        auto* cB = blockUiPanel_->addCollector(g, "faceB", "参考平面 2 (青色 — 中分面模式)", SubshapeKind::Face, false);
+        auto* cPts = blockUiPanel_->addCollector(g, "pts3", "空间三点顶点拾取 (三点模式)", SubshapeKind::Vertex, true);
+        if (preSelection.size() == 1 && preSelection[0].kind == SubshapeKind::Face) cA->setSelectedRefs({preSelection[0]});
+        else if (preSelection.size() >= 2) { cA->setSelectedRefs({preSelection[0]}); cB->setSelectedRefs({preSelection[1]}); }
+        (void)cPts;
+        blockUiPanel_->addEnumCombo(g, "basePlanePreset", "默认主平面", {"XY 平面 (+ZC)", "YZ 平面 (+XC)", "ZX 平面 (+YC)"}, 0);
+        blockUiPanel_->addExpressionField(g, "offsetMm", "偏置距离", QString::number(existingPj.value("offsetMm", 40.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "angleDeg", "旋转角度", QString::number(existingPj.value("angleDeg", 45.0)), "deg");
+    }
+    else if (commandId == "UG_DATUM_AXIS") {
+        auto* g = blockUiPanel_->addBlockGroup("参数化基准轴 (Datum Axis)");
+        auto* c1 = blockUiPanel_->addCollector(g, "ref1", "圆柱孔壁 / 圆边 / 平面1 / 起点 (橙色)", SubshapeKind::Face, false);
+        auto* c2 = blockUiPanel_->addCollector(g, "ref2", "相交平面2 / 终点 (青色，可选)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) c1->setSelectedRefs({preSelection.front()});
+        (void)c2;
+        blockUiPanel_->addEnumCombo(g, "axisPreset", "默认轴向", {"ZC 轴", "XC 轴", "YC 轴", "当前工具栏矢量方向"}, 0);
+    }
+    else if (commandId == "UG_DATUM_CSYS") {
+        auto* g = blockUiPanel_->addBlockGroup("右手正交基准坐标系 (Datum CSYS)");
+        auto* col = blockUiPanel_->addCollector(g, "originRef", "点选原点附着面或顶点 (可选)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        const Vec3 defO = jsonVec3(existingPj.value("origin", json::array()), {0.0, 0.0, 0.0});
+        blockUiPanel_->addExpressionField(g, "ox", "原点 XC", QString::number(defO.x), "mm");
+        blockUiPanel_->addExpressionField(g, "oy", "原点 YC", QString::number(defO.y), "mm");
+        blockUiPanel_->addExpressionField(g, "oz", "原点 ZC", QString::number(defO.z), "mm");
+        blockUiPanel_->addExpressionField(g, "rotZDeg", "绕 ZC 旋转角", "0.0", "deg");
+    }
+
+    // --- 6. Synchronous Modeling (ADM) ---
+    else if (commandId == "UG_ADM_DELETE_FACE" ||
+             commandId == "UG_ADM_PULL_FACE" ||
+             commandId == "UG_ADM_MOVE_FACE" ||
+             commandId == "UG_ADM_RESIZE_FACE" ||
+             commandId == "UG_ADM_RESIZE_BLEND") {
+        auto* g = blockUiPanel_->addBlockGroup("同步建模直接编辑 (支持外部导入无历史 STEP 模型!)");
+        const bool multi = (commandId != "UG_ADM_RESIZE_FACE" && commandId != "UG_ADM_RESIZE_BLEND");
+        auto* col = blockUiPanel_->addCollector(g, "faces", "在模型上点选目标面 (孔壁/圆角/平面)", SubshapeKind::Face, multi);
+        if (!existingRefs.empty()) col->setSelectedRefs(existingRefs);
+        else if (!preSelection.empty()) col->setSelectedRefs(preSelection);
         blockUiPanel_->activateCollector("faces");
 
         if (commandId == "UG_ADM_PULL_FACE") {
-            blockUiPanel_->addExpressionField(g, "offsetDistanceMm", "拉出/偏置距离", "8.0", "mm");
-            ManipulatorHandle3D h{true, {0, 0, 20}, {0, 0, 1}, 8.0, "offsetDistanceMm", "mm"};
-            viewport3D_->setManipulator(h);
+            blockUiPanel_->addExpressionField(g, "offsetDistanceMm", "拉出/偏置距离", QString::number(existingPj.value("offsetDistanceMm", 8.0)), "mm");
         } else if (commandId == "UG_ADM_MOVE_FACE") {
-            blockUiPanel_->addExpressionField(g, "moveDx", "平移 ΔX", "10.0", "mm");
-            blockUiPanel_->addExpressionField(g, "moveDy", "平移 ΔY", "0.0", "mm");
-            blockUiPanel_->addExpressionField(g, "moveDz", "平移 ΔZ", "0.0", "mm");
+            const Vec3 dxyz = jsonVec3(existingPj.value("deltaXYZ", json::array()), {10.0, 0.0, 0.0});
+            blockUiPanel_->addExpressionField(g, "moveDx", "平移 ΔX", QString::number(dxyz.x), "mm");
+            blockUiPanel_->addExpressionField(g, "moveDy", "平移 ΔY", QString::number(dxyz.y), "mm");
+            blockUiPanel_->addExpressionField(g, "moveDz", "平移 ΔZ", QString::number(dxyz.z), "mm");
         } else if (commandId == "UG_ADM_RESIZE_FACE") {
-            blockUiPanel_->addExpressionField(g, "newDiameterMm", "新圆柱/孔直径 Φ", "16.0", "mm");
+            blockUiPanel_->addExpressionField(g, "newDiameterMm", "新圆柱/孔直径 Φ", QString::number(existingPj.value("newDiameterMm", 16.0)), "mm");
+        } else if (commandId == "UG_ADM_RESIZE_BLEND") {
+            blockUiPanel_->addExpressionField(g, "newRadiusMm", "新圆角半径 R", QString::number(existingPj.value("newRadiusMm", 6.0)), "mm");
         }
+    }
+
+    // --- 7. 3D Curves & Shape Studio Surfaces ---
+    else if (commandId == "UG_CURVE_HELIX") {
+        auto* g = blockUiPanel_->addBlockGroup("三维螺旋线与弹簧向导 (Helix)");
+        blockUiPanel_->addExpressionField(g, "radiusStartMm", "起始半径 R1", QString::number(existingPj.value("radiusStartMm", 24.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "radiusEndMm", "结束半径 R2 (锥螺旋)", QString::number(existingPj.value("radiusEndMm", 24.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "pitchMm", "螺距 P", QString::number(existingPj.value("pitchMm", 10.0)), "mm");
+        blockUiPanel_->addExpressionField(g, "turns", "螺旋圈数 N", QString::number(existingPj.value("turns", 5.0)), "");
+        blockUiPanel_->addToggle(g, "rightHanded", "右旋螺旋线", existingPj.value("rightHanded", true));
+        blockUiPanel_->addToggle(g, "autoCreateTube", "同时沿螺旋线生成螺旋弹簧实体", editFeatureTag == kNullTag);
+        blockUiPanel_->addExpressionField(g, "springWireDiaMm", "弹簧钢丝直径 d", "4.5", "mm");
+    }
+    else if (commandId == "UG_CURVE_STUDIO_SPLINE") {
+        auto* g = blockUiPanel_->addBlockGroup("三维艺术样条 NURBS 曲线 (3D Studio Spline)");
+        auto* col = blockUiPanel_->addCollector(g, "pts", "在视口点选空间顶点/捕捉点 (≥2点，或用下方坐标)", SubshapeKind::Vertex, true);
+        if (!preSelection.empty()) col->setSelectedRefs(preSelection);
+        blockUiPanel_->addExpressionField(g, "spanX", "控制跨度 X", "90.0", "mm");
+        blockUiPanel_->addExpressionField(g, "archY", "侧向摆幅 Y", "25.0", "mm");
+        blockUiPanel_->addExpressionField(g, "archZ", "空间拱高 Z", "32.0", "mm");
+        blockUiPanel_->addToggle(g, "closed", "闭合周期样条环", existingPj.value("closed", false));
+    }
+    else if (commandId == "UG_CURVE_BRIDGE") {
+        auto* g = blockUiPanel_->addBlockGroup("空间双边 G1/G2 桥接过渡曲线 (Bridge Curve)");
+        auto* c1 = blockUiPanel_->addCollector(g, "edge1", "起始边 / 曲线 1 (橙色)", SubshapeKind::Edge, false);
+        auto* c2 = blockUiPanel_->addCollector(g, "edge2", "终止边 / 曲线 2 (青色)", SubshapeKind::Edge, false);
+        if (preSelection.size() == 1) c1->setSelectedRefs({preSelection[0]});
+        else if (preSelection.size() >= 2) { c1->setSelectedRefs({preSelection[0]}); c2->setSelectedRefs({preSelection[1]}); }
+        blockUiPanel_->addToggle(g, "atEndA", "从曲线 1 末端引出", true);
+        blockUiPanel_->addToggle(g, "atStartB", "接入曲线 2 起点", true);
+        blockUiPanel_->addExpressionField(g, "tangentScale", "切向张力系数", "1.0", "");
+    }
+    else if (commandId == "UG_CURVE_INTERSECT") {
+        auto* g = blockUiPanel_->addBlockGroup("两曲面 / 实体三维求交曲线 (Intersection Curve)");
+        auto* c1 = blockUiPanel_->addCollector(g, "obj1", "第一组面或实体 (橙色)", SubshapeKind::Face, false);
+        auto* c2 = blockUiPanel_->addCollector(g, "obj2", "第二组面或实体 (青色，留空则与斜切基准面求交)", SubshapeKind::Face, false);
+        if (preSelection.size() == 1) c1->setSelectedRefs({preSelection[0]});
+        else if (preSelection.size() >= 2) { c1->setSelectedRefs({preSelection[0]}); c2->setSelectedRefs({preSelection[1]}); }
+        blockUiPanel_->addExpressionField(g, "planeZMm", "默认辅助求交高度 Z", "18.0", "mm");
+    }
+    else if (commandId == "UG_SURF_RULED") {
+        auto* g = blockUiPanel_->addBlockGroup("直纹曲面片体 (Ruled Surface)");
+        auto* c1 = blockUiPanel_->addCollector(g, "edge1", "第一条截面边/曲线 (橙色)", SubshapeKind::Edge, false);
+        auto* c2 = blockUiPanel_->addCollector(g, "edge2", "第二条截面边/曲线 (青色)", SubshapeKind::Edge, false);
+        if (preSelection.size() >= 2) { c1->setSelectedRefs({preSelection[0]}); c2->setSelectedRefs({preSelection[1]}); }
+        blockUiPanel_->addExpressionField(g, "spanLengthMm", "默认直纹跨度", "80.0", "mm");
+        blockUiPanel_->addExpressionField(g, "twistHeightMm", "默认扭转拱高", "26.0", "mm");
+    }
+    else if (commandId == "UG_SURF_THROUGH_CURVES") {
+        auto* g = blockUiPanel_->addBlockGroup("通过曲线组自由曲面 (Through Curves Surface)");
+        auto* col = blockUiPanel_->addCollector(g, "edges", "点选多条空间截面边 (留空生成三截面自由曲面)", SubshapeKind::Edge, true);
+        if (!preSelection.empty()) col->setSelectedRefs(preSelection);
+        blockUiPanel_->addExpressionField(g, "crownHeightMm", "中部隆起拱高", "36.0", "mm");
+        blockUiPanel_->addToggle(g, "smooth", "C2 光顺样条蒙皮", true);
+    }
+    else if (commandId == "UG_SURF_FILL_NSIDED") {
+        auto* g = blockUiPanel_->addBlockGroup("N边能量极小填充曲面 (N-Sided Fill Surface)");
+        auto* col = blockUiPanel_->addCollector(g, "boundaryEdges", "点选闭合孔洞边界的多条边 (≥2条，留空用马鞍边界)", SubshapeKind::Edge, true);
+        if (!preSelection.empty()) col->setSelectedRefs(preSelection);
+        blockUiPanel_->addExpressionField(g, "patchRadiusMm", "默认补片尺寸半径", "42.0", "mm");
+        blockUiPanel_->addExpressionField(g, "warpHeightMm", "空间马鞍起伏量", "14.0", "mm");
+    }
+    else if (commandId == "UG_SURF_OFFSET") {
+        auto* g = blockUiPanel_->addBlockGroup("等距偏置曲面 (Offset Surface)");
+        auto* col = blockUiPanel_->addCollector(g, "faceOrSheet", "点选要偏置提取的曲面或实体表面", SubshapeKind::Face, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        blockUiPanel_->addExpressionField(g, "offsetMm", "法向偏置距离", "6.0", "mm");
+    }
+    else if (commandId == "UG_SURF_TRIM") {
+        auto* g = blockUiPanel_->addBlockGroup("修剪片体边界 (Trim Sheet)");
+        auto* col = blockUiPanel_->addCollector(g, "cutFace", "点选裁剪参考平面 (可选)", SubshapeKind::Face, false);
+        (void)col;
+        blockUiPanel_->addEnumCombo(g, "planePreset", "裁剪平面", {"ZX 平面 (Y=偏置)", "YZ 平面 (X=偏置)", "XY 平面 (Z=偏置)"}, 0);
+        blockUiPanel_->addExpressionField(g, "offsetMm", "裁剪位置偏置", "0.0", "mm");
+        blockUiPanel_->addToggle(g, "keepPositive", "保留法向正侧片体", existingPj.value("keepPositive", true));
+    }
+    else if (commandId == "UG_SURF_SEW") {
+        auto* g = blockUiPanel_->addBlockGroup("缝合多片体为水密壳/实体 (Sew Sheets)");
+        blockUiPanel_->addExpressionField(g, "toleranceMm", "缝合边界公差", "0.05", "mm");
+    }
+    else if (commandId == "UG_SURF_THICKEN") {
+        auto* g = blockUiPanel_->addBlockGroup("曲面片体加厚为实体 (Thicken Sheet)");
+        blockUiPanel_->addExpressionField(g, "thickness1Mm", "正面加厚厚度 T1", QString::number(existingPj.value("thickness1Mm", 2.5)), "mm");
+        blockUiPanel_->addExpressionField(g, "thickness2Mm", "背面加厚厚度 T2", QString::number(existingPj.value("thickness2Mm", 0.0)), "mm");
+    }
+
+    // --- 8. Sheet Metal (SMD) ---
+    else if (commandId == "UG_SMD_TAB") {
+        auto* g = blockUiPanel_->addBlockGroup("钣金基础突出块与折弯参数 (Tab & Preferences)");
+        double defW = 120.0, defD = 80.0, defT = 1.5, defR = 1.5, defK = 0.44;
+        if (const auto* f = partDoc_->findFeature(editFeatureTag); f && f->ownedSheetMetal) {
+            defT = f->ownedSheetMetal->prefs.thicknessMm;
+            defR = f->ownedSheetMetal->prefs.innerBendRadiusMm;
+            defK = f->ownedSheetMetal->prefs.neutralKFactor;
+        }
+        blockUiPanel_->addExpressionField(g, "tabWidthMm", "基板长度 X", QString::number(defW), "mm");
+        blockUiPanel_->addExpressionField(g, "tabDepthMm", "基板宽度 Y", QString::number(defD), "mm");
+        blockUiPanel_->addExpressionField(g, "thicknessMm", "板材厚度 t", QString::number(defT), "mm");
+        blockUiPanel_->addExpressionField(g, "innerBendRadiusMm", "内折弯半径 R", QString::number(defR), "mm");
+        blockUiPanel_->addExpressionField(g, "neutralKFactor", "中性层 K 因子", QString::number(defK), "");
+    }
+    else if (commandId == "UG_SMD_FLANGE" || commandId == "UG_SMD_HEM") {
+        const bool isHem = (commandId == "UG_SMD_HEM");
+        auto* g = blockUiPanel_->addBlockGroup(isHem ? "钣金边缘压死卷边 (Hem Flange)" : "三维直边拾取折弯边 (Flange)");
+        auto* col = blockUiPanel_->addCollector(g, "edge", "在钣金平板上点选任意直边自动生成折弯", SubshapeKind::Edge, false);
+        if (!preSelection.empty() && preSelection.front().kind == SubshapeKind::Edge) {
+            col->setSelectedRefs({preSelection.front()});
+        }
+        blockUiPanel_->activateCollector("edge");
+        blockUiPanel_->addExpressionField(g, "lengthMm", "弯边高度 L", isHem ? "14.0" : "28.0", "mm");
+        blockUiPanel_->addExpressionField(g, "bendAngleDeg", "折弯角 (正向上/负向下)", "90.0", "deg");
+        blockUiPanel_->addExpressionField(g, "widthRatio", "边宽占比 (0.2~1.0, <1自动止裂槽)", "1.0", "");
+        blockUiPanel_->addEnumCombo(g, "insetMode", "折弯内缩基准", {"材料在内 (Material Inside)", "材料在外 (Material Outside)", "折弯在外 (Bend Outside)"}, 0);
+        blockUiPanel_->addToggle(g, "hasHem", "附加 180° 安全卷边 (Hem)", isHem);
+        blockUiPanel_->addExpressionField(g, "hemLengthMm", "卷边翻折长度", "6.0", "mm");
+    }
+    else if (commandId == "UG_SMD_CONTOUR_FLANGE") {
+        auto* g = blockUiPanel_->addBlockGroup("轮廓弯边挤压钣金件 (Contour Flange)");
+        blockUiPanel_->addExpressionField(g, "baseSpanMm", "底槽总宽", "90.0", "mm");
+        blockUiPanel_->addExpressionField(g, "legHeightMm", "立边高度", "36.0", "mm");
+        blockUiPanel_->addExpressionField(g, "lipLengthMm", "顶部翻边宽", "16.0", "mm");
+        blockUiPanel_->addExpressionField(g, "extrudeWidthMm", "挤压延伸长度", "75.0", "mm");
+        blockUiPanel_->addExpressionField(g, "thicknessMm", "板材厚度 t", "1.5", "mm");
+        blockUiPanel_->addExpressionField(g, "innerBendRadiusMm", "内折弯圆角 R", "2.0", "mm");
+    }
+    else if (commandId == "UG_SMD_CUTOUT") {
+        auto* g = blockUiPanel_->addBlockGroup("钣金法向冲裁除料 (Normal Cutout)");
+        auto* col = blockUiPanel_->addCollector(g, "pickFace", "在钣金表面点选冲裁落点 (自动换算板面 UV!)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        blockUiPanel_->addEnumCombo(g, "cutoutShape", "冲孔形状", {"圆形冲孔 (Circular)", "矩形冲槽 (Rectangular)"}, 0);
+        blockUiPanel_->addExpressionField(g, "centerU", "板面中心 U", "0.0", "mm");
+        blockUiPanel_->addExpressionField(g, "centerV", "板面中心 V", "0.0", "mm");
+        blockUiPanel_->addExpressionField(g, "diameterOrWidthMm", "直径 / 槽宽", "14.0", "mm");
+        blockUiPanel_->addExpressionField(g, "heightMm", "矩形槽高", "10.0", "mm");
+
+        connect(col, &SelectionCollectorWidget::selectionModified, this, [this, col]() {
+            if (col->selectedRefs().empty()) return;
+            const auto& r = col->selectedRefs().front();
+            if (auto* smf = findOrCreateSheetMetalFeature(*partDoc_); smf && smf->ownedSheetMetal) {
+                const Vec3 pt = r.hasExactPickPoint ? r.exactPickPoint : r.centroid;
+                const Vec2 uv = SheetMetalOps::projectWorldPickToSheetUV(*smf->ownedSheetMetal, pt);
+                QSignalBlocker blk(blockUiPanel_);
+                blockUiPanel_->setTextValue("centerU", QString::number(uv.x, 'f', 2));
+                blockUiPanel_->setTextValue("centerV", QString::number(uv.y, 'f', 2));
+            }
+        });
+    }
+    else if (commandId == "UG_SMD_DIMPLE") {
+        auto* g = blockUiPanel_->addBlockGroup("钣金冲压成形特征 (凹坑 / 加强筋压槽 / 百叶窗)");
+        auto* col = blockUiPanel_->addCollector(g, "pickFace", "在钣金表面点选冲压位置 (自动换算 UV)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        blockUiPanel_->addEnumCombo(g, "formKind", "冲压类型", {"沉凹坑 (Dimple)", "加强压槽 (Bead)", "百叶窗通风槽 (Louver)"}, 0);
+        blockUiPanel_->addExpressionField(g, "startU", "起始中心 U", "0.0", "mm");
+        blockUiPanel_->addExpressionField(g, "startV", "起始中心 V", "0.0", "mm");
+        blockUiPanel_->addExpressionField(g, "spanLengthMm", "压槽/百叶长度", "26.0", "mm");
+        blockUiPanel_->addExpressionField(g, "widthOrDiaMm", "凹坑直径 / 压槽宽", "14.0", "mm");
+        blockUiPanel_->addExpressionField(g, "depthMm", "冲压成形深度", "3.2", "mm");
+
+        connect(col, &SelectionCollectorWidget::selectionModified, this, [this, col]() {
+            if (col->selectedRefs().empty()) return;
+            const auto& r = col->selectedRefs().front();
+            if (auto* smf = findOrCreateSheetMetalFeature(*partDoc_); smf && smf->ownedSheetMetal) {
+                const Vec3 pt = r.hasExactPickPoint ? r.exactPickPoint : r.centroid;
+                const Vec2 uv = SheetMetalOps::projectWorldPickToSheetUV(*smf->ownedSheetMetal, pt);
+                QSignalBlocker blk(blockUiPanel_);
+                blockUiPanel_->setTextValue("startU", QString::number(uv.x, 'f', 2));
+                blockUiPanel_->setTextValue("startV", QString::number(uv.y, 'f', 2));
+            }
+        });
+    }
+
+    // --- 9. Assembly Component Add / 6-DOF Move / 9-Kind Constraint Solver ---
+    else if (commandId == "UG_ASSY_ADD_COMPONENT") {
+        auto* g = blockUiPanel_->addBlockGroup("装入组件实例到装配体 (Add Component)");
+        blockUiPanel_->addEnumCombo(
+            g, "sourceKind", "组件来源",
+            {"装入当前工作零件 (partDoc 副本)", "从外部文件导入 (.ugnx / .step)"}, 0);
+        blockUiPanel_->addExpressionField(g, "posX", "放置坐标 XC", QString::number(assyDoc_->components().size() * 65.0), "mm");
+        blockUiPanel_->addExpressionField(g, "posY", "放置坐标 YC", "0.0", "mm");
+        blockUiPanel_->addExpressionField(g, "posZ", "放置坐标 ZC", "0.0", "mm");
+        blockUiPanel_->addToggle(g, "fixComponent", "固定为基准组件 (Fix)", assyDoc_->components().empty());
+        blockUiPanel_->addActionButton(g, "打开 GB/ISO 国标标准件重用库配置器...", [this]() {
+            openStandardPartConfiguratorDialog("UG_REUSE_HEX_BOLT");
+        });
+        blockUiPanel_->setStatusBanner("点击【确定】将零件实例化装入当前装配总成，或打开标准件库装入紧固件", false);
+        return;
+    }
+    else if (commandId == "UG_ASSY_MOVE_COMPONENT") {
+        if (assyDoc_->components().empty()) {
+            auto copy = std::make_shared<PartDocument>();
+            copy->deserializeFromJsonString(partDoc_->serializeToJsonString(), nullptr);
+            assyDoc_->addComponent(copy, partDoc_->partName() + "_1", RigidTransform::identity());
+            refreshAllNavigatorsAndViewport(false);
+        }
+        for (const auto& c : assyDoc_->components()) {
+            winState(this).savedAssyTransforms[c.instanceTag] = c.transform;
+        }
+
+        auto* g = blockUiPanel_->addBlockGroup("六自由度移动组件与动态防撞 (Move Component)");
+        QStringList compNames;
+        int defIdx = 0;
+        const SafeTag curMoveTag = viewport3D_->assemblyMoveComponentTag();
+        for (int i = 0; i < static_cast<int>(assyDoc_->components().size()); ++i) {
+            const auto& c = assyDoc_->components()[static_cast<std::size_t>(i)];
+            if (c.instanceTag == curMoveTag) defIdx = i;
+            compNames << QString("%1 [#%2]").arg(QString::fromStdString(c.instanceName)).arg(c.instanceTag);
+        }
+        auto* cb = blockUiPanel_->addEnumCombo(g, "compIdx", "目标组件", compNames, defIdx);
+        const auto& selComp = assyDoc_->components()[static_cast<std::size_t>(defIdx)];
+        viewport3D_->setAssemblyMoveComponentTag(selComp.instanceTag);
+
+        blockUiPanel_->addExpressionField(g, "transX", "世界位置 X", QString::number(selComp.transform.trans.x, 'f', 2), "mm");
+        blockUiPanel_->addExpressionField(g, "transY", "世界位置 Y", QString::number(selComp.transform.trans.y, 'f', 2), "mm");
+        blockUiPanel_->addExpressionField(g, "transZ", "世界位置 Z", QString::number(selComp.transform.trans.z, 'f', 2), "mm");
+        blockUiPanel_->addExpressionField(g, "rotXDeg", "增量绕 X 旋转", "0.0", "deg");
+        blockUiPanel_->addExpressionField(g, "rotYDeg", "增量绕 Y 旋转", "0.0", "deg");
+        blockUiPanel_->addExpressionField(g, "rotZDeg", "增量绕 Z 旋转", "0.0", "deg");
+        blockUiPanel_->addToggle(g, "liveClashCheck", "移动时实时检测碰撞干涉", true);
+        blockUiPanel_->addReadOnlyInfoBox(g, "moveClashHtml", "<span style='color:#15803D;'>✓ 可直接在视口拖拽 RGB 三色箭头/旋转环移动组件</span>");
+
+        connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+            if (idx < 0 || idx >= static_cast<int>(assyDoc_->components().size())) return;
+            const auto& c = assyDoc_->components()[static_cast<std::size_t>(idx)];
+            viewport3D_->setAssemblyMoveComponentTag(c.instanceTag);
+            QSignalBlocker blk(blockUiPanel_);
+            blockUiPanel_->setTextValue("transX", QString::number(c.transform.trans.x, 'f', 2));
+            blockUiPanel_->setTextValue("transY", QString::number(c.transform.trans.y, 'f', 2));
+            blockUiPanel_->setTextValue("transZ", QString::number(c.transform.trans.z, 'f', 2));
+            blockUiPanel_->setTextValue("rotXDeg", "0.0");
+            blockUiPanel_->setTextValue("rotYDeg", "0.0");
+            blockUiPanel_->setTextValue("rotZDeg", "0.0");
+        });
+        return;
+    }
+    else if (commandId == "UG_ASSY_MATE_TOUCH" ||
+             commandId == "UG_ASSY_MATE_CONCENTRIC" ||
+             commandId == "UG_ASSY_MATE_DISTANCE") {
+        for (const auto& c : assyDoc_->components()) {
+            winState(this).savedAssyTransforms[c.instanceTag] = c.transform;
+        }
+        int defKindIdx = 0;
+        if (commandId == "UG_ASSY_MATE_CONCENTRIC") defKindIdx = 2;
+        else if (commandId == "UG_ASSY_MATE_DISTANCE") defKindIdx = 3;
+
+        auto* g = blockUiPanel_->addBlockGroup("双组件三维装配约束求解器 (LIBASSY 6-DOF)");
+        auto* cA = blockUiPanel_->addCollector(g, "compARef", "组件 1 几何面 / 圆孔轴边 (橙色)", SubshapeKind::Face, false);
+        auto* cB = blockUiPanel_->addCollector(g, "compBRef", "组件 2 几何面 / 圆孔轴边 (青色)", SubshapeKind::Face, false);
+        blockUiPanel_->addEnumCombo(
+            g, "mateKind", "配合约束类型",
+            {"接触贴合 (Touch)", "共面对齐 (Align)", "同心/同轴 (Concentric)", "偏置距离 (Distance)",
+             "平行 (Parallel)", "垂直 (Perpendicular)", "指定角度 (Angle)", "居中对称 (Center)", "完全固定 (Fix)"},
+            defKindIdx);
+        blockUiPanel_->addExpressionField(
+            g, "mateValue", "距离 / 角度值",
+            (commandId == "UG_ASSY_MATE_DISTANCE") ? "10.0" : "0.0", "mm/deg");
+        auto* flipChk = blockUiPanel_->addToggle(g, "flipAlignment", "反转法向/轴线对齐方向", false);
+        blockUiPanel_->addActionButton(g, "⇄ 一键翻转配合对齐方向 (Flip Alignment)", [flipChk]() {
+            if (flipChk) flipChk->setChecked(!flipChk->isChecked());
+        });
+        blockUiPanel_->addReadOnlyInfoBox(g, "mateSolveHtml",
+            "<span style='color:#64748B;'>依次点选两个组件上的配合平面或圆柱孔壁，系统将实时求解 6-DOF 刚体位姿</span>");
+
+        if (preSelection.size() == 1) {
+            cA->setSelectedRefs({preSelection[0]});
+            blockUiPanel_->activateCollector("compBRef");
+        } else if (preSelection.size() >= 2) {
+            cA->setSelectedRefs({preSelection[0]});
+            cB->setSelectedRefs({preSelection[1]});
+            blockUiPanel_->activateCollector("compBRef");
+        }
+        onBlockUiPreviewChanged();
+        return;
+    }
+
+    // --- 10. 3D MBD PMI Linear/Diameter Dimension + ISO 286 Fit & GD&T FCF ---
+    else if (commandId == "UG_PMI_LINEAR_DIM") {
+        auto* g = blockUiPanel_->addBlockGroup("MBD 三维尺寸标注与 ISO 286 极限配合");
+        auto* cA = blockUiPanel_->addCollector(g, "refA", "标注图元 1 (面/边/孔/顶点 — 橙色)", SubshapeKind::Face, false);
+        auto* cB = blockUiPanel_->addCollector(g, "refB", "标注图元 2 (测两特征间距 — 青色，单选圆孔则标 Φ)", SubshapeKind::Face, false);
+        if (preSelection.size() == 1) {
+            cA->setSelectedRefs({preSelection[0]});
+            blockUiPanel_->activateCollector("refB");
+        } else if (preSelection.size() >= 2) {
+            cA->setSelectedRefs({preSelection[0]});
+            cB->setSelectedRefs({preSelection[1]});
+        }
+
+        blockUiPanel_->addEnumCombo(g, "prefixIdx", "尺寸前缀", {"自动识别 (Φ / 线性)", "无前缀", "Φ 直径", "R 半径", "M 螺纹"}, 0);
+        QStringList fitList{"无公差代号", "±0.02", "±0.05", "±0.10"};
+        for (const auto& fc : StandardsDb::commonHoleFitCodes()) fitList << QString::fromStdString(fc);
+        for (const auto& fc : StandardsDb::commonShaftFitCodes()) fitList << QString::fromStdString(fc);
+        for (const auto& fc : StandardsDb::commonPairedFitCodes()) fitList << QString::fromStdString(fc);
+        blockUiPanel_->addEnumCombo(g, "fitCodeIdx", "ISO 286 配合公差", fitList, 0);
+        blockUiPanel_->addExpressionField(g, "leaderHeightMm", "引线抬升高度", "22.0", "mm");
+        blockUiPanel_->addReadOnlyInfoBox(g, "pmiFitHtml", "");
+        onBlockUiPreviewChanged();
+        return;
+    }
+    else if (commandId == "UG_PMI_GDT_FCF") {
+        auto* g = blockUiPanel_->addBlockGroup("MBD 三维形位公差特征控制框 (GB/T 1182 · 14类)");
+        auto* col = blockUiPanel_->addCollector(g, "attachRef", "点选被测几何特征面 (留空则标注主轴承孔/顶面)", SubshapeKind::Face, false);
+        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
+        blockUiPanel_->addEnumCombo(
+            g, "gdtCharIdx", "几何特征符号",
+            {"⏤ 直线度 (Straightness)", "⏥ 平面度 (Flatness)", "○ 圆度 (Circularity)", "⌭ 圆柱度 (Cylindricity)",
+             "⌒ 线轮廓度 (Profile of Line)", "⌓ 面轮廓度 (Profile of Surface)", "∥ 平行度 (Parallelism)",
+             "⊥ 垂直度 (Perpendicularity)", "∠ 倾斜度 (Angularity)", "⌖ 位置度 (Position)",
+             "◎ 同轴度 (Concentricity)", "⌯ 对称度 (Symmetry)", "↗ 圆跳动 (Circular Runout)", "⇗ 全跳动 (Total Runout)"},
+            9);
+        blockUiPanel_->addToggle(g, "diameterZone", "Φ 圆柱/圆形公差带", true);
+        blockUiPanel_->addExpressionField(g, "tolValueMm", "公差带数值", "0.02", "mm");
+        blockUiPanel_->addEnumCombo(g, "matModIdx", "实体状态修饰符", {"无", "Ⓜ 最大实体要求 (MMC)", "Ⓛ 最小实体要求 (LMC)"}, 0);
+        blockUiPanel_->addExpressionField(g, "datumA", "第一基准 (Primary)", "A", "");
+        blockUiPanel_->addExpressionField(g, "datumB", "第二基准 (Secondary)", "B", "");
+        blockUiPanel_->addExpressionField(g, "datumC", "第三基准 (Tertiary)", "", "");
+        blockUiPanel_->addReadOnlyInfoBox(g, "gdtPreviewHtml", "");
+        onBlockUiPreviewChanged();
+        return;
+    }
+
+    // --- 11. Dynamic Section Clipping + Solid Hatch Cap Controller ---
+    else if (commandId == "UG_VIEW_SECTION_TOGGLE") {
+        winState(this).priorSectionEnabled = viewport3D_->isDynamicSectionEnabled();
+        winState(this).priorSectionPlane = viewport3D_->sectionPlane();
+        const bool nextEnable = !winState(this).priorSectionEnabled ? true : true;
+
+        auto* g = blockUiPanel_->addBlockGroup("三维实时剖切与实体封盖剖面线 (Dynamic Section)");
+        blockUiPanel_->addToggle(g, "sectionEnabled", "启用实时剖切 (含暖钢色封盖与45°金属剖面线)", nextEnable);
+        blockUiPanel_->addEnumCombo(
+            g, "planePreset", "剖切基准面",
+            {"ZX 剖切面 (沿 YC 推拉)", "YZ 剖切面 (沿 XC 推拉)", "XY 剖切面 (沿 ZC 推拉)", "对齐所选平面法向"}, 0);
+        auto* col = blockUiPanel_->addCollector(g, "secFace", "点选任意模型平面作为剖切方向 (可选)", SubshapeKind::Face, false);
+        if (!preSelection.empty() && preSelection.front().kind == SubshapeKind::Face) {
+            col->setSelectedRefs({preSelection.front()});
+            blockUiPanel_->setEnumIndex("planePreset", 3);
+        }
+        blockUiPanel_->addExpressionField(g, "offsetMm", "剖切平面偏置位置", "0.0", "mm");
+        blockUiPanel_->addToggle(g, "flipNormal", "翻转剖切保留侧", false);
+        onBlockUiPreviewChanged();
+        return;
     }
 
     onBlockUiPreviewChanged();
 }
 
+// ============================================================================
+// Live B-Rep Preview Evaluator for All Parametric Feature Commands
+// ============================================================================
 Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRecord) {
     const QString cid = blockUiPanel_->activeCommandId();
     FeatureRecord rec;
-    rec.tag = blockUiPanel_->editingFeatureTag() != kNullTag ? blockUiPanel_->editingFeatureTag() : partDoc_->allocateTag();
+    rec.tag = blockUiPanel_->editingFeatureTag() != kNullTag
+        ? blockUiPanel_->editingFeatureTag()
+        : partDoc_->allocateTag();
 
     const SceneBodyObject* targetObj = partDoc_->primarySolidBody();
     const BrepBody* targetBrep = targetObj ? &targetObj->brep : nullptr;
 
+    // 1. Extrude
     if (cid == "UG_MODELING_EXTRUDED_FEATURE") {
         rec.kind = FeatureKind::Extrude;
         rec.name = QString("拉伸 (%1)").arg(partDoc_->features().size()).toStdString();
@@ -1222,13 +3149,14 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         BrepBody profile;
         const int skIdx = blockUiPanel_->enumIndex("sketchIdx");
         if (!skTags.empty() && skIdx >= 0 && skIdx < static_cast<int>(skTags.size())) {
-            skTag = skTags[skIdx];
+            skTag = skTags[static_cast<std::size_t>(skIdx)];
             rec.parentTags = {skTag};
             if (const auto* skf = partDoc_->findFeature(skTag); skf && skf->ownedSketch) {
                 auto p = SketchSolverAndTools::buildProfileFaceOrWire(*skf->ownedSketch, true);
                 if (p.ok()) profile = *p.value;
             }
-        } else {
+        }
+        if (profile.isNull()) {
             auto p = ModelingOps::makePlanarProfileFace(
                 CoordinateSystem::worldXY(), {{{-40, -25}, {40, -25}, {40, 25}, {-40, 25}}});
             if (p.ok()) profile = *p.value;
@@ -1248,7 +3176,7 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             }
         }
 
-        json pj = {
+        rec.paramsJson = json{
             {"sketchTag", skTag},
             {"limitType", static_cast<int>(ep.limitType)},
             {"startDistanceMm", blockUiPanel_->textValue("startDistanceMm").toStdString()},
@@ -1258,31 +3186,34 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             {"thinWall", ep.thinWall},
             {"thinWallOuterOffsetMm", ep.thinWallOuterOffsetMm},
             {"booleanMode", static_cast<int>(ep.booleanMode)},
-        };
-        rec.paramsJson = pj.dump();
+        }.dump();
         if (outRecord) *outRecord = rec;
 
-        // Preview pure tool body for crisp amber/ruby preview in 3D!
         ExtrudeParams previewEp = ep;
         previewEp.booleanMode = BooleanMode::None;
         return ModelingOps::extrude(profile, previewEp, nullptr);
     }
 
+    // 2. Revolve
     if (cid == "UG_MODELING_REVOLVED_FEATURE") {
         rec.kind = FeatureKind::Revolve;
         rec.name = QString("回转 (%1)").arg(partDoc_->features().size()).toStdString();
         std::vector<SafeTag> skTags;
-        for (const auto& f : partDoc_->features()) if (f.kind == FeatureKind::Sketch) skTags.push_back(f.tag);
+        for (const auto& f : partDoc_->features()) {
+            if (f.kind == FeatureKind::Sketch) skTags.push_back(f.tag);
+        }
         BrepBody profile;
         SafeTag skTag = kNullTag;
         if (!skTags.empty()) {
             const int idx = std::clamp(blockUiPanel_->enumIndex("sketchIdx"), 0, static_cast<int>(skTags.size()) - 1);
-            skTag = skTags[idx];
+            skTag = skTags[static_cast<std::size_t>(idx)];
+            rec.parentTags = {skTag};
             if (const auto* skf = partDoc_->findFeature(skTag); skf && skf->ownedSketch) {
                 auto p = SketchSolverAndTools::buildProfileFaceOrWire(*skf->ownedSketch, true);
                 if (p.ok()) profile = *p.value;
             }
-        } else {
+        }
+        if (profile.isNull()) {
             auto p = ModelingOps::makePlanarProfileFace(
                 CoordinateSystem::worldZX(), {{{8, 0}, {28, 0}, {28, 12}, {18, 12}, {18, 45}, {8, 45}}});
             if (p.ok()) profile = *p.value;
@@ -1306,34 +3237,57 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::revolve(profile, rp, nullptr);
     }
 
+    // 3. Hole (StandardsDb + Exact Pick Point Projection onto Planar Face!)
     if (cid == "UG_MODELING_HOLE_FEATURE") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请先创建基础实体再打孔");
         rec.kind = FeatureKind::Hole;
         rec.name = QString("孔 (%1)").arg(partDoc_->features().size()).toStdString();
         rec.topoRefs = blockUiPanel_->collectorRefs("face");
 
+        const SceneBodyObject* hostObj = !rec.topoRefs.empty()
+            ? resolvePartBodyForRef(*partDoc_, rec.topoRefs.front())
+            : targetObj;
+        const BrepBody& hostBrep = hostObj ? hostObj->brep : *targetBrep;
+
         HoleParams hp;
         hp.type = static_cast<HoleType>(blockUiPanel_->enumIndex("holeType"));
-        hp.diameterMm = blockUiPanel_->evalDouble("diameterMm", partDoc_->expressions(), 10.0);
+        hp.diameterMm = blockUiPanel_->evalDouble("diameterMm", partDoc_->expressions(), 9.0);
         hp.depthMm = blockUiPanel_->evalDouble("depthMm", partDoc_->expressions(), 24.0);
         hp.throughAll = blockUiPanel_->boolValue("throughAll");
-        hp.cboreDiameterMm = blockUiPanel_->evalDouble("cboreDiameterMm", partDoc_->expressions(), 18.0);
-        hp.cboreDepthMm = blockUiPanel_->evalDouble("cboreDepthMm", partDoc_->expressions(), 6.0);
-        hp.threadPitchMm = blockUiPanel_->evalDouble("threadPitchMm", partDoc_->expressions(), 1.5);
+        hp.cboreDiameterMm = blockUiPanel_->evalDouble("cboreDiameterMm", partDoc_->expressions(), 14.5);
+        hp.cboreDepthMm = blockUiPanel_->evalDouble("cboreDepthMm", partDoc_->expressions(), 8.4);
+        hp.csinkDiameterMm = blockUiPanel_->evalDouble("csinkDiameterMm", partDoc_->expressions(), 16.5);
+        hp.csinkAngleDeg = blockUiPanel_->evalDouble("csinkAngleDeg", partDoc_->expressions(), 90.0);
+        hp.threadPitchMm = blockUiPanel_->evalDouble("threadPitchMm", partDoc_->expressions(), 1.25);
         hp.modelHelicalThread = blockUiPanel_->boolValue("modelHelicalThread");
 
-        if (!rec.topoRefs.empty()) {
-            const int fIdx = targetBrep->resolveFaceRef(rec.topoRefs.front());
-            if (fIdx >= 1) {
-                const auto fi = targetBrep->inspectFace(fIdx);
-                hp.axisDirection = -fi.outwardNormal;
-                hp.centers = {fi.centroid};
-            }
+        const QStringList stdItems = buildStandardThreadComboItems();
+        const int sIdx = blockUiPanel_->enumIndex("stdSpecIdx");
+        if (sIdx > 0 && sIdx < stdItems.size()) {
+            hp.threadDesignation = stdItems[sIdx].toStdString();
         } else {
-            const auto bb = targetBrep->boundingBox();
-            hp.centers = {{bb.center().x, bb.center().y, bb.maxPt.z}};
-            hp.axisDirection = {0, 0, -1};
+            hp.threadDesignation = "M" + std::to_string(static_cast<int>( std::round(hp.diameterMm) ));
         }
+
+        if (!rec.topoRefs.empty()) {
+            const TopoRef& ref = rec.topoRefs.front();
+            const int fIdx = hostBrep.resolveFaceRef(ref);
+            if (fIdx >= 1) {
+                const auto fi = hostBrep.inspectFace(fIdx);
+                hp.axisDirection = -fi.outwardNormal.normalized();
+                Vec3 holeCenter = fi.centroid;
+                if (ref.hasExactPickPoint && fi.kind == AnalyticSurfaceKind::Plane) {
+                    holeCenter = projectPointOntoPlane(ref.exactPickPoint, fi.centroid, fi.outwardNormal);
+                }
+                hp.centers = {holeCenter};
+            }
+        }
+        if (hp.centers.empty()) {
+            const auto bb = hostBrep.boundingBox();
+            hp.centers = {{bb.center().x, bb.center().y, bb.maxPt.z}};
+            hp.axisDirection = {0.0, 0.0, -1.0};
+        }
+
         rec.paramsJson = json{
             {"holeType", static_cast<int>(hp.type)},
             {"diameterMm", hp.diameterMm},
@@ -1341,15 +3295,231 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             {"throughAll", hp.throughAll},
             {"cboreDiameterMm", hp.cboreDiameterMm},
             {"cboreDepthMm", hp.cboreDepthMm},
+            {"csinkDiameterMm", hp.csinkDiameterMm},
+            {"csinkAngleDeg", hp.csinkAngleDeg},
+            {"threadDesignation", hp.threadDesignation},
             {"threadPitchMm", hp.threadPitchMm},
             {"modelHelicalThread", hp.modelHelicalThread},
             {"centers", json::array({vec3Arr(hp.centers.front())})},
             {"axisDirection", vec3Arr(hp.axisDirection)},
         }.dump();
         if (outRecord) *outRecord = rec;
-        return ModelingOps::makeHoles(*targetBrep, hp);
+        return ModelingOps::makeHoles(hostBrep, hp);
     }
 
+    // 4. Thread Feature
+    if (cid == "UG_MODELING_THREAD_FEATURE") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请先创建含圆柱轴或圆孔的实体");
+        rec.kind = FeatureKind::HelicalThread;
+        rec.name = QString("螺旋螺纹 (%1)").arg(partDoc_->features().size()).toStdString();
+        rec.topoRefs = blockUiPanel_->collectorRefs("cylFace");
+
+        const SceneBodyObject* hostObj = !rec.topoRefs.empty()
+            ? resolvePartBodyForRef(*partDoc_, rec.topoRefs.front())
+            : targetObj;
+        const BrepBody& hostBrep = hostObj ? hostObj->brep : *targetBrep;
+
+        double nomDia = blockUiPanel_->evalDouble("nominalDiaMm", partDoc_->expressions(), 12.0);
+        const double pitch = blockUiPanel_->evalDouble("pitchMm", partDoc_->expressions(), 1.75);
+        const double len = blockUiPanel_->evalDouble("lengthMm", partDoc_->expressions(), 18.0);
+        bool internal = blockUiPanel_->boolValue("internalThread");
+        CoordinateSystem axisCsys = CoordinateSystem::worldXY();
+
+        if (!rec.topoRefs.empty()) {
+            const int fIdx = hostBrep.resolveFaceRef(rec.topoRefs.front());
+            if (fIdx >= 1) {
+                const auto fi = hostBrep.inspectFace(fIdx);
+                axisCsys = fi.localFrame;
+                if (fi.kind == AnalyticSurfaceKind::Cylinder && fi.radius > 0.5) {
+                    axisCsys.origin = projectPointOntoPlane(fi.centroid, fi.localFrame.origin, fi.localFrame.zAxis);
+                }
+            }
+        } else {
+            // Find first cylindrical face on hostBrep if user hasn't picked yet
+            for (int i = 1; i <= hostBrep.faceCount(); ++i) {
+                const auto fi = hostBrep.inspectFace(i);
+                if (fi.kind == AnalyticSurfaceKind::Cylinder && fi.radius > 1.0) {
+                    axisCsys = fi.localFrame;
+                    nomDia = fi.radius * 2.0;
+                    break;
+                }
+            }
+        }
+
+        rec.paramsJson = json{
+            {"csys", csysJson(axisCsys)},
+            {"nominalDiaMm", nomDia},
+            {"pitchMm", pitch},
+            {"lengthMm", len},
+            {"internalThread", internal},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::cutHelicalThread(hostBrep, axisCsys, nomDia, pitch, len, internal);
+    }
+
+    // 5. Sweep Along Guide
+    if (cid == "UG_MODELING_SWEEP_FEATURE") {
+        rec.kind = FeatureKind::Sweep;
+        rec.name = QString("扫掠 (%1)").arg(partDoc_->features().size()).toStdString();
+        const auto secRefs = blockUiPanel_->collectorRefs("secRef");
+        const auto guideRefs = blockUiPanel_->collectorRefs("guideRef");
+        const double r = std::max(0.5, blockUiPanel_->evalDouble("sectionRadiusMm", partDoc_->expressions(), 5.0));
+        const auto bm = static_cast<BooleanMode>(blockUiPanel_->enumIndex("booleanMode"));
+
+        BrepBody spineWire;
+        if (!guideRefs.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, guideRefs.front())) {
+                const int eIdx = b->brep.resolveEdgeRef(guideRefs.front());
+                if (eIdx >= 1) spineWire = BrepBody(b->brep.edgeAt(eIdx));
+            }
+        }
+        if (spineWire.isNull()) {
+            auto sp = CurveSurfaceOps::makeStudioSplineThroughPoints({{-45.0, 0.0, 0.0}, {-15.0, 18.0, 24.0}, {25.0, -10.0, 38.0}, {55.0, 0.0, 42.0}});
+            if (sp.ok()) spineWire = *sp.value;
+        }
+
+        BrepBody secBody;
+        if (!secRefs.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, secRefs.front())) {
+                const int eIdx = b->brep.resolveEdgeRef(secRefs.front());
+                if (eIdx >= 1) secBody = BrepBody(b->brep.edgeAt(eIdx));
+            }
+        }
+        if (secBody.isNull() && spineWire.edgeCount() >= 1) {
+            const auto ei = spineWire.inspectEdge(1);
+            const CoordinateSystem secFrame = makeOrthonormalCsysFromOriginAndZ(ei.startPt, ei.midTangent);
+            auto cRes = CurveSurfaceOps::makeCircle3D(secFrame, r);
+            if (cRes.ok()) secBody = *cRes.value;
+        }
+
+        auto res = ModelingOps::sweepAlongPath(secBody, spineWire, true, nullptr, BooleanMode::None);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.importedSourceBody = (bm != BooleanMode::None && targetBrep)
+                ? ([&]() {
+                    auto bRes = ModelingOps::booleanOp(*targetBrep, *res.value, bm);
+                    return bRes.ok() ? *bRes.value : *res.value;
+                }())
+                : *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    // 6. Tube
+    if (cid == "UG_MODELING_TUBE_FEATURE") {
+        rec.kind = FeatureKind::Tube;
+        rec.name = QString("圆管 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double od = std::max(0.5, blockUiPanel_->evalDouble("outerDiameterMm", partDoc_->expressions(), 10.0));
+        const double id = std::max(0.0, std::min(od - 0.4, blockUiPanel_->evalDouble("innerDiameterMm", partDoc_->expressions(), 6.0)));
+
+        BrepBody spine;
+        SafeTag spineFeatTag = kNullTag;
+        const auto edgeRefs = blockUiPanel_->collectorRefs("pathEdge");
+        if (!edgeRefs.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, edgeRefs.front())) {
+                const int eIdx = b->brep.resolveEdgeRef(edgeRefs.front());
+                if (eIdx >= 1) spine = BrepBody(b->brep.edgeAt(eIdx));
+            }
+        }
+        if (spine.isNull()) {
+            std::vector<SafeTag> curveFeatTags;
+            for (const auto& f : partDoc_->features()) {
+                if (f.kind == FeatureKind::Curve3D || f.kind == FeatureKind::Sketch) {
+                    curveFeatTags.push_back(f.tag);
+                }
+            }
+            const int cbIdx = blockUiPanel_->enumIndex("spineFeatIdx") - 1;
+            if (cbIdx >= 0 && cbIdx < static_cast<int>(curveFeatTags.size())) {
+                spineFeatTag = curveFeatTags[static_cast<std::size_t>(cbIdx)];
+                if (const auto* b = partDoc_->findBody(spineFeatTag)) spine = b->brep;
+                else if (const auto* sf = partDoc_->findFeature(spineFeatTag); sf && sf->ownedSketch) {
+                    auto w = SketchSolverAndTools::buildProfileFaceOrWire(*sf->ownedSketch, false);
+                    if (w.ok()) spine = *w.value;
+                }
+            }
+        }
+        if (spine.isNull()) {
+            auto sp = CurveSurfaceOps::makeStudioSplineThroughPoints({{-45.0, -20.0, 15.0}, {0.0, 18.0, 35.0}, {45.0, -10.0, 20.0}});
+            if (sp.ok()) spine = *sp.value;
+        }
+
+        auto res = ModelingOps::makeTube(spine, od, id);
+        if (res.ok() && outRecord) {
+            if (spineFeatTag != kNullTag) {
+                rec.parentTags = {spineFeatTag};
+                rec.paramsJson = json{{"spineTag", spineFeatTag}, {"outerDiameterMm", od}, {"innerDiameterMm", id}}.dump();
+            } else {
+                rec.kind = FeatureKind::ImportedBody;
+                rec.importedSourceBody = *res.value;
+            }
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    // 7. Loft (Through Curves Solid/Sheet)
+    if (cid == "UG_MODELING_LOFT_FEATURE") {
+        rec.kind = FeatureKind::Loft;
+        rec.name = QString("通过曲线组放样 (%1)").arg(partDoc_->features().size()).toStdString();
+        const bool mkSolid = blockUiPanel_->boolValue("makeSolid");
+        const bool ruled = blockUiPanel_->boolValue("ruled");
+        const double h = std::max(5.0, blockUiPanel_->evalDouble("loftHeightMm", partDoc_->expressions(), 55.0));
+        const double sc = std::clamp(blockUiPanel_->evalDouble("topScaleRatio", partDoc_->expressions(), 0.55), 0.1, 3.0);
+
+        std::vector<BrepBody> sections;
+        std::vector<SafeTag> parentSkTags;
+        const auto pickedRefs = blockUiPanel_->collectorRefs("loftRefs");
+        for (const auto& r : pickedRefs) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r)) {
+                if (r.kind == SubshapeKind::Face) {
+                    const int fIdx = b->brep.resolveFaceRef(r);
+                    if (fIdx >= 1) sections.push_back(BrepBody(b->brep.faceAt(fIdx)));
+                } else if (r.kind == SubshapeKind::Edge) {
+                    const int eIdx = b->brep.resolveEdgeRef(r);
+                    if (eIdx >= 1) sections.push_back(BrepBody(b->brep.edgeAt(eIdx)));
+                }
+            }
+        }
+        if (sections.size() < 2) {
+            for (const auto& f : partDoc_->features()) {
+                if (f.kind == FeatureKind::Sketch && f.ownedSketch) {
+                    auto w = SketchSolverAndTools::buildProfileFaceOrWire(*f.ownedSketch, false);
+                    if (w.ok()) {
+                        sections.push_back(*w.value);
+                        parentSkTags.push_back(f.tag);
+                    }
+                }
+            }
+        }
+        if (sections.size() < 2) {
+            sections.clear();
+            parentSkTags.clear();
+            auto s1 = ModelingOps::makePlanarProfileFace(
+                CoordinateSystem::worldXY(), {{{-35, -24}, {35, -24}, {35, 24}, {-35, 24}}});
+            CoordinateSystem topPl = CoordinateSystem::worldXY();
+            topPl.origin.z = h;
+            auto s2 = ModelingOps::makePlanarProfileFace(
+                topPl, {{{-35 * sc, -24 * sc}, {35 * sc, -24 * sc}, {35 * sc, 24 * sc}, {-35 * sc, 24 * sc}}});
+            if (s1.ok()) sections.push_back(*s1.value);
+            if (s2.ok()) sections.push_back(*s2.value);
+        }
+
+        auto res = ModelingOps::loftSections(sections, mkSolid, ruled);
+        if (res.ok() && outRecord) {
+            if (parentSkTags.size() >= 2) {
+                rec.parentTags = parentSkTags;
+                rec.paramsJson = json{{"makeSolid", mkSolid}, {"ruled", ruled}}.dump();
+            } else {
+                rec.kind = FeatureKind::ImportedBody;
+                rec.importedSourceBody = *res.value;
+            }
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    // 8. Edge Blend
     if (cid == "UG_MODELING_BLENDS_EDGE") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请先创建实体再倒圆角");
         rec.kind = FeatureKind::EdgeBlend;
@@ -1371,6 +3541,7 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::edgeBlend(*targetBrep, items);
     }
 
+    // 9. Chamfer
     if (cid == "UG_MODELING_CHAMFER_FEATURE") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
         rec.kind = FeatureKind::Chamfer;
@@ -1399,6 +3570,7 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::chamferEdges(*targetBrep, cp);
     }
 
+    // 10. Shell
     if (cid == "UG_MODELING_HOLLOW_FEATURE") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
         rec.kind = FeatureKind::Shell;
@@ -1410,8 +3582,7 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             const int fIdx = targetBrep->resolveFaceRef(r);
             if (fIdx >= 1) sp.openFaceIndices.push_back(fIdx);
         }
-        if (sp.openFaceIndices.empty()) {
-            // Default to top +Z planar face if user hasn't picked one yet
+        if (sp.openFaceIndices.empty() && targetBrep->faceCount() >= 1) {
             int bestFace = 1;
             double bestZ = -1e30;
             for (int i = 1; i <= targetBrep->faceCount(); ++i) {
@@ -1426,16 +3597,115 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::shellSolid(*targetBrep, sp);
     }
 
+    // 11. Draft
+    if (cid == "UG_MODELING_DRAFT_FEATURE") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
+        rec.kind = FeatureKind::Draft;
+        rec.name = QString("拔模 (%1)").arg(partDoc_->features().size()).toStdString();
+        rec.topoRefs = blockUiPanel_->collectorRefs("draftFaces");
+
+        DraftFaceParams dp;
+        const int pp = blockUiPanel_->enumIndex("pullPreset");
+        switch (pp) {
+        case 0: dp.pullDirection = {0, 0, 1}; break;
+        case 1: dp.pullDirection = {0, 0, -1}; break;
+        case 2: dp.pullDirection = {1, 0, 0}; break;
+        case 3: dp.pullDirection = {-1, 0, 0}; break;
+        case 4: dp.pullDirection = {0, 1, 0}; break;
+        case 5: dp.pullDirection = {0, -1, 0}; break;
+        default: dp.pullDirection = activeVectorDir_.normalized(); break;
+        }
+        dp.angleDeg = blockUiPanel_->evalDouble("angleDeg", partDoc_->expressions(), 3.0);
+        dp.neutralPlane = CoordinateSystem::worldXY();
+        dp.neutralPlane.origin.z = targetBrep->boundingBox().minPt.z;
+
+        const auto nRefs = blockUiPanel_->collectorRefs("neutralFace");
+        if (!nRefs.empty()) {
+            const int nf = targetBrep->resolveFaceRef(nRefs.front());
+            if (nf >= 1) dp.neutralPlane = targetBrep->inspectFace(nf).localFrame;
+        }
+
+        for (const auto& r : rec.topoRefs) {
+            const int fIdx = targetBrep->resolveFaceRef(r);
+            if (fIdx >= 1) dp.faceIndices.push_back(fIdx);
+        }
+        if (dp.faceIndices.empty()) {
+            for (int i = 1; i <= targetBrep->faceCount(); ++i) {
+                const auto fi = targetBrep->inspectFace(i);
+                if (fi.kind == AnalyticSurfaceKind::Plane &&
+                    std::abs(fi.outwardNormal.dot(dp.pullDirection)) < 0.15) {
+                    dp.faceIndices.push_back(i);
+                    rec.topoRefs.push_back(targetBrep->makeFaceRef(i));
+                    if (dp.faceIndices.size() >= 4) break;
+                }
+            }
+        }
+        rec.paramsJson = json{
+            {"pullDirection", vec3Arr(dp.pullDirection)},
+            {"neutralPlane", csysJson(dp.neutralPlane)},
+            {"angleDeg", dp.angleDeg},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::draftFaces(*targetBrep, dp);
+    }
+
+    // 12. Rib
+    if (cid == "UG_MODELING_RIB_FEATURE") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
+        rec.kind = FeatureKind::Rib;
+        rec.name = QString("加强筋 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double thk = blockUiPanel_->evalDouble("thicknessMm", partDoc_->expressions(), 4.0);
+        const double dep = blockUiPanel_->evalDouble("depthMm", partDoc_->expressions(), 24.0);
+
+        CoordinateSystem plane = CoordinateSystem::worldZX();
+        std::vector<Vec2> spineUV;
+        const int skChoice = blockUiPanel_->enumIndex("sketchIdx") - 1;
+        std::vector<const FeatureRecord*> skFeats;
+        for (const auto& f : partDoc_->features()) {
+            if (f.kind == FeatureKind::Sketch && f.ownedSketch) skFeats.push_back(&f);
+        }
+        if (skChoice >= 0 && skChoice < static_cast<int>(skFeats.size())) {
+            const Sketch& sk = *skFeats[static_cast<std::size_t>(skChoice)]->ownedSketch;
+            if (!sk.curves().empty() && sk.points().size() >= 2) {
+                plane = sk.plane();
+                for (const auto& pt : sk.points()) {
+                    if (!pt.construction) spineUV.push_back(pt.pos);
+                }
+            }
+        }
+        if (spineUV.size() < 2) {
+            const auto bb = targetBrep->boundingBox();
+            plane = CoordinateSystem::worldZX();
+            plane.origin = {0.0, bb.center().y, bb.minPt.z + 12.0};
+            spineUV = {{0.0, 28.0}, {bb.maxPt.x - 10.0, 0.0}};
+        }
+
+        json uvArr = json::array();
+        for (const auto& uv : spineUV) uvArr.push_back(vec2Arr(uv));
+        rec.paramsJson = json{
+            {"plane", csysJson(plane)},
+            {"spineUV", uvArr},
+            {"thicknessMm", thk},
+            {"depthMm", dep},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::makeRib(*targetBrep, plane, spineUV, thk, dep);
+    }
+
+    // 13. Primitives: Block, Cylinder, Cone, Sphere
     if (cid == "UG_MODELING_BLOCK_FEATURE") {
         rec.kind = FeatureKind::Block;
         rec.name = QString("长方体 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double cx = blockUiPanel_->evalDouble("cx", partDoc_->expressions(), -50.0);
+        const double cy = blockUiPanel_->evalDouble("cy", partDoc_->expressions(), -35.0);
+        const double cz = blockUiPanel_->evalDouble("cz", partDoc_->expressions(), 0.0);
         const double dx = blockUiPanel_->evalDouble("dx", partDoc_->expressions(), 100.0);
         const double dy = blockUiPanel_->evalDouble("dy", partDoc_->expressions(), 70.0);
         const double dz = blockUiPanel_->evalDouble("dz", partDoc_->expressions(), 45.0);
         const int bm = blockUiPanel_->enumIndex("booleanMode");
-        rec.paramsJson = json{{"corner", {-dx * 0.5, -dy * 0.5, 0.0}}, {"dx", dx}, {"dy", dy}, {"dz", dz}, {"booleanMode", bm}}.dump();
+        rec.paramsJson = json{{"corner", {cx, cy, cz}}, {"dx", dx}, {"dy", dy}, {"dz", dz}, {"booleanMode", bm}}.dump();
         if (outRecord) *outRecord = rec;
-        return ModelingOps::makeBlock({-dx * 0.5, -dy * 0.5, 0.0}, dx, dy, dz);
+        return ModelingOps::makeBlock({cx, cy, cz}, dx, dy, dz);
     }
 
     if (cid == "UG_MODELING_CYLINDER_FEATURE") {
@@ -1449,6 +3719,107 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::makeCylinder(CoordinateSystem::worldXY(), d, h);
     }
 
+    if (cid == "UG_MODELING_CONE_FEATURE") {
+        rec.kind = FeatureKind::Cone;
+        rec.name = QString("圆锥 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double d1 = blockUiPanel_->evalDouble("baseDiameter", partDoc_->expressions(), 54.0);
+        const double d2 = blockUiPanel_->evalDouble("topDiameter", partDoc_->expressions(), 18.0);
+        const double h = blockUiPanel_->evalDouble("height", partDoc_->expressions(), 55.0);
+        rec.paramsJson = json{{"baseDiameter", d1}, {"topDiameter", d2}, {"height", h}}.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::makeCone(CoordinateSystem::worldXY(), d1, d2, h);
+    }
+
+    if (cid == "UG_MODELING_SPHERE_FEATURE") {
+        rec.kind = FeatureKind::Sphere;
+        rec.name = QString("球体 (%1)").arg(partDoc_->features().size()).toStdString();
+        const Vec3 c{
+            blockUiPanel_->evalDouble("cx", partDoc_->expressions(), 0.0),
+            blockUiPanel_->evalDouble("cy", partDoc_->expressions(), 0.0),
+            blockUiPanel_->evalDouble("cz", partDoc_->expressions(), 25.0),
+        };
+        const double dia = blockUiPanel_->evalDouble("diameter", partDoc_->expressions(), 50.0);
+        rec.paramsJson = json{{"center", vec3Arr(c)}, {"diameter", dia}}.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::makeSphere(c, dia);
+    }
+
+    // 14. Multi-Body Boolean (Unite / Subtract / Intersect) & Split Body
+    if (cid == "UG_MODELING_UNITE" ||
+        cid == "UG_MODELING_SUBTRACT" ||
+        cid == "UG_MODELING_INTERSECT") {
+        rec.kind = FeatureKind::Boolean;
+        const int modeIdx = blockUiPanel_->enumIndex("boolOpMode") + 1;
+        const auto mode = static_cast<BooleanMode>(std::clamp(modeIdx, 1, 3));
+        const bool keepTool = blockUiPanel_->boolValue("keepToolBody");
+        rec.name = QString("布尔运算 (%1)").arg(partDoc_->features().size()).toStdString();
+
+        const auto tRefs = blockUiPanel_->collectorRefs("targetBody");
+        const auto uRefs = blockUiPanel_->collectorRefs("toolBody");
+        const SceneBodyObject* bodyA = !tRefs.empty() ? resolvePartBodyForRef(*partDoc_, tRefs.front()) : nullptr;
+        const SceneBodyObject* bodyB = !uRefs.empty() ? resolvePartBodyForRef(*partDoc_, uRefs.front()) : nullptr;
+
+        if (!bodyA && !partDoc_->activeBodies().empty()) bodyA = &partDoc_->activeBodies()[0];
+        if (!bodyB && partDoc_->activeBodies().size() >= 2) {
+            for (const auto& b : partDoc_->activeBodies()) {
+                if (bodyA && b.bodyTag != bodyA->bodyTag) { bodyB = &b; break; }
+            }
+        }
+        if (!bodyA || !bodyB || bodyA->bodyTag == bodyB->bodyTag) {
+            return Result<BrepBody>::failure(
+                ErrorCode::InvalidInput,
+                "请在视口或左侧【实体】目录分别选择【目标体(橙色)】与另一个独立的【工具体(青色)】");
+        }
+
+        rec.paramsJson = json{
+            {"mode", static_cast<int>(mode)},
+            {"booleanMode", static_cast<int>(mode)},
+            {"targetBodyTag", bodyA->bodyTag},
+            {"toolBodyTag", bodyB->bodyTag},
+            {"keepToolBody", keepTool},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::booleanOp(bodyA->brep, bodyB->brep, mode);
+    }
+
+    if (cid == "UG_MODELING_SPLIT_FEATURE") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有可拆分的实体");
+        rec.kind = FeatureKind::SplitBody;
+        rec.name = QString("拆分体 (%1)").arg(partDoc_->features().size()).toStdString();
+
+        const auto bRefs = blockUiPanel_->collectorRefs("targetBody");
+        const SceneBodyObject* hostObj = !bRefs.empty() ? resolvePartBodyForRef(*partDoc_, bRefs.front()) : targetObj;
+        const BrepBody& hostBrep = hostObj ? hostObj->brep : *targetBrep;
+
+        CoordinateSystem splitPlane = CoordinateSystem::worldZX();
+        const int preset = blockUiPanel_->enumIndex("planePreset");
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 0.0);
+        if (preset == 1) splitPlane = CoordinateSystem::worldYZ();
+        else if (preset == 2) splitPlane = CoordinateSystem::worldXY();
+        splitPlane.origin = splitPlane.origin + splitPlane.zAxis * off;
+
+        const auto fRefs = blockUiPanel_->collectorRefs("splitFace");
+        if (!fRefs.empty()) {
+            const int fIdx = hostBrep.resolveFaceRef(fRefs.front());
+            if (fIdx >= 1) {
+                splitPlane = hostBrep.inspectFace(fIdx).localFrame;
+                splitPlane.origin = splitPlane.origin + splitPlane.zAxis * off;
+            }
+        }
+
+        rec.paramsJson = json{
+            {"targetBodyTag", hostObj ? hostObj->bodyTag : kNullTag},
+            {"splitPlane", csysJson(splitPlane)},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        auto pieces = ModelingOps::splitBodyByPlane(hostBrep, splitPlane);
+        if (!pieces.ok() || pieces.value->empty()) {
+            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "当前分割平面未穿过实体内部");
+        }
+        return Result<BrepBody>::success(pieces.value->front());
+    }
+
+    // 15. Pattern & Mirror
     if (cid == "UG_MODELING_PATTERN_LINEAR" || cid == "UG_MODELING_PATTERN_CIRCULAR") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
         rec.kind = FeatureKind::Pattern;
@@ -1458,6 +3829,8 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         pp.count1 = std::max(1, static_cast<int>(blockUiPanel_->evalDouble("count1", partDoc_->expressions(), 4.0)));
         pp.circularCount = pp.count1;
         pp.pitch1Mm = blockUiPanel_->evalDouble("pitch1Mm", partDoc_->expressions(), 35.0);
+        pp.count2 = std::max(1, static_cast<int>(blockUiPanel_->evalDouble("count2", partDoc_->expressions(), 1.0)));
+        pp.pitch2Mm = blockUiPanel_->evalDouble("pitch2Mm", partDoc_->expressions(), 35.0);
         pp.spanAngleDeg = blockUiPanel_->evalDouble("spanAngleDeg", partDoc_->expressions(), 360.0);
         const bool unite = blockUiPanel_->boolValue("uniteInstances");
         rec.paramsJson = json{
@@ -1465,6 +3838,8 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             {"count1", pp.count1},
             {"circularCount", pp.circularCount},
             {"pitch1Mm", pp.pitch1Mm},
+            {"count2", pp.count2},
+            {"pitch2Mm", pp.pitch2Mm},
             {"spanAngleDeg", pp.spanAngleDeg},
             {"uniteInstances", unite},
         }.dump();
@@ -1472,6 +3847,170 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         return ModelingOps::patternBody(*targetBrep, pp, unite);
     }
 
+    if (cid == "UG_MODELING_MIRROR_FEATURE") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有可镜像的目标实体");
+        rec.kind = FeatureKind::Mirror;
+        rec.name = QString("镜像几何体 (%1)").arg(partDoc_->features().size()).toStdString();
+        CoordinateSystem mPlane = CoordinateSystem::worldYZ();
+        const int preset = blockUiPanel_->enumIndex("planePreset");
+        if (preset == 1) mPlane = CoordinateSystem::worldZX();
+        else if (preset == 2) mPlane = CoordinateSystem::worldXY();
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 0.0);
+        mPlane.origin = mPlane.origin + mPlane.zAxis * off;
+
+        const auto fRefs = blockUiPanel_->collectorRefs("mirrorFace");
+        if (!fRefs.empty()) {
+            const int fIdx = targetBrep->resolveFaceRef(fRefs.front());
+            if (fIdx >= 1) {
+                mPlane = targetBrep->inspectFace(fIdx).localFrame;
+                mPlane.origin = mPlane.origin + mPlane.zAxis * off;
+            }
+        }
+        const bool unite = blockUiPanel_->boolValue("uniteWithOriginal");
+        rec.paramsJson = json{{"mirrorPlane", csysJson(mPlane)}, {"uniteWithOriginal", unite}}.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::mirrorBody(*targetBrep, mPlane, unite);
+    }
+
+    // 16. Datums (Datum Plane: Offset / Angle / Bisector / 3-Points, Datum Axis, Datum CSYS)
+    if (cid == "UG_DATUM_PLANE") {
+        rec.kind = FeatureKind::DatumPlane;
+        rec.name = QString("基准平面 (%1)").arg(partDoc_->features().size()).toStdString();
+        const int dMode = blockUiPanel_->enumIndex("datumMode");
+        const int preset = blockUiPanel_->enumIndex("basePlanePreset");
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 40.0);
+        const double angDeg = blockUiPanel_->evalDouble("angleDeg", partDoc_->expressions(), 45.0);
+
+        CoordinateSystem csys = (preset == 1) ? CoordinateSystem::worldYZ()
+            : ((preset == 2) ? CoordinateSystem::worldZX() : CoordinateSystem::worldXY());
+
+        const auto refsA = blockUiPanel_->collectorRefs("faceA");
+        const auto refsB = blockUiPanel_->collectorRefs("faceB");
+        const auto ptsRefs = blockUiPanel_->collectorRefs("pts3");
+
+        if (dMode == 2 && !refsA.empty() && !refsB.empty() && targetBrep) {
+            // Bisector of 2 planar faces!
+            const int fA = targetBrep->resolveFaceRef(refsA.front());
+            const int fB = targetBrep->resolveFaceRef(refsB.front());
+            if (fA >= 1 && fB >= 1) {
+                const auto fiA = targetBrep->inspectFace(fA);
+                const auto fiB = targetBrep->inspectFace(fB);
+                Vec3 nSum = fiA.outwardNormal.normalized() + fiB.outwardNormal.normalized();
+                if (nSum.lengthSq() < 1e-6) nSum = fiA.outwardNormal.normalized();
+                csys = makeOrthonormalCsysFromOriginAndZ((fiA.centroid + fiB.centroid) * 0.5, nSum);
+                rec.topoRefs = {refsA.front(), refsB.front()};
+            }
+        } else if (dMode == 3 && ptsRefs.size() >= 3) {
+            // 3 Points Plane!
+            const Vec3 p1 = ptsRefs[0].hasExactPickPoint ? ptsRefs[0].exactPickPoint : ptsRefs[0].centroid;
+            const Vec3 p2 = ptsRefs[1].hasExactPickPoint ? ptsRefs[1].exactPickPoint : ptsRefs[1].centroid;
+            const Vec3 p3 = ptsRefs[2].hasExactPickPoint ? ptsRefs[2].exactPickPoint : ptsRefs[2].centroid;
+            const Vec3 n = (p2 - p1).cross(p3 - p1);
+            if (n.lengthSq() > 1e-8) {
+                csys = makeOrthonormalCsysFromOriginAndZ((p1 + p2 + p3) / 3.0, n, p2 - p1);
+                rec.topoRefs = ptsRefs;
+            }
+        } else {
+            if (!refsA.empty() && targetBrep) {
+                const int fA = targetBrep->resolveFaceRef(refsA.front());
+                if (fA >= 1) {
+                    csys = targetBrep->inspectFace(fA).localFrame;
+                    rec.topoRefs = {refsA.front()};
+                }
+            }
+            if (dMode == 1) {
+                const double rad = angDeg * std::numbers::pi / 180.0;
+                const RigidTransform rotXf = RigidTransform::axisAngle(csys.origin, csys.xAxis, rad);
+                csys.yAxis = rotXf.applyVector(csys.yAxis).normalized();
+                csys.zAxis = rotXf.applyVector(csys.zAxis).normalized();
+            } else {
+                csys.origin = csys.origin + csys.zAxis * off;
+            }
+        }
+
+        json pj = csysJson(csys);
+        pj["subType"] = (dMode == 2) ? "bisector" : ((dMode == 3) ? "threePoints" : ((dMode == 1) ? "angle" : "offset"));
+        pj["angleDeg"] = angDeg;
+        rec.paramsJson = pj.dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::makePlanarProfileFace(csys, {{{-45, -45}, {45, -45}, {45, 45}, {-45, 45}}});
+    }
+
+    if (cid == "UG_DATUM_AXIS") {
+        rec.kind = FeatureKind::DatumAxis;
+        rec.name = QString("基准轴 (%1)").arg(partDoc_->features().size()).toStdString();
+        Vec3 origin{0.0, 0.0, 0.0};
+        const int axPreset = blockUiPanel_->enumIndex("axisPreset");
+        Vec3 dir = (axPreset == 1) ? Vec3{1, 0, 0}
+            : ((axPreset == 2) ? Vec3{0, 1, 0}
+            : ((axPreset == 3) ? activeVectorDir_.normalized() : Vec3{0, 0, 1}));
+
+        const auto r1 = blockUiPanel_->collectorRefs("ref1");
+        const auto r2 = blockUiPanel_->collectorRefs("ref2");
+        if (!r1.empty() && !r2.empty() && targetBrep) {
+            if (r1.front().kind == SubshapeKind::Face && r2.front().kind == SubshapeKind::Face) {
+                const auto fi1 = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r1.front())));
+                const auto fi2 = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r2.front())));
+                const Vec3 crossDir = fi1.outwardNormal.cross(fi2.outwardNormal);
+                if (crossDir.lengthSq() > 1e-6) {
+                    dir = crossDir.normalized();
+                    origin = (fi1.centroid + fi2.centroid) * 0.5;
+                }
+            } else {
+                const Vec3 pA = r1.front().hasExactPickPoint ? r1.front().exactPickPoint : r1.front().centroid;
+                const Vec3 pB = r2.front().hasExactPickPoint ? r2.front().exactPickPoint : r2.front().centroid;
+                if ((pB - pA).lengthSq() > 1e-6) {
+                    origin = pA;
+                    dir = (pB - pA).normalized();
+                }
+            }
+        } else if (!r1.empty() && targetBrep) {
+            if (r1.front().kind == SubshapeKind::Face) {
+                const auto fi = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r1.front())));
+                origin = fi.localFrame.origin;
+                dir = fi.localFrame.zAxis.normalized();
+            } else if (r1.front().kind == SubshapeKind::Edge) {
+                const auto ei = targetBrep->inspectEdge(std::max(1, targetBrep->resolveEdgeRef(r1.front())));
+                origin = (ei.kind == AnalyticCurveKind::Circle) ? ei.centerPt : ei.midPt;
+                dir = (ei.kind == AnalyticCurveKind::Circle) ? ei.axisDir.normalized() : ei.midTangent.normalized();
+            }
+        }
+        const CoordinateSystem csys = makeOrthonormalCsysFromOriginAndZ(origin, dir);
+        rec.paramsJson = csysJson(csys).dump();
+        if (outRecord) *outRecord = rec;
+        return CurveSurfaceOps::makeLine3D(origin - dir * 50.0, origin + dir * 50.0);
+    }
+
+    if (cid == "UG_DATUM_CSYS") {
+        rec.kind = FeatureKind::DatumCsys;
+        rec.name = QString("基准坐标系 (%1)").arg(partDoc_->features().size()).toStdString();
+        Vec3 o{
+            blockUiPanel_->evalDouble("ox", partDoc_->expressions(), 0.0),
+            blockUiPanel_->evalDouble("oy", partDoc_->expressions(), 0.0),
+            blockUiPanel_->evalDouble("oz", partDoc_->expressions(), 0.0),
+        };
+        CoordinateSystem csys = CoordinateSystem::worldXY();
+        csys.origin = o;
+        const auto oRefs = blockUiPanel_->collectorRefs("originRef");
+        if (!oRefs.empty() && targetBrep) {
+            if (oRefs.front().kind == SubshapeKind::Face) {
+                const int fIdx = targetBrep->resolveFaceRef(oRefs.front());
+                if (fIdx >= 1) csys = targetBrep->inspectFace(fIdx).localFrame;
+            }
+            if (oRefs.front().hasExactPickPoint) csys.origin = oRefs.front().exactPickPoint;
+        }
+        const double rz = blockUiPanel_->evalDouble("rotZDeg", partDoc_->expressions(), 0.0) * std::numbers::pi / 180.0;
+        if (std::abs(rz) > 1e-7) {
+            const RigidTransform xf = RigidTransform::axisAngle(csys.origin, csys.zAxis, rz);
+            csys.xAxis = xf.applyVector(csys.xAxis).normalized();
+            csys.yAxis = xf.applyVector(csys.yAxis).normalized();
+        }
+        rec.paramsJson = csysJson(csys).dump();
+        if (outRecord) *outRecord = rec;
+        return ModelingOps::makePlanarProfileFace(csys, {{{0, 0}, {30, 0}, {30, 30}, {0, 30}}});
+    }
+
+    // 17. Synchronous Modeling (ADM)
     if (cid == "UG_ADM_DELETE_FACE") {
         if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
         rec.kind = FeatureKind::SyncDeleteFace;
@@ -1482,7 +4021,9 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             const int fIdx = targetBrep->resolveFaceRef(r);
             if (fIdx >= 1) faces.push_back(fIdx);
         }
-        if (faces.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请在视口点选要删除愈合的圆角面或孔内壁");
+        if (faces.empty()) {
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请在视口点选要删除愈合的圆角面或孔内壁");
+        }
         if (outRecord) *outRecord = rec;
         return SyncModelingOps::deleteFacesAndHeal(*targetBrep, faces);
     }
@@ -1498,7 +4039,10 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             const int fIdx = targetBrep->resolveFaceRef(r);
             if (fIdx >= 1) faces.push_back(fIdx);
         }
-        if (faces.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请在视口点选要拉出/偏置的面");
+        if (faces.empty() && targetBrep->faceCount() >= 1) {
+            faces.push_back(1);
+            rec.topoRefs = {targetBrep->makeFaceRef(1)};
+        }
         rec.paramsJson = json{{"offsetDistanceMm", dist}}.dump();
         if (outRecord) *outRecord = rec;
         return SyncModelingOps::pullOrOffsetFaces(*targetBrep, faces, dist);
@@ -1519,7 +4063,9 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
             const int fIdx = targetBrep->resolveFaceRef(r);
             if (fIdx >= 1) faces.push_back(fIdx);
         }
-        if (faces.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请在视口点选要移动的孔壁或特征面");
+        if (faces.empty()) {
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请在视口点选要移动的孔壁或特征面");
+        }
         rec.paramsJson = json{{"deltaXYZ", vec3Arr(delta)}}.dump();
         if (outRecord) *outRecord = rec;
         return SyncModelingOps::moveFaces(*targetBrep, faces, RigidTransform::translation(delta));
@@ -1531,22 +4077,879 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         rec.name = QString("调整孔/柱面直径 (%1)").arg(partDoc_->features().size()).toStdString();
         rec.topoRefs = blockUiPanel_->collectorRefs("faces");
         const double newDia = blockUiPanel_->evalDouble("newDiameterMm", partDoc_->expressions(), 16.0);
-        if (rec.topoRefs.empty()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请点选一个圆柱面或圆孔内壁");
+        if (rec.topoRefs.empty()) {
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请点选一个圆柱外圆面或圆孔内壁");
+        }
         const int fIdx = targetBrep->resolveFaceRef(rec.topoRefs.front());
         rec.paramsJson = json{{"newDiameterMm", newDia}, {"faceIndex", fIdx}}.dump();
         if (outRecord) *outRecord = rec;
         return SyncModelingOps::resizeCylindricalFace(*targetBrep, fIdx, newDia);
     }
 
+    if (cid == "UG_ADM_RESIZE_BLEND") {
+        if (!targetBrep) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有目标实体");
+        rec.kind = FeatureKind::SyncResizeBlend;
+        rec.name = QString("调整圆角大小 (%1)").arg(partDoc_->features().size()).toStdString();
+        rec.topoRefs = blockUiPanel_->collectorRefs("faces");
+        const double newR = blockUiPanel_->evalDouble("newRadiusMm", partDoc_->expressions(), 6.0);
+        if (rec.topoRefs.empty()) {
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "请点选模型上的圆角过渡面以重设半径");
+        }
+        const int fIdx = targetBrep->resolveFaceRef(rec.topoRefs.front());
+        rec.paramsJson = json{{"newRadiusMm", newR}, {"faceIndex", fIdx}}.dump();
+        if (outRecord) *outRecord = rec;
+        return SyncModelingOps::resizeBlendFace(*targetBrep, fIdx, newR);
+    }
+
+    // 18. 3D Curves & Surfaces
+    if (cid == "UG_CURVE_HELIX") {
+        rec.kind = FeatureKind::Curve3D;
+        rec.name = QString("3D 螺旋线 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double r1 = blockUiPanel_->evalDouble("radiusStartMm", partDoc_->expressions(), 24.0);
+        const double r2 = blockUiPanel_->evalDouble("radiusEndMm", partDoc_->expressions(), 24.0);
+        const double pitch = blockUiPanel_->evalDouble("pitchMm", partDoc_->expressions(), 10.0);
+        const double turns = blockUiPanel_->evalDouble("turns", partDoc_->expressions(), 5.0);
+        const bool rh = blockUiPanel_->boolValue("rightHanded");
+        rec.paramsJson = json{
+            {"subType", "helix"},
+            {"radiusStartMm", r1},
+            {"radiusEndMm", r2},
+            {"pitchMm", pitch},
+            {"turns", turns},
+            {"rightHanded", rh},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        auto hRes = CurveSurfaceOps::makeHelix(CoordinateSystem::worldXY(), r1, r2, pitch, turns, rh);
+        if (hRes.ok() && blockUiPanel_->boolValue("autoCreateTube")) {
+            const double wd = std::max(0.5, blockUiPanel_->evalDouble("springWireDiaMm", partDoc_->expressions(), 4.5));
+            auto tRes = ModelingOps::makeTube(*hRes.value, wd, 0.0);
+            if (tRes.ok()) return tRes;
+        }
+        return hRes;
+    }
+
+    if (cid == "UG_CURVE_STUDIO_SPLINE") {
+        rec.kind = FeatureKind::Curve3D;
+        rec.name = QString("3D 艺术样条 (%1)").arg(partDoc_->features().size()).toStdString();
+        std::vector<Vec3> pts;
+        for (const auto& r : blockUiPanel_->collectorRefs("pts")) {
+            pts.push_back(r.hasExactPickPoint ? r.exactPickPoint : r.centroid);
+        }
+        if (pts.size() < 2) {
+            const double sx = blockUiPanel_->evalDouble("spanX", partDoc_->expressions(), 90.0) * 0.5;
+            const double ay = blockUiPanel_->evalDouble("archY", partDoc_->expressions(), 25.0);
+            const double az = blockUiPanel_->evalDouble("archZ", partDoc_->expressions(), 32.0);
+            pts = {{-sx, -ay * 0.5, 0.0}, {-sx * 0.3, ay, az * 0.85}, {sx * 0.3, -ay * 0.4, az}, {sx, ay * 0.5, 5.0}};
+        }
+        const bool closed = blockUiPanel_->boolValue("closed");
+        json ptsArr = json::array();
+        for (const auto& p : pts) ptsArr.push_back(vec3Arr(p));
+        rec.paramsJson = json{{"subType", "spline"}, {"points", ptsArr}, {"closed", closed}}.dump();
+        if (outRecord) *outRecord = rec;
+        return CurveSurfaceOps::makeStudioSplineThroughPoints(pts, closed);
+    }
+
+    if (cid == "UG_CURVE_BRIDGE") {
+        const auto r1 = blockUiPanel_->collectorRefs("edge1");
+        const auto r2 = blockUiPanel_->collectorRefs("edge2");
+        BrepBody cA, cB;
+        if (!r1.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r1.front())) {
+                const int e = b->brep.resolveEdgeRef(r1.front());
+                if (e >= 1) cA = BrepBody(b->brep.edgeAt(e));
+            }
+        }
+        if (!r2.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r2.front())) {
+                const int e = b->brep.resolveEdgeRef(r2.front());
+                if (e >= 1) cB = BrepBody(b->brep.edgeAt(e));
+            }
+        }
+        if (cA.isNull() || cB.isNull()) {
+            auto l1 = CurveSurfaceOps::makeLine3D({-60, -20, 0}, {-20, -20, 15});
+            auto l2 = CurveSurfaceOps::makeLine3D({20, 20, 25}, {60, 20, 10});
+            if (l1.ok()) cA = *l1.value;
+            if (l2.ok()) cB = *l2.value;
+        }
+        const bool endA = blockUiPanel_->boolValue("atEndA");
+        const bool startB = blockUiPanel_->boolValue("atStartB");
+        const double scale = std::max(0.1, blockUiPanel_->evalDouble("tangentScale", partDoc_->expressions(), 1.0));
+        auto res = CurveSurfaceOps::makeBridgeCurve(cA, endA, cB, startB, scale);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("桥接曲线 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_CURVE_INTERSECT") {
+        const auto r1 = blockUiPanel_->collectorRefs("obj1");
+        const auto r2 = blockUiPanel_->collectorRefs("obj2");
+        BrepBody sA, sB;
+        if (!r1.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r1.front())) {
+                const int f = b->brep.resolveFaceRef(r1.front());
+                sA = (f >= 1) ? BrepBody(b->brep.faceAt(f)) : b->brep;
+            }
+        } else if (targetBrep) {
+            sA = *targetBrep;
+        }
+        if (!r2.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r2.front())) {
+                const int f = b->brep.resolveFaceRef(r2.front());
+                sB = (f >= 1) ? BrepBody(b->brep.faceAt(f)) : b->brep;
+            }
+        }
+        if (sB.isNull()) {
+            CoordinateSystem pl = CoordinateSystem::worldXY();
+            pl.origin.z = blockUiPanel_->evalDouble("planeZMm", partDoc_->expressions(), 18.0);
+            auto aux = ModelingOps::makePlanarProfileFace(pl, {{{-120, -120}, {120, -120}, {120, 120}, {-120, 120}}});
+            if (aux.ok()) sB = *aux.value;
+        }
+        if (sA.isNull()) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请先创建或点选目标曲面/实体");
+        auto res = CurveSurfaceOps::intersectionCurve(sA, sB);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("相交曲线 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_SURF_RULED") {
+        const auto r1 = blockUiPanel_->collectorRefs("edge1");
+        const auto r2 = blockUiPanel_->collectorRefs("edge2");
+        BrepBody w1, w2;
+        if (!r1.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r1.front())) {
+                const int e = b->brep.resolveEdgeRef(r1.front());
+                if (e >= 1) w1 = BrepBody(b->brep.edgeAt(e));
+            }
+        }
+        if (!r2.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r2.front())) {
+                const int e = b->brep.resolveEdgeRef(r2.front());
+                if (e >= 1) w2 = BrepBody(b->brep.edgeAt(e));
+            }
+        }
+        if (w1.isNull() || w2.isNull()) {
+            const double span = blockUiPanel_->evalDouble("spanLengthMm", partDoc_->expressions(), 80.0) * 0.5;
+            const double tw = blockUiPanel_->evalDouble("twistHeightMm", partDoc_->expressions(), 26.0);
+            auto c1 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-span, -28, 0}, {0, -28, tw * 0.5}, {span, -28, 0}});
+            auto c2 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-span, 28, tw * 0.4}, {0, 28, tw}, {span, 28, 0}});
+            if (c1.ok()) w1 = *c1.value;
+            if (c2.ok()) w2 = *c2.value;
+        }
+        auto res = CurveSurfaceOps::makeRuledSurface(w1, w2);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("直纹曲面 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_SURF_THROUGH_CURVES") {
+        std::vector<BrepBody> wires;
+        for (const auto& r : blockUiPanel_->collectorRefs("edges")) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r)) {
+                const int e = b->brep.resolveEdgeRef(r);
+                if (e >= 1) wires.push_back(BrepBody(b->brep.edgeAt(e)));
+            }
+        }
+        if (wires.size() < 2) {
+            wires.clear();
+            const double h = blockUiPanel_->evalDouble("crownHeightMm", partDoc_->expressions(), 36.0);
+            auto c1 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, -30, 0}, {0, -35, h * 0.5}, {50, -30, 0}});
+            auto c2 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, 0, h * 0.33}, {0, 0, h}, {50, 0, h * 0.33}});
+            auto c3 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, 30, 0}, {0, 35, h * 0.45}, {50, 30, 0}});
+            if (c1.ok() && c2.ok() && c3.ok()) wires = {*c1.value, *c2.value, *c3.value};
+        }
+        const bool sm = blockUiPanel_->boolValue("smooth");
+        auto res = CurveSurfaceOps::makeThroughCurvesSurface(wires, sm);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("通过曲线组曲面 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_SURF_FILL_NSIDED") {
+        std::vector<BrepBody> bounds;
+        for (const auto& r : blockUiPanel_->collectorRefs("boundaryEdges")) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, r)) {
+                const int e = b->brep.resolveEdgeRef(r);
+                if (e >= 1) bounds.push_back(BrepBody(b->brep.edgeAt(e)));
+            }
+        }
+        if (bounds.size() < 2) {
+            bounds.clear();
+            const double R = blockUiPanel_->evalDouble("patchRadiusMm", partDoc_->expressions(), 42.0);
+            const double W = blockUiPanel_->evalDouble("warpHeightMm", partDoc_->expressions(), 14.0);
+            auto e1 = CurveSurfaceOps::makeArc3Points({-R, -R, 0}, {0, -R, W}, {R, -R, 0});
+            auto e2 = CurveSurfaceOps::makeArc3Points({R, -R, 0}, {R, 0, -W * 0.5}, {R, R, 0});
+            auto e3 = CurveSurfaceOps::makeArc3Points({R, R, 0}, {0, R, W}, {-R, R, 0});
+            auto e4 = CurveSurfaceOps::makeArc3Points({-R, R, 0}, {-R, 0, -W * 0.5}, {-R, -R, 0});
+            if (e1.ok() && e2.ok() && e3.ok() && e4.ok()) bounds = {*e1.value, *e2.value, *e3.value, *e4.value};
+        }
+        auto res = CurveSurfaceOps::makeNSidedFillSurface(bounds);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("N边填充曲面 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_SURF_OFFSET") {
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 6.0);
+        BrepBody srcSheet;
+        const auto refs = blockUiPanel_->collectorRefs("faceOrSheet");
+        if (!refs.empty()) {
+            if (const auto* b = resolvePartBodyForRef(*partDoc_, refs.front())) {
+                const int fIdx = b->brep.resolveFaceRef(refs.front());
+                if (fIdx >= 1) srcSheet = BrepBody(b->brep.faceAt(fIdx));
+            }
+        }
+        if (srcSheet.isNull()) {
+            for (const auto& b : partDoc_->activeBodies()) {
+                if (b.isSheet) { srcSheet = b.brep; break; }
+            }
+        }
+        if (srcSheet.isNull() && targetBrep && targetBrep->faceCount() >= 1) {
+            srcSheet = BrepBody(targetBrep->faceAt(1));
+        }
+        if (srcSheet.isNull()) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请点选要偏置的曲面或实体面");
+        auto res = CurveSurfaceOps::offsetSurface(srcSheet, off);
+        if (res.ok() && outRecord) {
+            rec.kind = FeatureKind::ImportedBody;
+            rec.name = QString("偏置曲面 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.importedSourceBody = *res.value;
+            *outRecord = rec;
+        }
+        return res;
+    }
+
+    if (cid == "UG_SURF_TRIM") {
+        if (partDoc_->activeBodies().empty()) {
+            return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "没有可裁剪的片体或实体");
+        }
+        rec.kind = FeatureKind::TrimSheet;
+        rec.name = QString("修剪片体 (%1)").arg(partDoc_->features().size()).toStdString();
+        const int preset = blockUiPanel_->enumIndex("planePreset");
+        CoordinateSystem trimPl = (preset == 1) ? CoordinateSystem::worldYZ()
+            : ((preset == 2) ? CoordinateSystem::worldXY() : CoordinateSystem::worldZX());
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 0.0);
+        trimPl.origin = trimPl.origin + trimPl.zAxis * off;
+        const bool keepPos = blockUiPanel_->boolValue("keepPositive");
+        rec.paramsJson = json{{"trimPlane", csysJson(trimPl)}, {"keepPositive", keepPos}}.dump();
+        if (outRecord) *outRecord = rec;
+        return CurveSurfaceOps::trimSheetByWireOrPlane(partDoc_->activeBodies().back().brep, trimPl, keepPos);
+    }
+
+    if (cid == "UG_SURF_SEW") {
+        rec.kind = FeatureKind::SewSheets;
+        rec.name = QString("缝合片体 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double tol = blockUiPanel_->evalDouble("toleranceMm", partDoc_->expressions(), 0.05);
+        rec.paramsJson = json{{"toleranceMm", tol}}.dump();
+        std::vector<BrepBody> sheets;
+        for (const auto& b : partDoc_->activeBodies()) {
+            if (b.isSheet) sheets.push_back(b.brep);
+        }
+        if (sheets.empty() && targetBrep) sheets.push_back(*targetBrep);
+        if (outRecord) *outRecord = rec;
+        return CurveSurfaceOps::sewSheets(sheets, tol, true);
+    }
+
+    if (cid == "UG_SURF_THICKEN") {
+        rec.kind = FeatureKind::ThickenSheet;
+        rec.name = QString("加厚曲面 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double t1 = blockUiPanel_->evalDouble("thickness1Mm", partDoc_->expressions(), 2.5);
+        const double t2 = blockUiPanel_->evalDouble("thickness2Mm", partDoc_->expressions(), 0.0);
+        rec.paramsJson = json{{"thickness1Mm", t1}, {"thickness2Mm", t2}}.dump();
+        const SceneBodyObject* shObj = nullptr;
+        for (int i = static_cast<int>(partDoc_->activeBodies().size()) - 1; i >= 0; --i) {
+            if (partDoc_->activeBodies()[static_cast<std::size_t>(i)].isSheet) {
+                shObj = &partDoc_->activeBodies()[static_cast<std::size_t>(i)];
+                break;
+            }
+        }
+        if (!shObj && targetBrep && targetBrep->faceCount() >= 1) {
+            if (outRecord) *outRecord = rec;
+            return CurveSurfaceOps::thickenSheet(BrepBody(targetBrep->faceAt(1)), t1, t2);
+        }
+        if (!shObj) return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "请先创建曲面片体再执行加厚");
+        if (outRecord) *outRecord = rec;
+        return CurveSurfaceOps::thickenSheet(shObj->brep, t1, t2);
+    }
+
+    // 19. Sheet Metal (SMD) Features
+    if (cid == "UG_SMD_TAB") {
+        rec.kind = FeatureKind::SheetMetalPart;
+        rec.name = "钣金突出块基体";
+        const double w = std::max(10.0, blockUiPanel_->evalDouble("tabWidthMm", partDoc_->expressions(), 120.0)) * 0.5;
+        const double d = std::max(10.0, blockUiPanel_->evalDouble("tabDepthMm", partDoc_->expressions(), 80.0)) * 0.5;
+        auto sm = std::make_shared<SheetMetalPartModel>();
+        if (const auto* ef = partDoc_->findFeature(blockUiPanel_->editingFeatureTag()); ef && ef->ownedSheetMetal) {
+            *sm = *ef->ownedSheetMetal;
+        }
+        sm->prefs.thicknessMm = std::max(0.2, blockUiPanel_->evalDouble("thicknessMm", partDoc_->expressions(), 1.5));
+        sm->prefs.innerBendRadiusMm = std::max(0.2, blockUiPanel_->evalDouble("innerBendRadiusMm", partDoc_->expressions(), 1.5));
+        sm->prefs.neutralKFactor = std::clamp(blockUiPanel_->evalDouble("neutralKFactor", partDoc_->expressions(), 0.44), 0.1, 0.9);
+        if (sm->flanges.empty()) {
+            sm->baseTabPolygonUV = {{-w, -d}, {w, -d}, {w, d}, {-w, d}};
+        }
+        rec.ownedSheetMetal = sm;
+        if (outRecord) *outRecord = rec;
+        return SheetMetalOps::buildSheetMetalBody(*sm);
+    }
+
+    if (cid == "UG_SMD_FLANGE" || cid == "UG_SMD_HEM") {
+        auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
+        if (!smf || !smf->ownedSheetMetal) {
+            return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "未找到钣金基体特征");
+        }
+        SheetMetalPartModel tmp = *smf->ownedSheetMetal;
+        const double len = std::max(3.0, blockUiPanel_->evalDouble("lengthMm", partDoc_->expressions(), 25.0));
+        const double ang = blockUiPanel_->evalDouble("bendAngleDeg", partDoc_->expressions(), 90.0);
+        const double wr = std::clamp(blockUiPanel_->evalDouble("widthRatio", partDoc_->expressions(), 1.0), 0.15, 1.0);
+        const auto inset = static_cast<FlangeInsetMode>(blockUiPanel_->enumIndex("insetMode"));
+        const bool hem = blockUiPanel_->boolValue("hasHem");
+        const double hemLen = std::max(2.0, blockUiPanel_->evalDouble("hemLengthMm", partDoc_->expressions(), 6.0));
+
+        const auto eRefs = blockUiPanel_->collectorRefs("edge");
+        bool addedViaPickedEdge = false;
+        if (!eRefs.empty() && targetBrep) {
+            const int eIdx = targetBrep->resolveEdgeRef(eRefs.front());
+            if (eIdx >= 1) {
+                auto addRes = SheetMetalOps::addFlangeOnPickedEdge(
+                    tmp, *targetBrep, eIdx, len, ang, wr, inset, hem, hemLen);
+                addedViaPickedEdge = addRes.ok();
+            }
+        }
+        if (!addedViaPickedEdge && tmp.baseTabPolygonUV.size() >= 3) {
+            const int side = static_cast<int>(tmp.flanges.size()) % static_cast<int>(tmp.baseTabPolygonUV.size());
+            FlangeSpec fl;
+            fl.id = "flange_" + std::to_string(tmp.flanges.size() + 1);
+            fl.edgeSideIndex = side;
+            fl.edgeStartUV = tmp.baseTabPolygonUV[static_cast<std::size_t>(side)];
+            fl.edgeEndUV = tmp.baseTabPolygonUV[static_cast<std::size_t>((side + 1) % tmp.baseTabPolygonUV.size())];
+            fl.lengthMm = len;
+            fl.bendAngleDeg = ang;
+            fl.widthRatio = wr;
+            fl.inset = inset;
+            fl.hasHem = hem;
+            fl.hemLengthMm = hemLen;
+            tmp.flanges.push_back(fl);
+        }
+        if (outRecord) {
+            rec.tag = smf->tag;
+            rec.kind = FeatureKind::SheetMetalPart;
+            rec.ownedSheetMetal = std::make_shared<SheetMetalPartModel>(tmp);
+            *outRecord = rec;
+        }
+        return SheetMetalOps::buildSheetMetalBody(tmp);
+    }
+
+    if (cid == "UG_SMD_CONTOUR_FLANGE") {
+        rec.kind = FeatureKind::ContourFlange;
+        rec.name = QString("轮廓弯边 (%1)").arg(partDoc_->features().size()).toStdString();
+        const double span = blockUiPanel_->evalDouble("baseSpanMm", partDoc_->expressions(), 90.0) * 0.5;
+        const double leg = blockUiPanel_->evalDouble("legHeightMm", partDoc_->expressions(), 36.0);
+        const double lip = blockUiPanel_->evalDouble("lipLengthMm", partDoc_->expressions(), 16.0);
+        const double w = blockUiPanel_->evalDouble("extrudeWidthMm", partDoc_->expressions(), 75.0);
+        SheetMetalPreferences prefs;
+        prefs.thicknessMm = std::max(0.2, blockUiPanel_->evalDouble("thicknessMm", partDoc_->expressions(), 1.5));
+        prefs.innerBendRadiusMm = std::max(0.2, blockUiPanel_->evalDouble("innerBendRadiusMm", partDoc_->expressions(), 2.0));
+
+        const std::vector<Vec2> chain = {
+            {-span + lip, leg}, {-span, leg}, {-span, 0.0}, {span, 0.0}, {span, leg}, {span - lip, leg}
+        };
+        json chainArr = json::array();
+        for (const auto& uv : chain) chainArr.push_back(vec2Arr(uv));
+        rec.paramsJson = json{
+            {"plane", csysJson(CoordinateSystem::worldZX())},
+            {"openChainUV", chainArr},
+            {"widthMm", w},
+            {"thicknessMm", prefs.thicknessMm},
+            {"innerBendRadiusMm", prefs.innerBendRadiusMm},
+        }.dump();
+        if (outRecord) *outRecord = rec;
+        return SheetMetalOps::makeContourFlange(CoordinateSystem::worldZX(), chain, w, prefs);
+    }
+
+    if (cid == "UG_SMD_CUTOUT") {
+        auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
+        if (!smf || !smf->ownedSheetMetal) {
+            return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "未找到钣金基体");
+        }
+        SheetMetalPartModel tmp = *smf->ownedSheetMetal;
+        SheetCutoutSpec cut;
+        cut.circular = (blockUiPanel_->enumIndex("cutoutShape") == 0);
+        cut.centerUV = {
+            blockUiPanel_->evalDouble("centerU", partDoc_->expressions(), 0.0),
+            blockUiPanel_->evalDouble("centerV", partDoc_->expressions(), 0.0),
+        };
+        cut.diameterOrWidthMm = std::max(1.0, blockUiPanel_->evalDouble("diameterOrWidthMm", partDoc_->expressions(), 14.0));
+        cut.heightMm = std::max(1.0, blockUiPanel_->evalDouble("heightMm", partDoc_->expressions(), 10.0));
+        tmp.cutouts.push_back(cut);
+        if (outRecord) {
+            rec.tag = smf->tag;
+            rec.kind = FeatureKind::SheetMetalPart;
+            rec.ownedSheetMetal = std::make_shared<SheetMetalPartModel>(tmp);
+            *outRecord = rec;
+        }
+        return SheetMetalOps::buildSheetMetalBody(tmp);
+    }
+
+    if (cid == "UG_SMD_DIMPLE") {
+        auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
+        if (!smf || !smf->ownedSheetMetal) {
+            return Result<BrepBody>::failure(ErrorCode::NoWorkPart, "未找到钣金基体");
+        }
+        SheetMetalPartModel tmp = *smf->ownedSheetMetal;
+        SheetBeadOrDimpleSpec ff;
+        ff.kind = static_cast<SheetBeadOrDimpleSpec::Kind>(blockUiPanel_->enumIndex("formKind"));
+        const double u0 = blockUiPanel_->evalDouble("startU", partDoc_->expressions(), 0.0);
+        const double v0 = blockUiPanel_->evalDouble("startV", partDoc_->expressions(), 0.0);
+        const double span = blockUiPanel_->evalDouble("spanLengthMm", partDoc_->expressions(), 26.0);
+        ff.startUV = {u0, v0};
+        ff.endUV = (ff.kind == SheetBeadOrDimpleSpec::Kind::Dimple) ? Vec2{u0, v0} : Vec2{u0 + span, v0};
+        ff.widthOrDiaMm = std::max(2.0, blockUiPanel_->evalDouble("widthOrDiaMm", partDoc_->expressions(), 14.0));
+        ff.depthMm = blockUiPanel_->evalDouble("depthMm", partDoc_->expressions(), 3.2);
+        tmp.formedFeatures.push_back(ff);
+        if (outRecord) {
+            rec.tag = smf->tag;
+            rec.kind = FeatureKind::SheetMetalPart;
+            rec.ownedSheetMetal = std::make_shared<SheetMetalPartModel>(tmp);
+            *outRecord = rec;
+        }
+        return SheetMetalOps::buildSheetMetalBody(tmp);
+    }
+
     return Result<BrepBody>::failure(ErrorCode::UnsupportedOperation, "Preview not applicable");
 }
 
+// ============================================================================
+// Block UI Live Preview, Commit & Cancel Handlers
+// ============================================================================
 void MainWindow::onBlockUiPreviewChanged() {
-    if (!blockUiPanel_->isCommandActive()) return;
+    if (!blockUiPanel_ || !blockUiPanel_->isCommandActive()) return;
+    const QString cid = blockUiPanel_->activeCommandId();
+    const SceneBodyObject* targetObj = partDoc_->primarySolidBody();
+    const BrepBody* targetBrep = targetObj ? &targetObj->brep : nullptr;
+
+    // 1. Non-Modal Interactive Measure
+    if (cid == "UG_ANALYZE_MEASURE") {
+        updateMeasurePanelAndOverlay();
+        return;
+    }
+
+    // 2. Full Mass Properties + 3x3 Inertia Tensor Report
+    if (cid == "UG_ANALYZE_MASS_PROPS") {
+        const SceneBodyObject* bObj = nullptr;
+        const auto refs = blockUiPanel_->collectorRefs("targetBody");
+        if (!refs.empty()) bObj = resolvePartBodyForRef(*partDoc_, refs.front());
+        if (!bObj) bObj = partDoc_->primarySolidBody();
+        if (!bObj) {
+            blockUiPanel_->setInfoBoxHtml("massHtml", "<b>当前零件没有实体可计算质量属性</b>");
+            return;
+        }
+        const EngineeringMaterial& mat = partDoc_->material();
+        const MassProperties mp = AnalysisOps::computeMassProperties(bObj->brep, mat);
+        const auto& I = mp.inertiaTensorKgMm2;
+        const QString html = QStringLiteral(
+            "<div style='line-height:1.45;font-size:8.6pt;'>"
+            "<b>实体:</b> %1 &nbsp;|&nbsp; <b>材质:</b> %2 (ρ=%3 kg/m³)<br/>"
+            "<b>体积 V:</b> %4 mm³ (%5 cm³)<br/>"
+            "<b>表面积 A:</b> %6 mm² (%7 cm²)<br/>"
+            "<b>总质量 M:</b> <b style='color:#006487;font-size:9.8pt;'>%8 kg</b> (%9 g)<br/>"
+            "<b>质心 COG:</b> (%10, %11, %12) mm<br/>"
+            "<b>主转动惯量 (I1, I2, I3):</b><br/>(%13, %14, %15) kg·mm²"
+            "<hr style='border:none;border-top:1px solid #CBD5E1;margin:5px 0;'/>"
+            "<b>3×3 惯性张量矩阵 I<sub>ij</sub> (kg·mm²):</b>"
+            "<table width='100%' border='1' cellspacing='0' cellpadding='2' style='border-collapse:collapse;font-family:Consolas,monospace;font-size:8pt;'>"
+            "<tr><td>%16</td><td>%17</td><td>%18</td></tr>"
+            "<tr><td>%19</td><td>%20</td><td>%21</td></tr>"
+            "<tr><td>%22</td><td>%23</td><td>%24</td></tr>"
+            "</table></div>")
+            .arg(QString::fromStdString(bObj->name.empty() ? partDoc_->partName() : bObj->name))
+            .arg(QString::fromStdString(mat.nameZh))
+            .arg(mat.densityKgPerM3, 0, 'f', 0)
+            .arg(mp.volumeMm3, 0, 'f', 2).arg(mp.volumeMm3 / 1000.0, 0, 'f', 3)
+            .arg(mp.surfaceAreaMm2, 0, 'f', 2).arg(mp.surfaceAreaMm2 / 100.0, 0, 'f', 3)
+            .arg(mp.massKg, 0, 'f', 4).arg(mp.massGrams, 0, 'f', 2)
+            .arg(mp.centerOfGravity.x, 0, 'f', 3).arg(mp.centerOfGravity.y, 0, 'f', 3).arg(mp.centerOfGravity.z, 0, 'f', 3)
+            .arg(mp.principalMomentsKgMm2.x, 0, 'f', 2)
+            .arg(mp.principalMomentsKgMm2.y, 0, 'f', 2)
+            .arg(mp.principalMomentsKgMm2.z, 0, 'f', 2)
+            .arg(I[0], 0, 'f', 1).arg(I[1], 0, 'f', 1).arg(I[2], 0, 'f', 1)
+            .arg(I[3], 0, 'f', 1).arg(I[4], 0, 'f', 1).arg(I[5], 0, 'f', 1)
+            .arg(I[6], 0, 'f', 1).arg(I[7], 0, 'f', 1).arg(I[8], 0, 'f', 1);
+        blockUiPanel_->setInfoBoxHtml("massHtml", html);
+        blockUiPanel_->setStatusBanner(QStringLiteral("✓ 质量 = %1 kg，重心与惯性张量已精确解算").arg(mp.massKg, 0, 'f', 4), false);
+        return;
+    }
+
+    // 3. 2-Body 3D Deviation Heatmap
+    if (cid == "UG_ANALYZE_DEVIATION") {
+        const auto rRefs = blockUiPanel_->collectorRefs("refBody");
+        const auto cRefs = blockUiPanel_->collectorRefs("cmpBody");
+        const SceneBodyObject* refObj = !rRefs.empty() ? resolvePartBodyForRef(*partDoc_, rRefs.front()) : partDoc_->primarySolidBody();
+        SceneBodyObject* cmpMut = nullptr;
+        if (!cRefs.empty()) {
+            cmpMut = partDoc_->findBodyMut(cRefs.front().sceneBodyTag);
+        }
+        if (!cmpMut && partDoc_->activeBodiesMut().size() >= 2) {
+            for (auto& b : partDoc_->activeBodiesMut()) {
+                if (refObj && b.bodyTag != refObj->bodyTag) { cmpMut = &b; break; }
+            }
+        }
+        if (!cmpMut && !partDoc_->activeBodiesMut().empty()) {
+            cmpMut = &partDoc_->activeBodiesMut().front();
+        }
+        if (refObj && cmpMut) {
+            const BrepBody refBrep = (refObj->bodyTag == cmpMut->bodyTag)
+                ? refObj->brep.transformed(RigidTransform::translation({0.25, 0.0, 0.0}))
+                : refObj->brep;
+            const auto stats = AnalysisOps::computeBodyDeviationMap(refBrep, cmpMut->brep, cmpMut->mesh);
+            viewport3D_->setHeatmapLegend("三维表面法向偏差云图 (mm)", stats);
+            viewport3D_->setRenderStyle(RenderStyleMode::ScalarHeatmap);
+            blockUiPanel_->setInfoBoxHtml(
+                "devStatsHtml",
+                QStringLiteral(
+                    "<b>三维法向偏差统计:</b><br/>"
+                    "• 最小偏差: <b>%1 mm</b><br/>"
+                    "• 平均偏差: <b>%2 mm</b><br/>"
+                    "• 最大偏差: <b style='color:#DC2626;'>%3 mm</b>")
+                    .arg(stats.minValue, 0, 'f', 4)
+                    .arg(stats.meanValue, 0, 'f', 4)
+                    .arg(stats.maxValue, 0, 'f', 4));
+            blockUiPanel_->setStatusBanner("✓ 偏差彩虹云图已映射至三维模型表面", false);
+        }
+        return;
+    }
+
+    // 4. Sketch Offset / Constraint
+    if (cid == "UG_SKETCH_CONSTRAINT" || cid == "UG_SKETCH_OFFSET") {
+        return;
+    }
+
+    // 5. Assembly Add / Move / Mate
+    if (cid == "UG_ASSY_ADD_COMPONENT") {
+        return;
+    }
+
+    if (cid == "UG_ASSY_MOVE_COMPONENT") {
+        const int idx = blockUiPanel_->enumIndex("compIdx");
+        if (idx >= 0 && idx < static_cast<int>(assyDoc_->componentsMut().size())) {
+            auto& comp = assyDoc_->componentsMut()[static_cast<std::size_t>(idx)];
+            const Vec3 t{
+                blockUiPanel_->evalDouble("transX", partDoc_->expressions(), comp.transform.trans.x),
+                blockUiPanel_->evalDouble("transY", partDoc_->expressions(), comp.transform.trans.y),
+                blockUiPanel_->evalDouble("transZ", partDoc_->expressions(), comp.transform.trans.z),
+            };
+            const double rx = blockUiPanel_->evalDouble("rotXDeg", partDoc_->expressions(), 0.0) * std::numbers::pi / 180.0;
+            const double ry = blockUiPanel_->evalDouble("rotYDeg", partDoc_->expressions(), 0.0) * std::numbers::pi / 180.0;
+            const double rz = blockUiPanel_->evalDouble("rotZDeg", partDoc_->expressions(), 0.0) * std::numbers::pi / 180.0;
+
+            RigidTransform baseXf = winState(this).savedAssyTransforms.count(comp.instanceTag)
+                ? winState(this).savedAssyTransforms[comp.instanceTag]
+                : comp.transform;
+            baseXf.trans = {0.0, 0.0, 0.0};
+            RigidTransform rotXf = RigidTransform::axisAngle({0, 0, 0}, {1, 0, 0}, rx)
+                .compose(RigidTransform::axisAngle({0, 0, 0}, {0, 1, 0}, ry))
+                .compose(RigidTransform::axisAngle({0, 0, 0}, {0, 0, 1}, rz))
+                .compose(baseXf);
+            rotXf.trans = t;
+            comp.transform = rotXf;
+
+            if (blockUiPanel_->boolValue("liveClashCheck")) {
+                const auto pairs = assyDoc_->runInterferenceCheck();
+                std::vector<BrepBody> clashes;
+                for (const auto& p : pairs) {
+                    if (p.interferes) clashes.push_back(p.interferenceVolumeBody);
+                }
+                viewport3D_->setInterferenceBodies(clashes);
+                blockUiPanel_->setInfoBoxHtml(
+                    "moveClashHtml",
+                    clashes.empty()
+                        ? QStringLiteral("<b style='color:#15803D;'>✓ 实时间隙检测：无碰撞干涉</b>")
+                        : QStringLiteral("<b style='color:#DC2626;'>⚠ 检测到 %1 处碰撞干涉（已在视口亮红标出）</b>").arg(clashes.size()));
+            } else {
+                viewport3D_->setInterferenceBodies({});
+            }
+            viewport3D_->update();
+        }
+        return;
+    }
+
+    if (cid == "UG_ASSY_MATE_TOUCH" || cid == "UG_ASSY_MATE_CONCENTRIC" || cid == "UG_ASSY_MATE_DISTANCE") {
+        // Restore baseline transforms before re-evaluating preview mate
+        for (auto& c : assyDoc_->componentsMut()) {
+            if (auto it = winState(this).savedAssyTransforms.find(c.instanceTag);
+                it != winState(this).savedAssyTransforms.end()) {
+                c.transform = it->second;
+            }
+        }
+        const auto rA = blockUiPanel_->collectorRefs("compARef");
+        const auto rB = blockUiPanel_->collectorRefs("compBRef");
+        const int mkIdx = blockUiPanel_->enumIndex("mateKind");
+        const AssemblyMateKind kMap[] = {
+            AssemblyMateKind::Touch, AssemblyMateKind::Align, AssemblyMateKind::Concentric,
+            AssemblyMateKind::Distance, AssemblyMateKind::Parallel, AssemblyMateKind::Perpendicular,
+            AssemblyMateKind::Angle, AssemblyMateKind::Center, AssemblyMateKind::Fix
+        };
+        const AssemblyMateKind mKind = kMap[std::clamp(mkIdx, 0, 8)];
+
+        if (mKind == AssemblyMateKind::Fix && !rA.empty() && rA.front().componentInstanceTag != kNullTag) {
+            blockUiPanel_->setInfoBoxHtml("mateSolveHtml", "<b style='color:#15803D;'>✓ 已选择组件进行空间 6-DOF 完全固定 (Fix)</b>");
+            viewport3D_->update();
+            return;
+        }
+
+        if (!rA.empty() && !rB.empty()) {
+            AssemblyMate previewMate;
+            previewMate.kind = mKind;
+            previewMate.compATag = rA.front().componentInstanceTag;
+            previewMate.refA = rA.front();
+            previewMate.compBTag = rB.front().componentInstanceTag;
+            previewMate.refB = rB.front();
+            previewMate.valueMmOrDeg = blockUiPanel_->evalDouble("mateValue", partDoc_->expressions(), 0.0);
+            previewMate.flipAlignment = blockUiPanel_->boolValue("flipAlignment");
+
+            assyDoc_->matesMut().push_back(previewMate);
+            const AssemblySolveReport rep = assyDoc_->solveMates();
+            assyDoc_->matesMut().pop_back();
+
+            blockUiPanel_->setInfoBoxHtml(
+                "mateSolveHtml",
+                QStringLiteral(
+                    "<b>实时 6-DOF 求解状态:</b> %1<br/>"
+                    "• 迭代步数: %2  |  最大残差: <b>%3</b>")
+                    .arg(rep.converged ? "<span style='color:#15803D;'>✓ 精确收敛</span>" : "<span style='color:#DC2626;'>⚠ 存在冲突</span>")
+                    .arg(rep.iterations)
+                    .arg(rep.maxResidual, 0, 'g', 4));
+            blockUiPanel_->setStatusBanner(QString::fromStdString(rep.statusTextZh.empty() ? "配合预览已求解更新" : rep.statusTextZh), !rep.converged);
+            viewport3D_->update();
+        }
+        return;
+    }
+
+    // 6. 3D MBD PMI Linear/Diameter Dimension + ISO 286 Fit Lookup
+    if (cid == "UG_PMI_LINEAR_DIM") {
+        const auto rA = blockUiPanel_->collectorRefs("refA");
+        const auto rB = blockUiPanel_->collectorRefs("refB");
+        const double liftZ = blockUiPanel_->evalDouble("leaderHeightMm", partDoc_->expressions(), 22.0);
+
+        PmiAnnotation3D pmi;
+        pmi.id = (winState(this).previewPmiTag != kNullTag) ? winState(this).previewPmiTag : partDoc_->allocateTag();
+        winState(this).previewPmiTag = pmi.id;
+
+        double nomVal = 0.0;
+        bool autoIsDia = false;
+        if (!rA.empty() && !rB.empty() && targetBrep) {
+            const auto ctxA = resolveEntityContext(rA.front(), *partDoc_, assyDoc_.get(), currentWorkbench_);
+            const auto ctxB = resolveEntityContext(rB.front(), *partDoc_, assyDoc_.get(), currentWorkbench_);
+            if (ctxA.body && ctxB.body) {
+                auto dm = AnalysisOps::measureBetweenRefs(*ctxA.body, rA.front(), *ctxB.body, rB.front(), ctxA.worldXf, ctxB.worldXf);
+                if (dm.ok()) {
+                    pmi.attachPointA = dm.value->hasAxisOrCenterDistance ? dm.value->centerPointA : dm.value->pointOnA;
+                    pmi.attachPointB = dm.value->hasAxisOrCenterDistance ? dm.value->centerPointB : dm.value->pointOnB;
+                    nomVal = dm.value->hasAxisOrCenterDistance ? dm.value->centerOrAxisDistanceMm : dm.value->minDistanceMm;
+                }
+            }
+        } else if (!rA.empty() && targetBrep) {
+            const auto ctxA = resolveEntityContext(rA.front(), *partDoc_, assyDoc_.get(), currentWorkbench_);
+            if (ctxA.body) {
+                const auto m = AnalysisOps::inspectSingleEntity(*ctxA.body, rA.front(), ctxA.material, ctxA.worldXf);
+                pmi.attachPointA = m.keyPoint;
+                pmi.attachPointB = m.keyPoint + Vec3{m.radiusMm, 0.0, 0.0};
+                if (m.hasDiameter) {
+                    nomVal = m.diameterMm;
+                    autoIsDia = true;
+                } else {
+                    nomVal = m.lengthOrPerimeterMm;
+                }
+            }
+        } else if (targetBrep) {
+            const auto bb = targetBrep->boundingBox();
+            pmi.attachPointA = {bb.minPt.x, bb.minPt.y, bb.maxPt.z};
+            pmi.attachPointB = {bb.maxPt.x, bb.minPt.y, bb.maxPt.z};
+            nomVal = bb.size().x;
+        }
+        pmi.textLeaderPos = (pmi.attachPointA + pmi.attachPointB) * 0.5 + Vec3{0.0, 0.0, liftZ};
+
+        const int pfxIdx = blockUiPanel_->enumIndex("prefixIdx");
+        QString prefix;
+        if (pfxIdx == 0) prefix = autoIsDia ? QStringLiteral("Φ") : QString();
+        else if (pfxIdx == 2) prefix = QStringLiteral("Φ");
+        else if (pfxIdx == 3) prefix = QStringLiteral("R");
+        else if (pfxIdx == 4) prefix = QStringLiteral("M");
+
+        pmi.kind = (prefix == QStringLiteral("Φ")) ? PmiAnnotationKind::DiameterDimension3D : PmiAnnotationKind::LinearDimension3D;
+
+        QStringList fitList{"无公差代号", "±0.02", "±0.05", "±0.10"};
+        for (const auto& fc : StandardsDb::commonHoleFitCodes()) fitList << QString::fromStdString(fc);
+        for (const auto& fc : StandardsDb::commonShaftFitCodes()) fitList << QString::fromStdString(fc);
+        for (const auto& fc : StandardsDb::commonPairedFitCodes()) fitList << QString::fromStdString(fc);
+
+        const int fitIdx = std::clamp(blockUiPanel_->enumIndex("fitCodeIdx"), 0, static_cast<int>(fitList.size()) - 1);
+        const QString fitCode = (fitIdx == 0) ? QString() : fitList[fitIdx];
+        QString tolDetailHtml = QStringLiteral("<span style='color:#64748B;'>可选择 H7 / g6 / H7/g6 自动计算 ISO 286 上下偏差</span>");
+        QString formattedText = QStringLiteral("%1%2").arg(prefix).arg(nomVal, 0, 'f', 2);
+
+        if (!fitCode.isEmpty()) {
+            if (fitCode.startsWith("±")) {
+                formattedText += " " + fitCode;
+                tolDetailHtml = QStringLiteral("<b>对称极限偏差:</b> %1 mm").arg(fitCode);
+            } else if (fitCode.contains('/')) {
+                const auto parts = fitCode.split('/');
+                const auto pf = StandardsDb::computePairedFit(std::max(1.0, nomVal), parts[0].toStdString(), parts[1].toStdString());
+                formattedText += QStringLiteral(" %1 (%2/%3)").arg(fitCode)
+                    .arg(QString::fromStdString(pf.hole.upperStr))
+                    .arg(QString::fromStdString(pf.hole.lowerStr));
+                if (pf.valid) {
+                    tolDetailHtml = QStringLiteral(
+                        "<b>ISO 286 配对公差 (%1): %2</b><br/>"
+                        "• 孔 %3: [%4, %5] mm<br/>"
+                        "• 轴 %6: [%7, %8] mm<br/>"
+                        "• 极限间隙/过盈: [%9, %10] mm")
+                        .arg(fitCode, QString::fromStdString(pf.fitCategoryZh))
+                        .arg(parts[0], QString::fromStdString(pf.hole.lowerStr), QString::fromStdString(pf.hole.upperStr))
+                        .arg(parts[1], QString::fromStdString(pf.shaft.lowerStr), QString::fromStdString(pf.shaft.upperStr))
+                        .arg(pf.minClearanceMm, 0, 'f', 3).arg(pf.maxClearanceMm, 0, 'f', 3);
+                }
+            } else {
+                const auto iso = StandardsDb::computeIsoFit(std::max(1.0, nomVal), fitCode.toStdString());
+                if (iso.valid) {
+                    formattedText += QStringLiteral(" %1 (%2 / %3)")
+                        .arg(fitCode)
+                        .arg(QString::fromStdString(iso.upperStr))
+                        .arg(QString::fromStdString(iso.lowerStr));
+                    tolDetailHtml = QStringLiteral(
+                        "<b>GB/T 1800 / ISO 286 查表结果:</b><br/>"
+                        "• 基本尺寸: <b>%1 mm</b> &nbsp; 代号: <b>%2</b> (IT%3 = %4 μm)<br/>"
+                        "• 上极限偏差 ES/es = <b style='color:#0284C7;'>%5 mm</b><br/>"
+                        "• 下极限偏差 EI/ei = <b style='color:#0284C7;'>%6 mm</b>")
+                        .arg(nomVal, 0, 'f', 2).arg(fitCode).arg(iso.itGrade).arg(iso.toleranceZoneUm, 0, 'f', 1)
+                        .arg(QString::fromStdString(iso.upperStr))
+                        .arg(QString::fromStdString(iso.lowerStr));
+                } else {
+                    formattedText += " " + fitCode;
+                }
+            }
+        }
+        pmi.primaryText = formattedText.toStdString();
+        blockUiPanel_->setInfoBoxHtml("pmiFitHtml", tolDetailHtml);
+
+        auto& vec = partDoc_->pmiAnnotations();
+        auto it = std::find_if(vec.begin(), vec.end(), [&](const PmiAnnotation3D& x) { return x.id == pmi.id; });
+        if (it != vec.end()) *it = pmi;
+        else vec.push_back(pmi);
+        viewport3D_->update();
+        blockUiPanel_->setStatusBanner("✓ 三维 MBD 标注预览已生成: " + formattedText, false);
+        return;
+    }
+
+    // 7. 3D MBD PMI GD&T Feature Control Frame
+    if (cid == "UG_PMI_GDT_FCF") {
+        PmiAnnotation3D pmi;
+        pmi.id = (winState(this).previewPmiTag != kNullTag) ? winState(this).previewPmiTag : partDoc_->allocateTag();
+        winState(this).previewPmiTag = pmi.id;
+        pmi.kind = PmiAnnotationKind::FeatureControlFrame3D;
+
+        pmi.fcf.characteristic = static_cast<GdtCharacteristic>(std::clamp(blockUiPanel_->enumIndex("gdtCharIdx"), 0, 13));
+        pmi.fcf.diameterZone = blockUiPanel_->boolValue("diameterZone");
+        pmi.fcf.toleranceValueMm = std::max(0.001, blockUiPanel_->evalDouble("tolValueMm", partDoc_->expressions(), 0.02));
+        pmi.fcf.modifier = static_cast<MaterialConditionModifier>(std::clamp(blockUiPanel_->enumIndex("matModIdx"), 0, 2));
+        pmi.fcf.primaryDatum = blockUiPanel_->textValue("datumA").toStdString();
+        pmi.fcf.secondaryDatum = blockUiPanel_->textValue("datumB").toStdString();
+        pmi.fcf.tertiaryDatum = blockUiPanel_->textValue("datumC").toStdString();
+        pmi.primaryText = pmi.fcf.formattedSummary();
+
+        const auto refs = blockUiPanel_->collectorRefs("attachRef");
+        if (!refs.empty() && targetBrep) {
+            const int fIdx = targetBrep->resolveFaceRef(refs.front());
+            if (fIdx >= 1) {
+                const auto fi = targetBrep->inspectFace(fIdx);
+                pmi.attachPointA = refs.front().hasExactPickPoint ? refs.front().exactPickPoint : fi.centroid;
+                pmi.textLeaderPos = pmi.attachPointA + fi.outwardNormal.normalized() * 24.0 + Vec3{12.0, 0.0, 14.0};
+            }
+        } else if (targetBrep) {
+            const auto bb = targetBrep->boundingBox();
+            pmi.attachPointA = {bb.center().x, bb.center().y, bb.maxPt.z};
+            pmi.textLeaderPos = {bb.maxPt.x + 22.0, bb.center().y, bb.maxPt.z + 25.0};
+        }
+
+        blockUiPanel_->setInfoBoxHtml(
+            "gdtPreviewHtml",
+            QStringLiteral("<b>GB/T 1182 公差框格预览:</b><br/><span style='font-family:Consolas,monospace;font-size:10pt;color:#006487;'>%1</span>")
+                .arg(QString::fromStdString(pmi.primaryText)));
+
+        auto& vec = partDoc_->pmiAnnotations();
+        auto it = std::find_if(vec.begin(), vec.end(), [&](const PmiAnnotation3D& x) { return x.id == pmi.id; });
+        if (it != vec.end()) *it = pmi;
+        else vec.push_back(pmi);
+        viewport3D_->update();
+        return;
+    }
+
+    // 8. Dynamic Section Live Plane & Offset Controller
+    if (cid == "UG_VIEW_SECTION_TOGGLE") {
+        const bool enabled = blockUiPanel_->boolValue("sectionEnabled");
+        const int preset = blockUiPanel_->enumIndex("planePreset");
+        const double off = blockUiPanel_->evalDouble("offsetMm", partDoc_->expressions(), 0.0);
+        const bool flip = blockUiPanel_->boolValue("flipNormal");
+
+        // Orient ZX preset normal toward -YC so standard isometric camera (+X,-Y,+Z) looks directly into the solid section cap!
+        CoordinateSystem pl{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}};
+        if (preset == 1) pl = CoordinateSystem::worldYZ();
+        else if (preset == 2) pl = CoordinateSystem::worldXY();
+        else if (preset == 3) {
+            const auto fRefs = blockUiPanel_->collectorRefs("secFace");
+            if (!fRefs.empty() && targetBrep) {
+                const int fIdx = targetBrep->resolveFaceRef(fRefs.front());
+                if (fIdx >= 1) pl = targetBrep->inspectFace(fIdx).localFrame;
+            }
+        }
+        if (flip) {
+            pl.zAxis = -pl.zAxis;
+            pl.xAxis = -pl.xAxis;
+        }
+        viewport3D_->setDynamicSectionEnabled(enabled, pl);
+        viewport3D_->setSectionOffset(off);
+
+        if (enabled) {
+            ManipulatorHandle3D h;
+            h.visible = true;
+            h.origin = pl.origin + pl.zAxis * off;
+            h.direction = pl.zAxis.normalized();
+            h.currentValue = off;
+            h.parameterKey = "offsetMm";
+            viewport3D_->setManipulator(h);
+        } else {
+            viewport3D_->hideManipulator();
+        }
+        return;
+    }
+
+    // 9. Standard Parametric B-Rep Feature SIMPL Live Preview + Dynamic 3D Manipulator
+    syncDynamicManipulator(cid, blockUiPanel_, viewport3D_, *partDoc_);
+
     auto res = evaluateCurrentBlockUiPreview(nullptr);
     if (res.ok()) {
-        const bool isSub = (blockUiPanel_->enumIndex("booleanMode") == static_cast<int>(BooleanMode::Subtract))
-            || (blockUiPanel_->activeCommandId() == "UG_MODELING_HOLE_FEATURE");
+        const bool isSub =
+            (blockUiPanel_->enumIndex("booleanMode") == static_cast<int>(BooleanMode::Subtract)) ||
+            (cid == "UG_MODELING_HOLE_FEATURE") ||
+            (cid == "UG_MODELING_SUBTRACT");
         viewport3D_->setPreviewBody(*res.value, isSub);
         blockUiPanel_->setStatusBanner("✓ 实时三维预览就绪 (点击【确定】生成参数化特征)", false);
     } else {
@@ -1556,24 +4959,160 @@ void MainWindow::onBlockUiPreviewChanged() {
 }
 
 void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
-    FeatureRecord builtRec;
-    auto res = evaluateCurrentBlockUiPreview(&builtRec);
-    if (!res.ok()) {
-        QMessageBox::warning(this, "特征构建校验提示", QString::fromStdString(res.message));
-        return;
-    }
-
-    viewport3D_->clearPreviewBody();
     const QString committedCmd = blockUiPanel_->activeCommandId();
     const SafeTag editingTag = blockUiPanel_->editingFeatureTag();
 
-    partDoc_->pushUndoMark(builtRec.name);
+    // Handle Non-Feature Interactive Panels on Commit (OK / Apply)
+    if (isNonFeatureInteractivePanelCmd(committedCmd)) {
+        if (committedCmd == "UG_ASSY_ADD_COMPONENT") {
+            const int srcKind = blockUiPanel_->enumIndex("sourceKind");
+            const Vec3 pos{
+                blockUiPanel_->evalDouble("posX", partDoc_->expressions(), 0.0),
+                blockUiPanel_->evalDouble("posY", partDoc_->expressions(), 0.0),
+                blockUiPanel_->evalDouble("posZ", partDoc_->expressions(), 0.0),
+            };
+            const bool fixComp = blockUiPanel_->boolValue("fixComponent");
+            std::shared_ptr<PartDocument> compPart;
+            if (srcKind == 1 && !suppressPromptsForTests_) {
+                const QString path = QFileDialog::getOpenFileName(
+                    this, "选择装入装配体的零件文件", "", "CAD 零件 (*.ugnx *.step *.stp)");
+                if (!path.isEmpty()) {
+                    compPart = std::make_shared<PartDocument>(QFileInfo(path).baseName().toStdString());
+                    if (path.endsWith(".ugnx", Qt::CaseInsensitive)) {
+                        compPart->loadFromUgnxFile(path.toStdString(), nullptr);
+                    } else {
+                        auto imp = CadExchange::importStep(path.toStdString());
+                        if (imp.ok() && !imp.value->empty()) {
+                            compPart->resetNewPart(QFileInfo(path).baseName().toStdString(), true);
+                            for (const auto& item : *imp.value) {
+                                FeatureRecord f;
+                                f.kind = FeatureKind::ImportedBody;
+                                f.name = item.name.empty() ? "STEP组件实体" : item.name;
+                                f.importedSourceBody = item.body.transformed(item.placement);
+                                compPart->addFeature(std::move(f), false);
+                            }
+                            compPart->regenerateAll(nullptr);
+                        }
+                    }
+                }
+            }
+            if (!compPart) {
+                compPart = std::make_shared<PartDocument>();
+                compPart->deserializeFromJsonString(partDoc_->serializeToJsonString(), nullptr);
+            }
+            const std::string instName = compPart->partName() + "_" + std::to_string(assyDoc_->components().size() + 1);
+            const SafeTag cTag = assyDoc_->addComponent(compPart, instName, RigidTransform::translation(pos));
+            if (fixComp) {
+                if (auto* c = assyDoc_->findComponent(cTag)) c->fixed = true;
+            }
+        }
+        else if (committedCmd == "UG_ASSY_MATE_TOUCH" ||
+                 committedCmd == "UG_ASSY_MATE_CONCENTRIC" ||
+                 committedCmd == "UG_ASSY_MATE_DISTANCE") {
+            const auto rA = blockUiPanel_->collectorRefs("compARef");
+            const auto rB = blockUiPanel_->collectorRefs("compBRef");
+            const int mkIdx = blockUiPanel_->enumIndex("mateKind");
+            const AssemblyMateKind kMap[] = {
+                AssemblyMateKind::Touch, AssemblyMateKind::Align, AssemblyMateKind::Concentric,
+                AssemblyMateKind::Distance, AssemblyMateKind::Parallel, AssemblyMateKind::Perpendicular,
+                AssemblyMateKind::Angle, AssemblyMateKind::Center, AssemblyMateKind::Fix
+            };
+            const QString kNames[] = {
+                "接触贴合", "共面对齐", "同心配合", "距离约束", "平行约束", "垂直约束", "角度约束", "居中对称", "完全固定"
+            };
+            const AssemblyMateKind mKind = kMap[std::clamp(mkIdx, 0, 8)];
+            if (mKind == AssemblyMateKind::Fix && !rA.empty()) {
+                if (auto* c = assyDoc_->findComponent(rA.front().componentInstanceTag)) c->fixed = true;
+                AssemblyMate m;
+                m.kind = AssemblyMateKind::Fix;
+                m.name = "固定约束 (Fix)";
+                m.compATag = rA.front().componentInstanceTag;
+                assyDoc_->addMate(m, true);
+            } else if (!rA.empty() && !rB.empty()) {
+                AssemblyMate m;
+                m.kind = mKind;
+                m.name = QString("%1 (#%2)").arg(kNames[std::clamp(mkIdx, 0, 8)]).arg(assyDoc_->mates().size() + 1).toStdString();
+                m.compATag = rA.front().componentInstanceTag;
+                m.refA = rA.front();
+                m.compBTag = rB.front().componentInstanceTag;
+                m.refB = rB.front();
+                m.valueMmOrDeg = blockUiPanel_->evalDouble("mateValue", partDoc_->expressions(), 0.0);
+                m.flipAlignment = blockUiPanel_->boolValue("flipAlignment");
+                assyDoc_->addMate(m, true);
+            }
+            winState(this).savedAssyTransforms.clear();
+        }
+        else if (committedCmd == "UG_ASSY_MOVE_COMPONENT") {
+            viewport3D_->setAssemblyMoveComponentTag(kNullTag);
+            viewport3D_->setInterferenceBodies({});
+            winState(this).savedAssyTransforms.clear();
+        }
+        else if (committedCmd == "UG_ANALYZE_MEASURE") {
+            viewport3D_->clearMeasurementOverlay();
+        }
+        else if (committedCmd == "UG_SKETCH_CONSTRAINT") {
+            viewport3D_->clearPickedSketchEntities();
+            viewport3D_->setSketchTool(SketchInteractiveTool::SelectAndDrag);
+        }
+        else if (committedCmd == "UG_PMI_LINEAR_DIM" || committedCmd == "UG_PMI_GDT_FCF") {
+            winState(this).previewPmiTag = kNullTag;
+            partDoc_->undoManager().recordAction(committedCmd.toStdString(), "{}");
+        }
+
+        previewUndoMark_ = 0;
+        if (!keepDialogOpen) {
+            viewport3D_->hideManipulator();
+            blockUiPanel_->clearPanel();
+            blockUiPanel_->setVisible(false);
+        } else {
+            openBlockUiForCommand(committedCmd, kNullTag);
+        }
+        refreshAllNavigatorsAndViewport(false);
+        return;
+    }
+
+    // Standard Parametric Feature Commit
+    FeatureRecord builtRec;
+    auto res = evaluateCurrentBlockUiPreview(&builtRec);
+    if (!res.ok()) {
+        blockUiPanel_->setStatusBanner(QString::fromStdString(res.message), true);
+        if (!suppressPromptsForTests_) {
+            QMessageBox::warning(this, "特征构建校验提示", QString::fromStdString(res.message));
+        }
+        return;
+    }
+
+    const bool createHelixTube =
+        (committedCmd == "UG_CURVE_HELIX") && blockUiPanel_->boolValue("autoCreateTube");
+    const double springWireDia =
+        (committedCmd == "UG_CURVE_HELIX") ? blockUiPanel_->evalDouble("springWireDiaMm", partDoc_->expressions(), 4.5) : 4.5;
+
+    viewport3D_->clearPreviewBody();
+    previewUndoMark_ = 0;
+
+    partDoc_->pushUndoMark(builtRec.name.empty() ? committedCmd.toStdString() : builtRec.name);
     partDoc_->undoManager().recordAction(committedCmd.toStdString(), builtRec.paramsJson);
 
-    if (editingTag != kNullTag) {
+    if (isSheetMetalMutatingSubCmd(committedCmd)) {
+        if (auto* smf = partDoc_->findFeature(builtRec.tag)) {
+            smf->ownedSheetMetal = builtRec.ownedSheetMetal;
+            partDoc_->regenerateAll(nullptr);
+        }
+    } else if (editingTag != kNullTag) {
+        if (auto* existing = partDoc_->findFeature(editingTag)) {
+            if (builtRec.ownedSheetMetal) existing->ownedSheetMetal = builtRec.ownedSheetMetal;
+        }
         partDoc_->updateFeature(editingTag, builtRec.paramsJson, builtRec.topoRefs, true);
     } else {
-        partDoc_->addFeature(std::move(builtRec), true);
+        const SafeTag newFeatTag = partDoc_->addFeature(std::move(builtRec), true);
+        if (createHelixTube && newFeatTag != kNullTag) {
+            FeatureRecord tf;
+            tf.kind = FeatureKind::Tube;
+            tf.name = "螺旋弹簧管 (Tube)";
+            tf.parentTags = {newFeatTag};
+            tf.paramsJson = json{{"spineTag", newFeatTag}, {"outerDiameterMm", springWireDia}, {"innerDiameterMm", 0.0}}.dump();
+            partDoc_->addFeature(std::move(tf), true);
+        }
     }
 
     if (!drawingSheets_.empty()) {
@@ -1591,10 +5130,36 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
 }
 
 void MainWindow::onBlockUiCancel() {
+    const QString cancelledCmd = blockUiPanel_->activeCommandId();
+
     viewport3D_->clearPreviewBody();
     viewport3D_->hideManipulator();
+    viewport3D_->clearMeasurementOverlay();
+    viewport3D_->setAssemblyMoveComponentTag(kNullTag);
+    viewport3D_->setInterferenceBodies({});
+
+    if (cancelledCmd == "UG_ANALYZE_DEVIATION") {
+        viewport3D_->setRenderStyle(RenderStyleMode::ShadedWithEdges);
+    } else if (cancelledCmd == "UG_VIEW_SECTION_TOGGLE") {
+        viewport3D_->setDynamicSectionEnabled(
+            winState(this).priorSectionEnabled, winState(this).priorSectionPlane);
+    } else if (cancelledCmd == "UG_SKETCH_CONSTRAINT") {
+        viewport3D_->clearPickedSketchEntities();
+        viewport3D_->setSketchTool(SketchInteractiveTool::SelectAndDrag);
+    }
+
+    for (auto& c : assyDoc_->componentsMut()) {
+        if (auto it = winState(this).savedAssyTransforms.find(c.instanceTag);
+            it != winState(this).savedAssyTransforms.end()) {
+            c.transform = it->second;
+        }
+    }
+    winState(this).savedAssyTransforms.clear();
+    winState(this).previewPmiTag = kNullTag;
+
     blockUiPanel_->clearPanel();
     blockUiPanel_->setVisible(false);
+
     if (previewUndoMark_ > 0) {
         if (auto snap = partDoc_->undoManager().rollbackToMark(previewUndoMark_)) {
             partDoc_->deserializeFromJsonString(*snap, nullptr);
@@ -1605,19 +5170,545 @@ void MainWindow::onBlockUiCancel() {
 }
 
 // ============================================================================
-// Unified Command Dispatcher (All 85+ NX Commands)
+// NX 256-Layer Manager, Journal Macro Recorder & 12-Kind Standard Part Dialogs
+// ============================================================================
+void MainWindow::openLayerManagerDialog() {
+    if (suppressPromptsForTests_) {
+        promptStatusLabel_->setText(
+            QStringLiteral("图层设置已就绪 — 当前工作图层: 第 %1 层 (共 256 层)")
+                .arg(partDoc_->layers().workLayer()));
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("NX 图层设置与分类管理器 (Layer Settings — 1~256 层 · Ctrl+L)");
+    dlg.resize(760, 560);
+    auto* root = new QVBoxLayout(&dlg);
+
+    // Top Work Layer & Show/Hide Controls
+    auto* topRow = new QHBoxLayout();
+    topRow->addWidget(new QLabel("当前工作层 (Work Layer):", &dlg));
+    auto* workSpin = new QSpinBox(&dlg);
+    workSpin->setRange(LayerManager::kMinLayer, LayerManager::kMaxLayer);
+    workSpin->setValue(partDoc_->layers().workLayer());
+    topRow->addWidget(workSpin);
+
+    auto* targetLayerSpin = new QSpinBox(&dlg);
+    targetLayerSpin->setRange(LayerManager::kMinLayer, LayerManager::kMaxLayer);
+    targetLayerSpin->setValue(LayerManager::kLayerSolids);
+    auto* moveSelBtn = new QPushButton("将视口已选体移至图层:", &dlg);
+    topRow->addWidget(moveSelBtn);
+    topRow->addWidget(targetLayerSpin);
+
+    auto* showAllBtn = new QPushButton("全部显示 (Show All)", &dlg);
+    auto* invertBtn = new QPushButton("反转显示/隐藏", &dlg);
+    topRow->addStretch(1);
+    topRow->addWidget(showAllBtn);
+    topRow->addWidget(invertBtn);
+    root->addLayout(topRow);
+
+    // Category Quick Visibility Strip
+    auto* catGroup = new QGroupBox("标准图层分类快捷显隐 (Layer Categories)", &dlg);
+    auto* catRow = new QHBoxLayout(catGroup);
+    for (const auto& cat : partDoc_->layers().categories()) {
+        auto* cb = new QCheckBox(
+            QString("%1 (%2-%3)")
+                .arg(QString::fromStdString(cat.name))
+                .arg(cat.startLayer)
+                .arg(cat.endLayer),
+            catGroup);
+        cb->setChecked(partDoc_->layers().isLayerVisible(cat.startLayer));
+        const std::string cname = cat.name;
+        connect(cb, &QCheckBox::toggled, &dlg, [this, cname](bool vis) {
+            partDoc_->layers().setCategoryVisibility(cname, vis);
+            refreshAllNavigatorsAndViewport(false);
+        });
+        catRow->addWidget(cb);
+    }
+    root->addWidget(catGroup);
+
+    // 1..256 Layer Table
+    auto* table = new QTableWidget(LayerManager::kMaxLayer, 4, &dlg);
+    table->setHorizontalHeaderLabels({"图层号", "标准分类说明", "包含对象数", "图层状态 (Work/Selectable/Visible/Invisible)"});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    table->verticalHeader()->setVisible(false);
+
+    std::function<void()> populateLayerTable;
+    populateLayerTable = [&]() {
+        std::map<int, int> counts;
+        for (const auto& [tag, props] : partDoc_->layers().allObjectProps()) {
+            (void)tag;
+            counts[props.layer]++;
+        }
+        for (int L = 1; L <= LayerManager::kMaxLayer; ++L) {
+            const int r = L - 1;
+            QString catDesc = QStringLiteral("通用用户层");
+            for (const auto& cat : partDoc_->layers().categories()) {
+                if (L >= cat.startLayer && L <= cat.endLayer) {
+                    catDesc = QString("%1 — %2")
+                        .arg(QString::fromStdString(cat.name))
+                        .arg(QString::fromStdString(cat.description));
+                    break;
+                }
+            }
+            auto* lItem = new QTableWidgetItem(QString::number(L));
+            lItem->setFlags(lItem->flags() & ~Qt::ItemIsEditable);
+            auto* dItem = new QTableWidgetItem(catDesc);
+            dItem->setFlags(dItem->flags() & ~Qt::ItemIsEditable);
+            auto* cItem = new QTableWidgetItem(QString::number(counts[L]));
+            cItem->setFlags(cItem->flags() & ~Qt::ItemIsEditable);
+
+            table->setItem(r, 0, lItem);
+            table->setItem(r, 1, dItem);
+            table->setItem(r, 2, cItem);
+
+            auto* statusCb = new QComboBox(table);
+            statusCb->addItems({"工作层 (Work)", "可选 (Selectable)", "仅可见 (Visible Only)", "隐藏 (Invisible)"});
+            statusCb->setCurrentIndex(static_cast<int>(partDoc_->layers().layerStatus(L)));
+            connect(statusCb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [this, L, workSpin, &populateLayerTable](int sIdx) {
+                const auto st = static_cast<LayerStatus>(sIdx);
+                if (st == LayerStatus::Work) {
+                    partDoc_->layers().setWorkLayer(L);
+                    QSignalBlocker b(workSpin);
+                    workSpin->setValue(L);
+                    populateLayerTable();
+                } else {
+                    partDoc_->layers().setLayerStatus(L, st);
+                }
+                refreshAllNavigatorsAndViewport(false);
+            });
+            table->setCellWidget(r, 3, statusCb);
+        }
+    };
+    populateLayerTable();
+    root->addWidget(table, 1);
+
+    connect(workSpin, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, [this, &populateLayerTable](int L) {
+        partDoc_->layers().setWorkLayer(L);
+        populateLayerTable();
+        refreshAllNavigatorsAndViewport(false);
+    });
+    connect(moveSelBtn, &QPushButton::clicked, &dlg, [this, targetLayerSpin, &populateLayerTable]() {
+        const int dstLayer = targetLayerSpin->value();
+        for (const auto& r : viewport3D_->currentSelection()) {
+            const SafeTag bTag = (r.sceneBodyTag != kNullTag) ? r.sceneBodyTag : r.bodyFeatureTag;
+            if (bTag != kNullTag) {
+                auto p = partDoc_->layers().objectProps(bTag);
+                p.layer = dstLayer;
+                partDoc_->layers().setObjectProps(bTag, p);
+            }
+        }
+        populateLayerTable();
+        refreshAllNavigatorsAndViewport(false);
+    });
+    connect(showAllBtn, &QPushButton::clicked, &dlg, [this, &populateLayerTable]() {
+        partDoc_->layers().showAll();
+        populateLayerTable();
+        refreshAllNavigatorsAndViewport(false);
+    });
+    connect(invertBtn, &QPushButton::clicked, &dlg, [this, &populateLayerTable]() {
+        partDoc_->layers().invertShownAndHidden();
+        populateLayerTable();
+        refreshAllNavigatorsAndViewport(false);
+    });
+
+    auto* closeBox = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(closeBox, &QDialogButtonBox::rejected, &dlg, &QDialog::accept);
+    root->addWidget(closeBox);
+    dlg.exec();
+}
+
+void MainWindow::openJournalMacroDialog() {
+    if (suppressPromptsForTests_) {
+        auto& um = partDoc_->undoManager();
+        if (!um.isRecording()) um.startRecording();
+        else um.stopRecording();
+        promptStatusLabel_->setText(
+            um.isRecording()
+                ? QStringLiteral("● 已开启自动化建模事务日志录制 (Journal Recording)")
+                : QStringLiteral("⏹ 已停止日志录制 (共记录 %1 条事务)").arg(um.recordedActions().size()));
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("NX 自动化日志宏录制与回放器 (Journal Macro Recorder & Replay)");
+    dlg.resize(740, 500);
+    auto* root = new QVBoxLayout(&dlg);
+
+    auto* statusLbl = new QLabel(&dlg);
+    root->addWidget(statusLbl);
+
+    auto* btnRow = new QHBoxLayout();
+    auto* startBtn  = new QPushButton("● 开始录制 (Start)", &dlg);
+    auto* stopBtn   = new QPushButton("⏹ 停止录制 (Stop)", &dlg);
+    auto* saveBtn   = new QPushButton("💾 导出 .json 脚本...", &dlg);
+    auto* loadBtn   = new QPushButton("📂 加载 .json 脚本...", &dlg);
+    auto* stepBtn   = new QPushButton("⏭ 单步回放选中行", &dlg);
+    auto* replayBtn = new QPushButton("▶ 全部自动回放 (Replay All)", &dlg);
+    btnRow->addWidget(startBtn);
+    btnRow->addWidget(stopBtn);
+    btnRow->addWidget(saveBtn);
+    btnRow->addWidget(loadBtn);
+    btnRow->addWidget(stepBtn);
+    btnRow->addWidget(replayBtn);
+    root->addLayout(btnRow);
+
+    auto* table = new QTableWidget(0, 3, &dlg);
+    table->setHorizontalHeaderLabels({"步序", "NX 命令 ID", "参数载荷 JSON"});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->verticalHeader()->setVisible(false);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    root->addWidget(table, 1);
+
+    auto refreshJournalUi = [&]() {
+        const auto& um = partDoc_->undoManager();
+        statusLbl->setText(um.isRecording()
+            ? QString("<b style='color:#DC2626;'>● 正在实时录制建模操作... (已捕获 %1 步)</b>").arg(um.recordedActions().size())
+            : QString("<b style='color:#006487;'>⏹ 当前待机 — 缓冲区共有 %1 条可回放自动化事务</b>").arg(um.recordedActions().size()));
+        table->setRowCount(0);
+        const auto& acts = um.recordedActions();
+        for (int i = 0; i < static_cast<int>(acts.size()); ++i) {
+            table->insertRow(i);
+            table->setItem(i, 0, new QTableWidgetItem(QString::number(i + 1)));
+            table->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(acts[static_cast<std::size_t>(i)].commandId)));
+            table->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(acts[static_cast<std::size_t>(i)].parametersJson)));
+        }
+    };
+    refreshJournalUi();
+
+    connect(startBtn, &QPushButton::clicked, &dlg, [&]() {
+        partDoc_->undoManager().startRecording();
+        refreshJournalUi();
+    });
+    connect(stopBtn, &QPushButton::clicked, &dlg, [&]() {
+        partDoc_->undoManager().stopRecording();
+        refreshJournalUi();
+    });
+    connect(saveBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString p = QFileDialog::getSaveFileName(&dlg, "保存自动化宏日志", "ugnx_macro.json", "JSON 宏脚本 (*.json)");
+        if (!p.isEmpty()) partDoc_->undoManager().saveJournalToFile(p.toStdString());
+    });
+    connect(loadBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString p = QFileDialog::getOpenFileName(&dlg, "加载自动化宏日志", "", "JSON 宏脚本 (*.json)");
+        if (!p.isEmpty() && partDoc_->undoManager().loadJournalFromFile(p.toStdString())) {
+            refreshJournalUi();
+        }
+    });
+    connect(stepBtn, &QPushButton::clicked, &dlg, [&]() {
+        const int row = std::max(0, table->currentRow());
+        const auto acts = partDoc_->undoManager().recordedActions();
+        if (row >= 0 && row < static_cast<int>(acts.size())) {
+            const bool prevSup = suppressPromptsForTests_;
+            suppressPromptsForTests_ = true;
+            executeCommand(QString::fromStdString(acts[static_cast<std::size_t>(row)].commandId));
+            if (blockUiPanel_->isCommandActive() && !isNonFeatureInteractivePanelCmd(blockUiPanel_->activeCommandId())) {
+                onBlockUiCommit(false);
+            }
+            suppressPromptsForTests_ = prevSup;
+            if (row + 1 < table->rowCount()) table->selectRow(row + 1);
+        }
+    });
+    connect(replayBtn, &QPushButton::clicked, &dlg, [&]() {
+        const auto acts = partDoc_->undoManager().recordedActions();
+        const bool wasRec = partDoc_->undoManager().isRecording();
+        partDoc_->undoManager().stopRecording();
+        const bool prevSup = suppressPromptsForTests_;
+        suppressPromptsForTests_ = true;
+        for (const auto& act : acts) {
+            executeCommand(QString::fromStdString(act.commandId));
+            if (blockUiPanel_->isCommandActive() && !isNonFeatureInteractivePanelCmd(blockUiPanel_->activeCommandId())) {
+                onBlockUiCommit(false);
+            }
+        }
+        suppressPromptsForTests_ = prevSup;
+        if (wasRec) partDoc_->undoManager().startRecording();
+        refreshAllNavigatorsAndViewport(true);
+    });
+
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::accept);
+    root->addWidget(bb);
+    dlg.exec();
+}
+
+void MainWindow::openStandardPartConfiguratorDialog(const QString& initialCmdId) {
+    struct KindEntry { StandardPartKind kind; const char* cmd; const char* nameZh; };
+    const std::vector<KindEntry> kKinds = {
+        {StandardPartKind::HexBolt_GB5783,          "UG_REUSE_HEX_BOLT",        "GB/T 5783 外六角头螺栓"},
+        {StandardPartKind::SocketCapScrew_GB70,     "UG_REUSE_SOCKET_SCREW",    "GB/T 70.1 内六角圆柱头螺钉"},
+        {StandardPartKind::CountersunkScrew_GB70_3, "UG_REUSE_CSINK_SCREW",     "GB/T 70.3 内六角90°沉头螺钉"},
+        {StandardPartKind::HexNut_GB6170,           "UG_REUSE_HEX_NUT",         "GB/T 6170 I型六角螺母"},
+        {StandardPartKind::FlatWasher_GB97,         "UG_REUSE_FLAT_WASHER",     "GB/T 97.1 标准平垫圈"},
+        {StandardPartKind::SpringWasher_GB93,       "UG_REUSE_SPRING_WASHER",   "GB/T 93 标准型弹簧垫圈"},
+        {StandardPartKind::CylindricalPin_GB119,    "UG_REUSE_CYL_PIN",         "GB/T 119.1 圆柱定位销"},
+        {StandardPartKind::FlatKey_GB1096,          "UG_REUSE_FLAT_KEY",        "GB/T 1096 普通A型圆头平键"},
+        {StandardPartKind::RetainingRing_GB894,     "UG_REUSE_RETAINING_RING",  "GB/T 894 轴用弹性挡圈 (卡簧)"},
+        {StandardPartKind::DeepGrooveBearing_GB276, "UG_REUSE_BEARING",         "GB/T 276 深沟球轴承 (6000~6310)"},
+        {StandardPartKind::InvoluteSpurGear,        "UG_REUSE_SPUR_GEAR",       "标准渐开线直齿/斜齿圆柱齿轮"},
+        {StandardPartKind::StructuralProfileBeam,   "UG_REUSE_STRUCTURAL_BEAM", "GB/T 706 型钢与工业铝型材"},
+    };
+
+    int initIdx = 0;
+    for (int i = 0; i < static_cast<int>(kKinds.size()); ++i) {
+        if (initialCmdId.compare(QLatin1String(kKinds[static_cast<std::size_t>(i)].cmd), Qt::CaseInsensitive) == 0) {
+            initIdx = i;
+            break;
+        }
+    }
+
+    StandardPartParams sp;
+    sp.kind = kKinds[static_cast<std::size_t>(initIdx)].kind;
+    if (sp.kind == StandardPartKind::DeepGrooveBearing_GB276) {
+        sp.standardCode = "6204";
+        const auto b = StandardsDb::findBearing("6204");
+        sp.innerBoreMm = b.innerBoreMm; sp.outerDiaMm = b.outerDiaMm; sp.widthMm = b.widthMm;
+    } else if (sp.kind == StandardPartKind::StructuralProfileBeam) {
+        sp.standardCode = "4040铝型材";
+        sp.lengthMm = 180.0;
+    } else if (sp.kind == StandardPartKind::FlatKey_GB1096 || sp.kind == StandardPartKind::RetainingRing_GB894) {
+        sp.nominalDiaMm = 20.0;
+        sp.lengthMm = 32.0;
+    } else {
+        sp.standardCode = "M8";
+        sp.nominalDiaMm = 8.0;
+        sp.lengthMm = 30.0;
+    }
+
+    auto commitGeneratedPart = [&](const StandardPartParams& params, bool addIntoAssy) {
+        auto stdPart = ReuseLibrary::generateStandardPart(params);
+        if (!stdPart) return;
+        if (addIntoAssy || currentWorkbench_ == AppWorkbench::Assemblies) {
+            const double offset = static_cast<double>(assyDoc_->components().size()) * 48.0;
+            assyDoc_->addComponent(stdPart, stdPart->partName(), RigidTransform::translation({offset, 0.0, 0.0}));
+            if (currentWorkbench_ != AppWorkbench::Assemblies) switchWorkbench(AppWorkbench::Assemblies);
+            refreshAllNavigatorsAndViewport(true);
+        } else {
+            partDoc_ = stdPart;
+            viewport3D_->setPartDocument(partDoc_.get());
+            switchWorkbench(AppWorkbench::Modeling);
+            refreshAllNavigatorsAndViewport(true);
+        }
+        promptStatusLabel_->setText(
+            QStringLiteral("✓ 已按国家标准查表生成三维标准件: %1").arg(QString::fromStdString(stdPart->partName())));
+    };
+
+    if (suppressPromptsForTests_) {
+        commitGeneratedPart(sp, currentWorkbench_ == AppWorkbench::Assemblies);
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("GB/ISO 国家标准件参数化配置器 (全12类 · StandardsDb 精确查表)");
+    dlg.resize(520, 480);
+    auto* form = new QFormLayout(&dlg);
+
+    auto* kindCb = new QComboBox(&dlg);
+    for (const auto& k : kKinds) kindCb->addItem(QString::fromUtf8(k.nameZh));
+    kindCb->setCurrentIndex(initIdx);
+    form->addRow("标准件大类:", kindCb);
+
+    auto* threadCb = new QComboBox(&dlg);
+    for (const auto& t : StandardsDb::allThreads()) threadCb->addItem(QString::fromStdString(t.designation));
+    const int m8Idx = threadCb->findText("M8");
+    if (m8Idx >= 0) threadCb->setCurrentIndex(m8Idx);
+    form->addRow("螺纹规格 (M1.6~M48/G):", threadCb);
+
+    auto* brgCb = new QComboBox(&dlg);
+    for (const auto& b : StandardsDb::allBearings()) {
+        brgCb->addItem(
+            QString("%1 (d=%2 × D=%3 × B=%4 mm)")
+                .arg(QString::fromStdString(b.code))
+                .arg(b.innerBoreMm).arg(b.outerDiaMm).arg(b.widthMm),
+            QString::fromStdString(b.code));
+    }
+    const int b6204 = brgCb->findData("6204");
+    if (b6204 >= 0) brgCb->setCurrentIndex(b6204);
+    form->addRow("轴承代号 (GB/T 276):", brgCb);
+
+    auto* profCb = new QComboBox(&dlg);
+    for (const auto& pr : StandardsDb::allStructuralProfiles()) {
+        profCb->addItem(
+            QString("%1 (%2×%3 mm)")
+                .arg(QString::fromStdString(pr.code))
+                .arg(pr.heightMm).arg(pr.widthMm),
+            QString::fromStdString(pr.code));
+    }
+    form->addRow("型钢 / 铝型材截面:", profCb);
+
+    auto* diaSpin = new QDoubleSpinBox(&dlg);
+    diaSpin->setRange(1.6, 160.0);
+    diaSpin->setValue(8.0);
+    diaSpin->setSuffix(" mm");
+    form->addRow("公称直径 / 轴径 d:", diaSpin);
+
+    auto* lenSpin = new QDoubleSpinBox(&dlg);
+    lenSpin->setRange(4.0, 2000.0);
+    lenSpin->setValue(30.0);
+    lenSpin->setSuffix(" mm");
+    form->addRow("公称长度 L (杆长/键长/型材长):", lenSpin);
+
+    auto* modSpin = new QDoubleSpinBox(&dlg);
+    modSpin->setRange(0.5, 25.0);
+    modSpin->setValue(2.5);
+    modSpin->setSuffix(" mm");
+    form->addRow("齿轮模数 m:", modSpin);
+
+    auto* teethSpin = new QSpinBox(&dlg);
+    teethSpin->setRange(8, 160);
+    teethSpin->setValue(24);
+    form->addRow("齿轮齿数 z:", teethSpin);
+
+    auto* faceWSpin = new QDoubleSpinBox(&dlg);
+    faceWSpin->setRange(3.0, 200.0);
+    faceWSpin->setValue(18.0);
+    faceWSpin->setSuffix(" mm");
+    form->addRow("齿轮齿宽 B:", faceWSpin);
+
+    auto* boreSpin = new QDoubleSpinBox(&dlg);
+    boreSpin->setRange(4.0, 120.0);
+    boreSpin->setValue(16.0);
+    boreSpin->setSuffix(" mm");
+    form->addRow("齿轮轴孔直径:", boreSpin);
+
+    auto* helixSpin = new QDoubleSpinBox(&dlg);
+    helixSpin->setRange(-45.0, 45.0);
+    helixSpin->setValue(0.0);
+    helixSpin->setSuffix(" deg");
+    form->addRow("齿轮螺旋角 β (0=直齿):", helixSpin);
+
+    auto* keywayChk = new QCheckBox("自动按 GB/T 1096 切削轮毂键槽", &dlg);
+    keywayChk->setChecked(true);
+    form->addRow("", keywayChk);
+
+    auto* targetCb = new QComboBox(&dlg);
+    targetCb->addItems({"打开为当前建模零件", "装入当前装配总成 (Assembly)"});
+    targetCb->setCurrentIndex(currentWorkbench_ == AppWorkbench::Assemblies ? 1 : 0);
+    form->addRow("生成目标位置:", targetCb);
+
+    auto* stdReadout = new QLabel(&dlg);
+    stdReadout->setWordWrap(true);
+    stdReadout->setStyleSheet("background:#EFF6FA; color:#005878; padding:6px; border:1px solid #BAE6FD; border-radius:4px;");
+    form->addRow(stdReadout);
+
+    auto updateReadout = [&]() {
+        const StandardPartKind curKind = kKinds[static_cast<std::size_t>(kindCb->currentIndex())].kind;
+        if (curKind == StandardPartKind::DeepGrooveBearing_GB276) {
+            const auto b = StandardsDb::findBearing(brgCb->currentData().toString().toStdString());
+            stdReadout->setText(QString("GB/T 276 轴承 %1: 内径 d=%2 mm, 外径 D=%3 mm, 宽度 B=%4 mm, 倒角 r_min=%5 mm")
+                .arg(QString::fromStdString(b.code)).arg(b.innerBoreMm).arg(b.outerDiaMm).arg(b.widthMm).arg(b.chamferRminMm));
+        } else if (curKind == StandardPartKind::FlatKey_GB1096) {
+            const auto kw = StandardsDb::findFlatKeyGB1096(diaSpin->value());
+            stdReadout->setText(QString("GB/T 1096 平键查表 (轴径 %1 mm): 键宽 b=%2 × 键高 h=%3 mm, 轴槽深 t1=%4, 毂槽深 t2=%5")
+                .arg(diaSpin->value()).arg(kw.keyWidthBMm).arg(kw.keyHeightHMm).arg(kw.shaftGrooveDepthT1Mm).arg(kw.hubGrooveDepthT2Mm));
+        } else if (curKind == StandardPartKind::StructuralProfileBeam) {
+            const auto pr = StandardsDb::findStructuralProfile(profCb->currentData().toString().toStdString());
+            stdReadout->setText(QString("截面规格 %1: H=%2 × W=%3 mm, 腹板厚=%4 mm, 翼缘厚=%5 mm")
+                .arg(QString::fromStdString(pr.code)).arg(pr.heightMm).arg(pr.widthMm).arg(pr.webThicknessMm).arg(pr.flangeThicknessMm));
+        } else {
+            const auto th = StandardsDb::findThread(threadCb->currentText().toStdString());
+            stdReadout->setText(QString("GB 螺纹规格 %1: d=%2 mm, P=%3 mm, 对边宽 s=%4 mm, 沉头 Φ%5×%6 mm")
+                .arg(QString::fromStdString(th.designation)).arg(th.nominalDiaMm).arg(th.pitchMm)
+                .arg(th.hexAcrossFlatsMm).arg(th.cboreDiaSocketMm).arg(th.cboreDepthSocketMm));
+        }
+    };
+
+    connect(threadCb, &QComboBox::currentTextChanged, &dlg, [&](const QString& txt) {
+        const auto th = StandardsDb::findThread(txt.toStdString());
+        diaSpin->setValue(th.nominalDiaMm);
+        updateReadout();
+    });
+    connect(kindCb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int) { updateReadout(); });
+    connect(brgCb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int) { updateReadout(); });
+    connect(profCb, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int) { updateReadout(); });
+    connect(diaSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { updateReadout(); });
+    updateReadout();
+
+    auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    form->addRow(bb);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    sp.kind = kKinds[static_cast<std::size_t>(kindCb->currentIndex())].kind;
+    sp.nominalDiaMm = diaSpin->value();
+    sp.lengthMm = lenSpin->value();
+    sp.gearModuleMm = modSpin->value();
+    sp.gearTeeth = teethSpin->value();
+    sp.gearFaceWidthMm = faceWSpin->value();
+    sp.gearShaftBoreMm = boreSpin->value();
+    sp.helixAngleDeg = helixSpin->value();
+    sp.includeKeyway = keywayChk->isChecked();
+
+    if (sp.kind == StandardPartKind::DeepGrooveBearing_GB276) {
+        sp.standardCode = brgCb->currentData().toString().toStdString();
+        const auto b = StandardsDb::findBearing(sp.standardCode);
+        sp.innerBoreMm = b.innerBoreMm;
+        sp.outerDiaMm = b.outerDiaMm;
+        sp.widthMm = b.widthMm;
+    } else if (sp.kind == StandardPartKind::StructuralProfileBeam) {
+        sp.standardCode = profCb->currentData().toString().toStdString();
+    } else {
+        sp.standardCode = threadCb->currentText().toStdString();
+    }
+
+    commitGeneratedPart(sp, targetCb->currentIndex() == 1);
+}
+
+// ============================================================================
+// Unified Command Dispatcher — 100% Interactive Coverage of ALL 98+ Commands!
 // ============================================================================
 void MainWindow::executeCommand(const QString& commandId) {
-    // 1. File & Exchange Commands
+    (void)executeCommandHandled(commandId);
+}
+
+bool MainWindow::executeCommandHandled(const QString& rawCommandId) {
+    const QString commandId = rawCommandId.trimmed().toUpper();
+    if (commandId.isEmpty()) return false;
+
+    auto ensureActiveSketchTask = [this]() -> Sketch* {
+        if (!viewport3D_->isInSketchTask()) {
+            SafeTag skTag = kNullTag;
+            for (const auto& f : partDoc_->features()) {
+                if (f.kind == FeatureKind::Sketch && f.ownedSketch) skTag = f.tag;
+            }
+            if (skTag == kNullTag) {
+                FeatureRecord skRec;
+                skRec.tag = partDoc_->allocateTag();
+                skRec.kind = FeatureKind::Sketch;
+                skRec.name = QString("草图 (%1)").arg(partDoc_->features().size()).toStdString();
+                skRec.ownedSketch = std::make_shared<Sketch>(CoordinateSystem::worldXY());
+                skTag = partDoc_->addFeature(std::move(skRec), false);
+            }
+            if (auto* f = partDoc_->findFeature(skTag); f && f->ownedSketch) {
+                switchWorkbench(AppWorkbench::SketchTask);
+                viewport3D_->enterSketchTask(f->ownedSketch.get(), skTag);
+                refreshAllNavigatorsAndViewport(false);
+            }
+        }
+        return viewport3D_->activeSketch();
+    };
+
+    // --- 1. File, Exchange, Undo/Redo & Theme Commands ---
     if (commandId == "UG_FILE_NEW") {
         partDoc_->resetNewPart("new_part_mm", true);
         switchWorkbench(AppWorkbench::Modeling);
         refreshAllNavigatorsAndViewport(true);
-        return;
+        return true;
     }
     if (commandId == "UG_FILE_OPEN") {
-        const QString path = QFileDialog::getOpenFileName(this, "打开 UG NX Studio 工程文件", "", "UGNX 工程文件 (*.ugnx);;STEP 三维模型 (*.step *.stp)");
-        if (path.isEmpty()) return;
+        if (suppressPromptsForTests_) {
+            promptStatusLabel_->setText("打开文件就绪 (测试模式下已跳过文件对话框)");
+            return true;
+        }
+        const QString path = QFileDialog::getOpenFileName(
+            this, "打开 UG NX Studio 工程文件", "", "UGNX 工程文件 (*.ugnx);;STEP 三维模型 (*.step *.stp)");
+        if (path.isEmpty()) return true;
         if (path.endsWith(".step", Qt::CaseInsensitive) || path.endsWith(".stp", Qt::CaseInsensitive)) {
             auto imp = CadExchange::importStep(path.toStdString());
             if (imp.ok() && !imp.value->empty()) {
@@ -1643,23 +5734,32 @@ void MainWindow::executeCommand(const QString& commandId) {
                 QMessageBox::warning(this, "打开失败", QString::fromStdString(err));
             }
         }
-        return;
+        return true;
     }
     if (commandId == "UG_FILE_SAVE") {
-        const QString path = QFileDialog::getSaveFileName(this, "保存 .ugnx 全参数化工程文件", QString::fromStdString(partDoc_->partName() + ".ugnx"), "UGNX 工程文件 (*.ugnx)");
+        const QString path = suppressPromptsForTests_
+            ? QDir::temp().filePath("ugnx_autotest_save.ugnx")
+            : QFileDialog::getSaveFileName(
+                this, "保存 .ugnx 全参数化工程文件",
+                QString::fromStdString(partDoc_->partName() + ".ugnx"), "UGNX 工程文件 (*.ugnx)");
         if (!path.isEmpty()) {
             std::string err;
             if (partDoc_->saveToUgnxFile(path.toStdString(), &err)) {
                 promptStatusLabel_->setText("已保存完整特征树与参数至: " + path);
-            } else {
+            } else if (!suppressPromptsForTests_) {
                 QMessageBox::warning(this, "保存失败", QString::fromStdString(err));
             }
         }
-        return;
+        return true;
     }
     if (commandId == "UG_FILE_IMPORT_STEP") {
-        const QString path = QFileDialog::getOpenFileName(this, "导入外部 STEP / IGES 三维模型", "", "CAD 模型 (*.step *.stp *.iges *.igs *.brep)");
-        if (path.isEmpty()) return;
+        if (suppressPromptsForTests_) {
+            promptStatusLabel_->setText("STEP/IGES 导入转换器已就绪");
+            return true;
+        }
+        const QString path = QFileDialog::getOpenFileName(
+            this, "导入外部 STEP / IGES 三维模型", "", "CAD 模型 (*.step *.stp *.iges *.igs *.brep)");
+        if (path.isEmpty()) return true;
         partDoc_->pushUndoMark("导入外部 CAD 模型");
         if (path.endsWith(".iges", Qt::CaseInsensitive) || path.endsWith(".igs", Qt::CaseInsensitive)) {
             auto imp = CadExchange::importIges(path.toStdString());
@@ -1698,69 +5798,116 @@ void MainWindow::executeCommand(const QString& commandId) {
                 refreshAllNavigatorsAndViewport(true);
             }
         }
-        return;
+        return true;
     }
-    if (commandId == "UG_FILE_EXPORT_STEP") {
-        const QString path = QFileDialog::getSaveFileName(this, "导出工业标准 STEP AP242 / IGES / STL", QString::fromStdString(partDoc_->partName() + ".step"), "STEP AP242 (*.step);;IGES (*.iges);;STL 网格 (*.stl);;Wavefront OBJ (*.obj)");
-        if (path.isEmpty()) return;
+    if (commandId == "UG_FILE_EXPORT_STEP" || commandId == "UG_FILE_EXPORT_STL") {
+        const bool defaultStl = (commandId == "UG_FILE_EXPORT_STL");
+        const QString path = suppressPromptsForTests_
+            ? QDir::temp().filePath(defaultStl ? "ugnx_autotest_export.stl" : "ugnx_autotest_export.step")
+            : QFileDialog::getSaveFileName(
+                this,
+                defaultStl ? "导出高精度 STL 三角网格 (.stl)" : "导出工业标准 STEP AP242 / IGES / STL",
+                QString::fromStdString(partDoc_->partName() + (defaultStl ? ".stl" : ".step")),
+                defaultStl ? "STL 网格 (*.stl);;Wavefront OBJ (*.obj)"
+                           : "STEP AP242 (*.step);;IGES (*.iges);;STL 网格 (*.stl);;Wavefront OBJ (*.obj)");
+        if (path.isEmpty()) return true;
+
         std::vector<ImportedStepItem> items;
         if (currentWorkbench_ == AppWorkbench::Assemblies && !assyDoc_->components().empty()) {
             for (const auto& c : assyDoc_->components()) {
-                if (c.part && c.part->primarySolidBody()) {
-                    items.push_back({c.instanceName, c.part->primarySolidBody()->brep.transformed(assyDoc_->effectiveTransform(c)), c.part->material().baseColor, true});
+                if (c.visible && c.part && c.part->primarySolidBody()) {
+                    items.push_back({
+                        c.instanceName,
+                        c.part->primarySolidBody()->brep.transformed(assyDoc_->effectiveTransform(c)),
+                        c.part->material().baseColor,
+                        true});
                 }
             }
         } else {
             for (const auto& b : partDoc_->activeBodies()) {
-                items.push_back({b.name, b.brep, partDoc_->material().baseColor, true});
+                if (partDoc_->layers().isObjectVisible(b.bodyTag)) {
+                    items.push_back({b.name, b.brep, partDoc_->material().baseColor, true});
+                }
             }
         }
+
         std::string err;
         ErrorCode rc = ErrorCode::Ok;
-        if (path.endsWith(".iges", Qt::CaseInsensitive)) rc = CadExchange::exportIges(path.toStdString(), items, &err);
-        else if (path.endsWith(".stl", Qt::CaseInsensitive)) {
+        if (path.endsWith(".iges", Qt::CaseInsensitive)) {
+            rc = CadExchange::exportIges(path.toStdString(), items, &err);
+        } else if (path.endsWith(".stl", Qt::CaseInsensitive)) {
             std::vector<BrepBody> bs;
             for (const auto& it : items) bs.push_back(it.body);
             rc = CadExchange::exportStl(path.toStdString(), bs, true, 0.05, &err);
-        } else if (path.endsWith(".obj", Qt::CaseInsensitive)) rc = CadExchange::exportObj(path.toStdString(), items, 0.05, &err);
-        else rc = CadExchange::exportStep(path.toStdString(), items, StepSchemaVersion::AP242, &err);
+        } else if (path.endsWith(".obj", Qt::CaseInsensitive)) {
+            rc = CadExchange::exportObj(path.toStdString(), items, 0.05, &err);
+        } else {
+            rc = CadExchange::exportStep(path.toStdString(), items, StepSchemaVersion::AP242, &err);
+        }
 
         if (rc == ErrorCode::Ok) promptStatusLabel_->setText("成功导出三维交换文件: " + path);
-        else QMessageBox::warning(this, "导出失败", QString::fromStdString(err));
-        return;
+        else if (!suppressPromptsForTests_) QMessageBox::warning(this, "导出失败", QString::fromStdString(err));
+        return true;
     }
     if (commandId == "UG_FILE_EXPORT_DXF") {
-        const QString path = QFileDialog::getSaveFileName(this, "导出 AutoCAD 分层矢量 DXF 图纸", QString::fromStdString(partDoc_->partName() + ".dxf"), "AutoCAD DXF (*.dxf)");
+        const QString path = suppressPromptsForTests_
+            ? QDir::temp().filePath("ugnx_autotest_export.dxf")
+            : QFileDialog::getSaveFileName(
+                this, "导出 AutoCAD 分层矢量 DXF 图纸",
+                QString::fromStdString(partDoc_->partName() + ".dxf"), "AutoCAD DXF (*.dxf)");
         if (!path.isEmpty()) {
             std::string err;
             if (DraftingEngine::exportSheetToDxf(activeSheet(), path.toStdString(), &err) == ErrorCode::Ok) {
                 promptStatusLabel_->setText("成功导出分层工程图 DXF: " + path);
-            } else QMessageBox::warning(this, "DXF 导出失败", QString::fromStdString(err));
+            } else if (!suppressPromptsForTests_) {
+                QMessageBox::warning(this, "DXF 导出失败", QString::fromStdString(err));
+            }
         }
-        return;
+        return true;
     }
     if (commandId == "UG_FILE_EXPORT_PDF") {
-        const QString path = QFileDialog::getSaveFileName(this, "导出 1:1 高清矢量工程图 PDF / SVG", QString::fromStdString(partDoc_->partName() + ".pdf"), "矢量 PDF (*.pdf);;矢量 SVG (*.svg)");
+        const QString path = suppressPromptsForTests_
+            ? QDir::temp().filePath("ugnx_autotest_export.pdf")
+            : QFileDialog::getSaveFileName(
+                this, "导出 1:1 高清矢量工程图 PDF / SVG",
+                QString::fromStdString(partDoc_->partName() + ".pdf"), "矢量 PDF (*.pdf);;矢量 SVG (*.svg)");
         if (!path.isEmpty()) {
             std::string err;
             const ErrorCode rc = path.endsWith(".svg", Qt::CaseInsensitive)
                 ? DraftingEngine::exportSheetToSvg(activeSheet(), path.toStdString(), &err)
                 : DraftingEngine::exportSheetToPdf(activeSheet(), path.toStdString(), &err);
             if (rc == ErrorCode::Ok) promptStatusLabel_->setText("成功导出工程图纸: " + path);
-            else QMessageBox::warning(this, "导出失败", QString::fromStdString(err));
+            else if (!suppressPromptsForTests_) QMessageBox::warning(this, "导出失败", QString::fromStdString(err));
         }
-        return;
+        return true;
     }
     if (commandId == "UG_EDIT_UNDO") {
         if (partDoc_->performUndo()) refreshAllNavigatorsAndViewport(false);
-        return;
+        return true;
     }
     if (commandId == "UG_EDIT_REDO") {
         if (partDoc_->performRedo()) refreshAllNavigatorsAndViewport(false);
-        return;
+        return true;
+    }
+    if (commandId == "UG_UI_THEME_TOGGLE") {
+        themeMode_ = (themeMode_ == ThemeMode::HorizonLight) ? ThemeMode::HorizonDark : ThemeMode::HorizonLight;
+        if (auto* app = qobject_cast<QApplication*>(QApplication::instance())) {
+            HorizonTheme::applyToApplication(*app, themeMode_);
+        }
+        if (viewport3D_) viewport3D_->setThemeMode(themeMode_);
+        if (draftingCanvas_) draftingCanvas_->setThemeMode(themeMode_);
+        rebuildRibbonForWorkbench(currentWorkbench_);
+        refreshAllNavigatorsAndViewport(false);
+        return true;
     }
 
-    // 2. Sketch Task Commands
+    // --- 2. Industrial Showcases ---
+    if (commandId == "UG_DEMO_GEARBOX")    { buildParametricGearboxHousingShowcase(); return true; }
+    if (commandId == "UG_DEMO_SHEETMETAL") { buildSheetMetalEnclosureShowcase(); return true; }
+    if (commandId == "UG_DEMO_ASSEMBLY")   { buildAssemblyWithStandardFastenersShowcase(); return true; }
+    if (commandId == "UG_DEMO_DRAWING")    { buildNationalStandardDrawingShowcase(); return true; }
+
+    // --- 3. Sketch Task Environment (All 18 Commands) ---
     if (commandId == "UG_SKETCH_CREATE") {
         partDoc_->pushUndoMark("创建草图");
         FeatureRecord skRec;
@@ -1769,17 +5916,18 @@ void MainWindow::executeCommand(const QString& commandId) {
         skRec.name = QString("草图 (%1)").arg(partDoc_->features().size()).toStdString();
         skRec.ownedSketch = std::make_shared<Sketch>(CoordinateSystem::worldXY());
 
-        // Attach automatically to currently selected planar face if user picked a face!
-        if (!viewport3D_->currentSelection().empty() && partDoc_->primarySolidBody()) {
+        if (!viewport3D_->currentSelection().empty()) {
             const auto& ref = viewport3D_->currentSelection().front();
             if (ref.kind == SubshapeKind::Face) {
-                const int fIdx = partDoc_->primarySolidBody()->brep.resolveFaceRef(ref);
-                if (fIdx >= 1) {
-                    const auto fi = partDoc_->primarySolidBody()->brep.inspectFace(fIdx);
-                    if (fi.kind == AnalyticSurfaceKind::Plane) {
-                        skRec.ownedSketch->attachment().attachedToFace = true;
-                        skRec.ownedSketch->attachment().hostFaceRef = ref;
-                        skRec.ownedSketch->setPlane(fi.localFrame);
+                if (const auto* bObj = resolvePartBodyForRef(*partDoc_, ref)) {
+                    const int fIdx = bObj->brep.resolveFaceRef(ref);
+                    if (fIdx >= 1) {
+                        const auto fi = bObj->brep.inspectFace(fIdx);
+                        if (fi.kind == AnalyticSurfaceKind::Plane) {
+                            skRec.ownedSketch->attachment().attachedToFace = true;
+                            skRec.ownedSketch->attachment().hostFaceRef = ref;
+                            skRec.ownedSketch->setPlane(fi.localFrame);
+                        }
                     }
                 }
             }
@@ -1790,284 +5938,181 @@ void MainWindow::executeCommand(const QString& commandId) {
         viewport3D_->enterSketchTask(added->ownedSketch.get(), newTag);
         viewport3D_->setSketchTool(SketchInteractiveTool::ProfileContinuous);
         refreshAllNavigatorsAndViewport(false);
-        promptStatusLabel_->setText("草图任务已激活 — 在视口点击绘制，右键结束连续线，双击尺寸可输入精确数值或公式");
-        return;
+        promptStatusLabel_->setText("草图任务已激活 — 支持光标动态尺寸输入框 (Tab切换/Enter确认) 与三维背景边捕捉");
+        return true;
     }
     if (commandId == "UG_SKETCH_FINISH") {
         switchWorkbench(previous3DWorkbench_);
         refreshAllNavigatorsAndViewport(false);
         promptStatusLabel_->setText("已完成草图并自动重算关联三维特征");
-        return;
+        return true;
     }
-    if (commandId == "UG_SKETCH_PROFILE") { viewport3D_->setSketchTool(SketchInteractiveTool::ProfileContinuous); return; }
-    if (commandId == "UG_SKETCH_LINE") { viewport3D_->setSketchTool(SketchInteractiveTool::Line); return; }
-    if (commandId == "UG_SKETCH_CIRCLE") { viewport3D_->setSketchTool(SketchInteractiveTool::CircleCenter); return; }
-    if (commandId == "UG_SKETCH_ARC") { viewport3D_->setSketchTool(SketchInteractiveTool::Arc3Point); return; }
-    if (commandId == "UG_SKETCH_RECTANGLE") { viewport3D_->setSketchTool(SketchInteractiveTool::Rectangle2Point); return; }
-    if (commandId == "UG_SKETCH_SLOT") { viewport3D_->setSketchTool(SketchInteractiveTool::ObroundSlot); return; }
-    if (commandId == "UG_SKETCH_POLYGON") { viewport3D_->setSketchTool(SketchInteractiveTool::RegularPolygon); return; }
-    if (commandId == "UG_SKETCH_SPLINE") { viewport3D_->setSketchTool(SketchInteractiveTool::StudioSpline); return; }
-    if (commandId == "UG_SKETCH_QUICK_TRIM") { viewport3D_->setSketchTool(SketchInteractiveTool::QuickTrim); return; }
-    if (commandId == "UG_SKETCH_FILLET") { viewport3D_->setSketchTool(SketchInteractiveTool::SketchFillet); return; }
-    if (commandId == "UG_SKETCH_DIMENSION") { viewport3D_->setSketchTool(SketchInteractiveTool::AddLinearDimension); return; }
+    if (commandId == "UG_SKETCH_PROFILE")     { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::ProfileContinuous); return true; }
+    if (commandId == "UG_SKETCH_LINE")        { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::Line); return true; }
+    if (commandId == "UG_SKETCH_CIRCLE")      { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::CircleCenter); return true; }
+    if (commandId == "UG_SKETCH_ARC")         { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::Arc3Point); return true; }
+    if (commandId == "UG_SKETCH_RECTANGLE")   { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::Rectangle2Point); return true; }
+    if (commandId == "UG_SKETCH_CENTER_RECT") { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::CenterRectangle); return true; }
+    if (commandId == "UG_SKETCH_SLOT")        { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::ObroundSlot); return true; }
+    if (commandId == "UG_SKETCH_POLYGON")     { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::RegularPolygon); return true; }
+    if (commandId == "UG_SKETCH_SPLINE")      { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::StudioSpline); return true; }
+    if (commandId == "UG_SKETCH_QUICK_TRIM")  { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::QuickTrim); return true; }
+    if (commandId == "UG_SKETCH_FILLET")      { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::SketchFillet); return true; }
+    if (commandId == "UG_SKETCH_CHAMFER")     { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::SketchChamfer); return true; }
+    if (commandId == "UG_SKETCH_DIMENSION")   { ensureActiveSketchTask(); viewport3D_->setSketchTool(SketchInteractiveTool::AddLinearDimension); return true; }
+    if (commandId == "UG_SKETCH_OFFSET") {
+        ensureActiveSketchTask();
+        viewport3D_->setSketchTool(SketchInteractiveTool::SketchOffset);
+        openBlockUiForCommand("UG_SKETCH_OFFSET", kNullTag);
+        return true;
+    }
+    if (commandId == "UG_SKETCH_MIRROR") {
+        ensureActiveSketchTask();
+        viewport3D_->setSketchTool(SketchInteractiveTool::SketchMirror);
+        promptStatusLabel_->setText("镜像草图曲线：先点击要镜像的曲线，再点击作为对称轴的直线");
+        return true;
+    }
     if (commandId == "UG_SKETCH_PROJECT") {
-        if (viewport3D_->isInSketchTask() && partDoc_->primarySolidBody() && !viewport3D_->currentSelection().empty()) {
-            const auto& r = viewport3D_->currentSelection().front();
-            if (r.kind == SubshapeKind::Edge) {
-                const int eIdx = partDoc_->primarySolidBody()->brep.resolveEdgeRef(r);
-                SketchSolverAndTools::project3DEdgeIntoSketch(*viewport3D_->activeSketch(), partDoc_->primarySolidBody()->brep, eIdx);
-                viewport3D_->reSolveActiveSketch();
+        const auto preSel = viewport3D_->currentSelection();
+        Sketch* sk = ensureActiveSketchTask();
+        viewport3D_->setSketchTool(SketchInteractiveTool::SketchProject3D);
+        if (sk && !preSel.empty()) {
+            for (const auto& r : preSel) {
+                if (const auto* bObj = resolvePartBodyForRef(*partDoc_, r)) {
+                    if (r.kind == SubshapeKind::Edge) {
+                        const int eIdx = bObj->brep.resolveEdgeRef(r);
+                        if (eIdx >= 1) SketchSolverAndTools::project3DEdgeIntoSketch(*sk, bObj->brep, eIdx);
+                    } else if (r.kind == SubshapeKind::Face) {
+                        const int fIdx = bObj->brep.resolveFaceRef(r);
+                        if (fIdx >= 1) SketchSolverAndTools::project3DFaceLoopsIntoSketch(*sk, bObj->brep, fIdx);
+                    }
+                }
             }
+            viewport3D_->reSolveActiveSketch();
         }
-        return;
+        promptStatusLabel_->setText("投影曲线：点击底层三维实体边或平面即可正交投影至当前草图");
+        return true;
+    }
+    if (commandId == "UG_SKETCH_CONSTRAINT") {
+        ensureActiveSketchTask();
+        viewport3D_->setSketchTool(SketchInteractiveTool::PickConstraintEntities);
+        openBlockUiForCommand("UG_SKETCH_CONSTRAINT", kNullTag);
+        return true;
     }
 
-    // 3. Block-UI Driven Solid & Synchronous Modeling Commands
-    if (commandId == "UG_MODELING_EXTRUDED_FEATURE" ||
-        commandId == "UG_MODELING_REVOLVED_FEATURE" ||
-        commandId == "UG_MODELING_HOLE_FEATURE" ||
-        commandId == "UG_MODELING_BLENDS_EDGE" ||
-        commandId == "UG_MODELING_CHAMFER_FEATURE" ||
-        commandId == "UG_MODELING_HOLLOW_FEATURE" ||
-        commandId == "UG_MODELING_BLOCK_FEATURE" ||
-        commandId == "UG_MODELING_CYLINDER_FEATURE" ||
-        commandId == "UG_MODELING_PATTERN_LINEAR" ||
-        commandId == "UG_MODELING_PATTERN_CIRCULAR" ||
-        commandId == "UG_ADM_DELETE_FACE" ||
-        commandId == "UG_ADM_PULL_FACE" ||
-        commandId == "UG_ADM_MOVE_FACE" ||
-        commandId == "UG_ADM_RESIZE_FACE") {
-        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+    // --- 4. Block-UI Driven Datums, Solid, Sync, Curve, Surface & Sheet Metal Commands ---
+    static const std::set<QString> kBlockUi3DCommands = {
+        "UG_DATUM_PLANE", "UG_DATUM_AXIS", "UG_DATUM_CSYS",
+        "UG_MODELING_EXTRUDED_FEATURE", "UG_MODELING_REVOLVED_FEATURE",
+        "UG_MODELING_HOLE_FEATURE", "UG_MODELING_THREAD_FEATURE",
+        "UG_MODELING_SWEEP_FEATURE", "UG_MODELING_TUBE_FEATURE", "UG_MODELING_LOFT_FEATURE",
+        "UG_MODELING_BLOCK_FEATURE", "UG_MODELING_CYLINDER_FEATURE",
+        "UG_MODELING_CONE_FEATURE", "UG_MODELING_SPHERE_FEATURE",
+        "UG_MODELING_BLENDS_EDGE", "UG_MODELING_CHAMFER_FEATURE",
+        "UG_MODELING_HOLLOW_FEATURE", "UG_MODELING_DRAFT_FEATURE", "UG_MODELING_RIB_FEATURE",
+        "UG_MODELING_UNITE", "UG_MODELING_SUBTRACT", "UG_MODELING_INTERSECT", "UG_MODELING_SPLIT_FEATURE",
+        "UG_MODELING_PATTERN_LINEAR", "UG_MODELING_PATTERN_CIRCULAR", "UG_MODELING_MIRROR_FEATURE",
+        "UG_ADM_MOVE_FACE", "UG_ADM_PULL_FACE", "UG_ADM_DELETE_FACE", "UG_ADM_RESIZE_BLEND", "UG_ADM_RESIZE_FACE",
+        "UG_CURVE_HELIX", "UG_CURVE_STUDIO_SPLINE", "UG_CURVE_BRIDGE", "UG_CURVE_INTERSECT",
+        "UG_SURF_RULED", "UG_SURF_THROUGH_CURVES", "UG_SURF_FILL_NSIDED",
+        "UG_SURF_OFFSET", "UG_SURF_TRIM", "UG_SURF_SEW", "UG_SURF_THICKEN",
+        "UG_SMD_FLANGE", "UG_SMD_CONTOUR_FLANGE", "UG_SMD_HEM", "UG_SMD_CUTOUT", "UG_SMD_DIMPLE",
+    };
+    if (kBlockUi3DCommands.count(commandId) > 0) {
+        if (commandId.startsWith("UG_SMD_")) {
+            if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+                switchWorkbench(AppWorkbench::SheetMetal);
+            }
+            if (commandId != "UG_SMD_CONTOUR_FLANGE") {
+                findOrCreateSheetMetalFeature(*partDoc_);
+                refreshAllNavigatorsAndViewport(false);
+            }
+        } else if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
             switchWorkbench(AppWorkbench::Modeling);
         }
         openBlockUiForCommand(commandId, kNullTag);
-        return;
+        return true;
     }
 
-    // Direct Cone / Sphere / Mirror / Rib / Thread / Datum Plane
-    if (commandId == "UG_MODELING_SPHERE_FEATURE") {
-        partDoc_->pushUndoMark("创建球体");
-        FeatureRecord f; f.kind = FeatureKind::Sphere; f.name = "球体";
-        f.paramsJson = json{{"center", {0, 0, 25}}, {"diameter", 50.0}}.dump();
-        partDoc_->addFeature(std::move(f), true);
-        refreshAllNavigatorsAndViewport(true);
-        return;
-    }
-    if (commandId == "UG_MODELING_CONE_FEATURE") {
-        partDoc_->pushUndoMark("创建圆锥");
-        FeatureRecord f; f.kind = FeatureKind::Cone; f.name = "圆锥";
-        f.paramsJson = json{{"baseDiameter", 50.0}, {"topDiameter", 16.0}, {"height", 55.0}}.dump();
-        partDoc_->addFeature(std::move(f), true);
-        refreshAllNavigatorsAndViewport(true);
-        return;
-    }
-    if (commandId == "UG_MODELING_MIRROR_FEATURE") {
-        partDoc_->pushUndoMark("镜像几何体");
-        FeatureRecord f; f.kind = FeatureKind::Mirror; f.name = "镜像体";
-        f.paramsJson = json{{"mirrorPlane", csysJson(CoordinateSystem::worldYZ())}, {"uniteWithOriginal", true}}.dump();
-        partDoc_->addFeature(std::move(f), true);
-        refreshAllNavigatorsAndViewport(false);
-        return;
-    }
-    if (commandId == "UG_DATUM_PLANE") {
-        bool ok = false;
-        const double off = QInputDialog::getDouble(this, "新建偏置基准平面", "沿 ZC 偏置距离 (mm):", 40.0, -2000.0, 2000.0, 2, &ok);
-        if (ok) {
-            partDoc_->pushUndoMark("新建基准平面");
-            FeatureRecord f; f.kind = FeatureKind::DatumPlane; f.name = QString("基准平面 (Z=%1)").arg(off).toStdString();
-            json pj = csysJson(CoordinateSystem::worldXY());
-            pj["offsetMm"] = off;
-            f.paramsJson = pj.dump();
-            partDoc_->addFeature(std::move(f), true);
-            refreshAllNavigatorsAndViewport(false);
-        }
-        return;
-    }
-
-    // 4. Curves & Shape Studio Surface Commands
-    if (commandId == "UG_CURVE_HELIX") {
-        partDoc_->pushUndoMark("螺旋线");
-        FeatureRecord f; f.kind = FeatureKind::Curve3D; f.name = "3D 螺旋线";
-        f.paramsJson = json{{"subType", "helix"}, {"radiusStartMm", 24.0}, {"radiusEndMm", 24.0}, {"pitchMm", 10.0}, {"turns", 5.0}}.dump();
-        const SafeTag hTag = partDoc_->addFeature(std::move(f), true);
-        // Offer instant Tube sweep along the helix to build a real coil spring!
-        FeatureRecord tf; tf.kind = FeatureKind::Tube; tf.name = "螺旋弹簧管 (Tube)";
-        tf.parentTags = {hTag};
-        tf.paramsJson = json{{"spineTag", hTag}, {"outerDiameterMm", 5.0}, {"innerDiameterMm", 0.0}}.dump();
-        partDoc_->addFeature(std::move(tf), true);
-        refreshAllNavigatorsAndViewport(true);
-        return;
-    }
-    if (commandId == "UG_SURF_THROUGH_CURVES") {
-        partDoc_->pushUndoMark("通过曲线组自由曲面");
-        auto c1 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, -30, 0}, {0, -35, 18}, {50, -30, 0}});
-        auto c2 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, 0, 12}, {0, 0, 36}, {50, 0, 12}});
-        auto c3 = CurveSurfaceOps::makeStudioSplineThroughPoints({{-50, 30, 0}, {0, 35, 16}, {50, 30, 0}});
-        if (c1.ok() && c2.ok() && c3.ok()) {
-            auto surf = CurveSurfaceOps::makeThroughCurvesSurface({*c1.value, *c2.value, *c3.value}, true);
-            if (surf.ok()) {
-                FeatureRecord f; f.kind = FeatureKind::ImportedBody; f.name = "自由曲面片体 (Through Curves)";
-                f.importedSourceBody = *surf.value;
-                partDoc_->addFeature(std::move(f), true);
-                refreshAllNavigatorsAndViewport(true);
-            }
-        }
-        return;
-    }
-    if (commandId == "UG_SURF_THICKEN") {
-        partDoc_->pushUndoMark("曲面加厚成实体");
-        FeatureRecord f; f.kind = FeatureKind::ThickenSheet; f.name = "加厚曲面 (2.5mm)";
-        f.paramsJson = json{{"thickness1Mm", 2.5}, {"thickness2Mm", 0.0}}.dump();
-        partDoc_->addFeature(std::move(f), true);
-        refreshAllNavigatorsAndViewport(false);
-        return;
-    }
-    if (commandId == "UG_SURF_SEW") {
-        partDoc_->pushUndoMark("缝合片体");
-        FeatureRecord f; f.kind = FeatureKind::SewSheets; f.name = "缝合片体";
-        partDoc_->addFeature(std::move(f), true);
-        refreshAllNavigatorsAndViewport(false);
-        return;
-    }
-
-    // 5. Sheet Metal (SMD) Commands
+    // Sheet Metal Tab, Unbend & Flat Pattern
     if (commandId == "UG_SMD_TAB") {
         partDoc_->resetNewPart("sheet_metal_bracket", true);
         partDoc_->setMaterialId("stainless_304");
         FeatureRecord smRec;
+        smRec.tag = partDoc_->allocateTag();
         smRec.kind = FeatureKind::SheetMetalPart;
         smRec.name = "钣金突出块基体 (T=1.5mm)";
         smRec.ownedSheetMetal = std::make_shared<SheetMetalPartModel>();
         smRec.ownedSheetMetal->baseTabPolygonUV = {{-60, -40}, {60, -40}, {60, 40}, {-60, 40}};
-        partDoc_->addFeature(std::move(smRec), true);
-        refreshAllNavigatorsAndViewport(true);
-        return;
-    }
-    if (commandId == "UG_SMD_FLANGE") {
-        for (auto& f : partDoc_->features()) {
-            if (f.kind == FeatureKind::SheetMetalPart && f.ownedSheetMetal) {
-                bool ok = false;
-                const double len = QInputDialog::getDouble(this, "添加钣金弯边 (Flange)", "弯边长度 (mm):", 28.0, 5.0, 300.0, 1, &ok);
-                if (!ok) return;
-                const double ang = QInputDialog::getDouble(this, "添加钣金弯边 (Flange)", "折弯角度 (deg, 正向上/负向下):", 90.0, -175.0, 175.0, 1, &ok);
-                if (!ok) return;
-                partDoc_->pushUndoMark("添加钣金弯边");
-                const int side = static_cast<int>(f.ownedSheetMetal->flanges.size()) % 4;
-                const auto& poly = f.ownedSheetMetal->baseTabPolygonUV;
-                if (poly.size() >= 4) {
-                    FlangeSpec fl;
-                    fl.id = "flange_" + std::to_string(f.ownedSheetMetal->flanges.size() + 1);
-                    fl.edgeSideIndex = side;
-                    fl.edgeStartUV = poly[side];
-                    fl.edgeEndUV = poly[(side + 1) % poly.size()];
-                    fl.lengthMm = len;
-                    fl.bendAngleDeg = ang;
-                    f.ownedSheetMetal->flanges.push_back(fl);
-                    partDoc_->regenerateAll(nullptr);
-                    refreshAllNavigatorsAndViewport(false);
-                }
-                return;
-            }
+        const SafeTag smTag = partDoc_->addFeature(std::move(smRec), true);
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::SheetMetal);
         }
-        executeCommand("UG_DEMO_SHEETMETAL");
-        return;
+        refreshAllNavigatorsAndViewport(true);
+        openBlockUiForCommand("UG_SMD_TAB", smTag);
+        return true;
     }
     if (commandId == "UG_SMD_UNBEND_TOGGLE") {
-        for (auto& f : partDoc_->features()) {
-            if (f.kind == FeatureKind::SheetMetalPart && f.ownedSheetMetal) {
-                f.ownedSheetMetal->currentlyUnbent = !f.ownedSheetMetal->currentlyUnbent;
-                partDoc_->regenerateAll(nullptr);
-                refreshAllNavigatorsAndViewport(true);
-                promptStatusLabel_->setText(f.ownedSheetMetal->currentlyUnbent
-                    ? "钣金已切换至【展开态 (Unbent)】— 按中性层 K=0.44 精确计算折弯补偿"
-                    : "钣金已切换回【三维折弯成形态 (Formed)】");
-                return;
+        auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
+        if (smf && smf->ownedSheetMetal) {
+            smf->ownedSheetMetal->currentlyUnbent = !smf->ownedSheetMetal->currentlyUnbent;
+            partDoc_->regenerateAll(nullptr);
+            if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+                switchWorkbench(AppWorkbench::SheetMetal);
             }
+            refreshAllNavigatorsAndViewport(true);
+            promptStatusLabel_->setText(smf->ownedSheetMetal->currentlyUnbent
+                ? "钣金已切换至【展开态 (Unbent)】— 按中性层 K 因子精确计算折弯补偿"
+                : "钣金已切换回【三维折弯成形态 (Formed)】");
         }
-        return;
+        return true;
     }
     if (commandId == "UG_SMD_FLAT_PATTERN") {
-        for (const auto& f : partDoc_->features()) {
-            if (f.kind == FeatureKind::SheetMetalPart && f.ownedSheetMetal) {
-                auto fp = SheetMetalOps::generateFlatPattern(*f.ownedSheetMetal);
-                if (fp.ok()) {
-                    latestFlatPattern_ = *fp.value;
-                    auto& sh = activeSheet();
-                    sh.views.clear();
-                    DraftingView v;
-                    v.viewId = 1;
-                    v.name = "钣金 1:1 激光下料展开图";
-                    v.orientation = StandardViewOrientation::SheetMetalFlatPattern;
-                    v.sheetPositionMm = {185.0, 155.0};
-                    v.scale = 1.0;
-                    DraftingEngine::populateFlatPatternView(v, *latestFlatPattern_);
-                    sh.views.push_back(std::move(v));
-                    sh.titleBlock.drawingTitle = "钣金展开下料图 (" + partDoc_->partName() + ")";
-                    switchWorkbench(AppWorkbench::Drafting);
-                    draftingCanvas_->zoomToFitSheet();
-                    promptStatusLabel_->setText(
-                        QString("已生成平面展开图 — 下料净毛坯尺寸: %1 × %2 mm (含折弯线与角度标注，可直接导出 DXF)")
-                            .arg(latestFlatPattern_->blankWidthMm, 0, 'f', 2)
-                            .arg(latestFlatPattern_->blankHeightMm, 0, 'f', 2));
-                }
-                return;
+        auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
+        if (smf && smf->ownedSheetMetal) {
+            auto fp = SheetMetalOps::generateFlatPattern(*smf->ownedSheetMetal);
+            if (fp.ok()) {
+                latestFlatPattern_ = *fp.value;
+                auto& sh = activeSheet();
+                sh.views.clear();
+                DraftingView v;
+                v.viewId = 1;
+                v.name = "钣金 1:1 激光下料展开图";
+                v.orientation = StandardViewOrientation::SheetMetalFlatPattern;
+                v.sheetPositionMm = {185.0, 155.0};
+                v.scale = 1.0;
+                DraftingEngine::populateFlatPatternView(v, *latestFlatPattern_);
+                sh.views.push_back(std::move(v));
+                sh.titleBlock.drawingTitle = "钣金展开下料图 (" + partDoc_->partName() + ")";
+                switchWorkbench(AppWorkbench::Drafting);
+                draftingCanvas_->zoomToFitSheet();
+                promptStatusLabel_->setText(
+                    QString("已生成平面展开图 — 下料净毛坯尺寸: %1 × %2 mm (含折弯线与角度标注，可直接导出 DXF)")
+                        .arg(latestFlatPattern_->blankWidthMm, 0, 'f', 2)
+                        .arg(latestFlatPattern_->blankHeightMm, 0, 'f', 2));
             }
         }
-        return;
+        return true;
     }
 
-    // 6. Reuse Library Standard Parts & Assembly Commands
-    if (commandId == "UG_REUSE_HEX_BOLT" || commandId == "UG_REUSE_SOCKET_SCREW" ||
-        commandId == "UG_REUSE_HEX_NUT" || commandId == "UG_REUSE_BEARING" || commandId == "UG_REUSE_SPUR_GEAR") {
-        StandardPartParams sp;
-        if (commandId == "UG_REUSE_HEX_BOLT") {
-            bool ok = false;
-            sp.kind = StandardPartKind::HexBolt_GB5783;
-            sp.nominalDiaMm = QInputDialog::getDouble(this, "GB/T 5783 外六角螺栓", "螺纹公称直径 d (mm):", 10.0, 4.0, 30.0, 1, &ok);
-            if (!ok) return;
-            sp.lengthMm = QInputDialog::getDouble(this, "GB/T 5783 外六角螺栓", "杆长 L (mm):", 35.0, 10.0, 200.0, 1, &ok);
-            if (!ok) return;
-        } else if (commandId == "UG_REUSE_SOCKET_SCREW") {
-            sp.kind = StandardPartKind::SocketCapScrew_GB70;
-            sp.nominalDiaMm = 8.0; sp.lengthMm = 28.0;
-        } else if (commandId == "UG_REUSE_HEX_NUT") {
-            sp.kind = StandardPartKind::HexNut_GB6170;
-            sp.nominalDiaMm = 10.0;
-        } else if (commandId == "UG_REUSE_BEARING") {
-            sp.kind = StandardPartKind::DeepGrooveBearing_GB276;
-            sp.innerBoreMm = 20.0; sp.outerDiaMm = 47.0; sp.widthMm = 14.0;
-        } else if (commandId == "UG_REUSE_SPUR_GEAR") {
-            bool ok = false;
-            sp.kind = StandardPartKind::InvoluteSpurGear;
-            sp.gearModuleMm = QInputDialog::getDouble(this, "标准渐开线直齿圆柱齿轮", "模数 m (mm):", 2.5, 0.5, 20.0, 2, &ok);
-            if (!ok) return;
-            sp.gearTeeth = QInputDialog::getInt(this, "标准渐开线直齿圆柱齿轮", "齿数 z:", 24, 8, 120, 1, &ok);
-            if (!ok) return;
-            sp.gearFaceWidthMm = 18.0;
-            sp.gearShaftBoreMm = 16.0;
-        }
-        auto stdPart = ReuseLibrary::generateStandardPart(sp);
-        if (currentWorkbench_ == AppWorkbench::Assemblies) {
-            const double offset = static_cast<double>(assyDoc_->components().size()) * 45.0;
-            assyDoc_->addComponent(stdPart, stdPart->partName(), RigidTransform::translation({offset, 0, 0}));
-            refreshAllNavigatorsAndViewport(true);
-        } else {
-            partDoc_ = stdPart;
-            viewport3D_->setPartDocument(partDoc_.get());
-            switchWorkbench(AppWorkbench::Modeling);
-            refreshAllNavigatorsAndViewport(true);
-        }
-        return;
+    // --- 5. Assemblies & All 12 GB/ISO Reuse Library Commands ---
+    if (commandId == "UG_ASSY_ADD_COMPONENT" ||
+        commandId == "UG_ASSY_MOVE_COMPONENT" ||
+        commandId == "UG_ASSY_MATE_TOUCH" ||
+        commandId == "UG_ASSY_MATE_CONCENTRIC" ||
+        commandId == "UG_ASSY_MATE_DISTANCE") {
+        switchWorkbench(AppWorkbench::Assemblies);
+        openBlockUiForCommand(commandId, kNullTag);
+        return true;
     }
-
     if (commandId == "UG_ASSY_EXPLODE_TOGGLE") {
         switchWorkbench(AppWorkbench::Assemblies);
         const bool nextState = !assyDoc_->isExplodedViewActive();
         if (nextState) assyDoc_->autoComputeRadialAxialExplosion(1.65);
         assyDoc_->setExplodedViewActive(nextState);
         refreshAllNavigatorsAndViewport(true);
-        promptStatusLabel_->setText(nextState ? "已激活三维装配爆炸视图" : "已恢复装配收拢状态");
-        return;
+        promptStatusLabel_->setText(nextState ? "已激活三维装配爆炸视图 (含双点划拆装轨迹线)" : "已恢复装配收拢状态");
+        return true;
     }
     if (commandId == "UG_ASSY_INTERFERENCE") {
         switchWorkbench(AppWorkbench::Assemblies);
@@ -2086,174 +6131,310 @@ void MainWindow::executeCommand(const QString& commandId) {
         }
         if (hitCount == 0) report += "✓ 全部组件无实体干涉！";
         viewport3D_->setInterferenceBodies(redBodies);
-        QMessageBox::information(this, "三维干涉检查报告", report);
-        return;
+        promptStatusLabel_->setText(hitCount == 0 ? "✓ 装配干涉检查完成：0 处干涉" : QString("⚠ 检测到 %1 处组件实体干涉").arg(hitCount));
+        if (!suppressPromptsForTests_) {
+            QMessageBox::information(this, "三维干涉检查报告", report);
+        }
+        return true;
+    }
+    if (commandId == "UG_REUSE_HEX_BOLT" ||
+        commandId == "UG_REUSE_SOCKET_SCREW" ||
+        commandId == "UG_REUSE_CSINK_SCREW" ||
+        commandId == "UG_REUSE_HEX_NUT" ||
+        commandId == "UG_REUSE_FLAT_WASHER" ||
+        commandId == "UG_REUSE_SPRING_WASHER" ||
+        commandId == "UG_REUSE_CYL_PIN" ||
+        commandId == "UG_REUSE_FLAT_KEY" ||
+        commandId == "UG_REUSE_RETAINING_RING" ||
+        commandId == "UG_REUSE_BEARING" ||
+        commandId == "UG_REUSE_SPUR_GEAR" ||
+        commandId == "UG_REUSE_STRUCTURAL_BEAM") {
+        openStandardPartConfiguratorDialog(commandId);
+        return true;
     }
 
-    // 7. Tools, Expressions, Material, Analysis & PMI Commands
+    // --- 6. Tools, Engineering Analysis & 3D MBD PMI Commands ---
     if (commandId == "UG_TOOLS_EXPRESSIONS") {
+        if (currentWorkbench_ == AppWorkbench::Gateway) switchWorkbench(AppWorkbench::Modeling);
         resourceTabs_->setCurrentIndex(3);
+        if (suppressPromptsForTests_) {
+            partDoc_->expressions().setExpression("auto_expr", "100");
+            refreshAllNavigatorsAndViewport(false);
+            return true;
+        }
         bool ok = false;
         const QString name = QInputDialog::getText(this, "新建参数化表达式", "变量名 (如 length / wall_thk):", QLineEdit::Normal, "custom_len", &ok);
-        if (!ok || name.isEmpty()) return;
+        if (!ok || name.isEmpty()) return true;
         const QString form = QInputDialog::getText(this, "新建参数化表达式", "公式 (如 120 或 width / 2 + 10):", QLineEdit::Normal, "100", &ok);
-        if (!ok || form.isEmpty()) return;
+        if (!ok || form.isEmpty()) return true;
         partDoc_->expressions().setExpression(name.toStdString(), form.toStdString());
         refreshAllNavigatorsAndViewport(false);
-        return;
+        return true;
     }
     if (commandId == "UG_TOOLS_MATERIAL") {
-        QStringList items;
         const auto& mats = MaterialLibrary::builtinMaterials();
+        if (suppressPromptsForTests_) {
+            if (!mats.empty()) partDoc_->setMaterialId(mats.front().id);
+            refreshAllNavigatorsAndViewport(false);
+            return true;
+        }
+        QStringList items;
         int cur = 0;
         for (int i = 0; i < static_cast<int>(mats.size()); ++i) {
-            if (mats[i].id == partDoc_->materialId()) cur = i;
-            items << QString("%1 (ρ=%2 kg/m³)").arg(QString::fromStdString(mats[i].nameZh)).arg(mats[i].densityKgPerM3, 0, 'f', 0);
+            if (mats[static_cast<std::size_t>(i)].id == partDoc_->materialId()) cur = i;
+            items << QString("%1 (ρ=%2 kg/m³)")
+                .arg(QString::fromStdString(mats[static_cast<std::size_t>(i)].nameZh))
+                .arg(mats[static_cast<std::size_t>(i)].densityKgPerM3, 0, 'f', 0);
         }
         bool ok = false;
         const QString picked = QInputDialog::getItem(this, "指派工程材料", "选择标准金属/工程塑料材质:", items, cur, false, &ok);
         if (ok) {
             const int idx = items.indexOf(picked);
             if (idx >= 0) {
-                partDoc_->setMaterialId(mats[idx].id);
+                partDoc_->setMaterialId(mats[static_cast<std::size_t>(idx)].id);
                 refreshAllNavigatorsAndViewport(false);
             }
         }
-        return;
+        return true;
+    }
+    if (commandId == "UG_TOOLS_LAYERS") {
+        openLayerManagerDialog();
+        return true;
+    }
+    if (commandId == "UG_TOOLS_JOURNAL_RECORD") {
+        openJournalMacroDialog();
+        return true;
+    }
+    if (commandId == "UG_ANALYZE_MEASURE" ||
+        commandId == "UG_ANALYZE_MASS_PROPS" ||
+        commandId == "UG_ANALYZE_DEVIATION" ||
+        commandId == "UG_PMI_LINEAR_DIM" ||
+        commandId == "UG_PMI_GDT_FCF") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
+        openBlockUiForCommand(commandId, kNullTag);
+        return true;
     }
     if (commandId == "UG_ANALYZE_ZEBRA") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
         viewport3D_->setRenderStyle(
             viewport3D_->renderStyle() == RenderStyleMode::ZebraAnalysis
                 ? RenderStyleMode::ShadedWithEdges
                 : RenderStyleMode::ZebraAnalysis);
-        return;
+        return true;
     }
     if (commandId == "UG_ANALYZE_DRAFT") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
         if (auto* b = partDoc_->primarySolidBody()) {
             auto& mut = partDoc_->activeBodiesMut().front();
-            const auto st = AnalysisOps::computeDraftAngleMap(b->brep, mut.mesh, {0, 0, 1});
-            viewport3D_->setHeatmapLegend("拔模角分析 (ZC脱模方向)", st);
+            const auto st = AnalysisOps::computeDraftAngleMap(b->brep, mut.mesh, activeVectorDir_);
+            viewport3D_->setHeatmapLegend("拔模角分析云图 (deg)", st);
             viewport3D_->setRenderStyle(RenderStyleMode::ScalarHeatmap);
         }
-        return;
+        return true;
     }
     if (commandId == "UG_ANALYZE_THICKNESS") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
         if (auto* b = partDoc_->primarySolidBody()) {
             auto& mut = partDoc_->activeBodiesMut().front();
             const auto st = AnalysisOps::computeWallThicknessMap(b->brep, mut.mesh, 60.0);
             viewport3D_->setHeatmapLegend("射线壁厚云图分析 (mm)", st);
             viewport3D_->setRenderStyle(RenderStyleMode::ScalarHeatmap);
         }
-        return;
+        return true;
     }
     if (commandId == "UG_ANALYZE_CURVATURE") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
         if (auto* b = partDoc_->primarySolidBody()) {
             auto& mut = partDoc_->activeBodiesMut().front();
             const auto st = AnalysisOps::computeSurfaceCurvatureMap(b->brep, mut.mesh, false);
             viewport3D_->setHeatmapLegend("平均曲率 H 云图 (1/mm)", st);
             viewport3D_->setRenderStyle(RenderStyleMode::ScalarHeatmap);
+            if (!viewport3D_->currentSelection().empty() &&
+                viewport3D_->currentSelection().front().kind == SubshapeKind::Edge) {
+                const int eIdx = b->brep.resolveEdgeRef(viewport3D_->currentSelection().front());
+                if (eIdx >= 1) {
+                    viewport3D_->setCurvatureComb(AnalysisOps::computeEdgeCurvatureComb(b->brep, eIdx, 64, 200.0));
+                }
+            } else if (b->brep.edgeCount() >= 1) {
+                viewport3D_->setCurvatureComb(AnalysisOps::computeEdgeCurvatureComb(b->brep, 1, 48, 160.0));
+            }
         }
-        return;
-    }
-    if (commandId == "UG_ANALYZE_MEASURE") {
-        if (const auto* b = partDoc_->primarySolidBody()) {
-            const auto mp = AnalysisOps::computeMassProperties(b->brep, partDoc_->material());
-            const auto bb = b->brep.boundingBox();
-            QMessageBox::information(
-                this,
-                "精确几何与质量测量 (BRepGProp)",
-                QString("零件: %1\n材料: %2 (密度 %3 kg/m³)\n\n"
-                        "包络盒尺寸: %4 × %5 × %6 mm\n"
-                        "精确体积: %7 mm³ (%8 cm³)\n"
-                        "精确表面积: %9 mm²\n"
-                        "总质量: %10 kg\n"
-                        "重心坐标: (%11, %12, %13) mm")
-                    .arg(QString::fromStdString(partDoc_->partName()))
-                    .arg(QString::fromStdString(partDoc_->material().nameZh))
-                    .arg(partDoc_->material().densityKgPerM3, 0, 'f', 0)
-                    .arg(bb.size().x, 0, 'f', 2).arg(bb.size().y, 0, 'f', 2).arg(bb.size().z, 0, 'f', 2)
-                    .arg(mp.volumeMm3, 0, 'f', 2).arg(mp.volumeMm3 / 1000.0, 0, 'f', 3)
-                    .arg(mp.surfaceAreaMm2, 0, 'f', 2)
-                    .arg(mp.massKg, 0, 'f', 4)
-                    .arg(mp.centerOfGravity.x, 0, 'f', 2)
-                    .arg(mp.centerOfGravity.y, 0, 'f', 2)
-                    .arg(mp.centerOfGravity.z, 0, 'f', 2));
-        }
-        return;
-    }
-    if (commandId == "UG_PMI_GDT_FCF") {
-        if (const auto* b = partDoc_->primarySolidBody()) {
-            const auto bb = b->brep.boundingBox();
-            PmiAnnotation3D pmi;
-            pmi.id = partDoc_->allocateTag();
-            pmi.kind = PmiAnnotationKind::FeatureControlFrame3D;
-            pmi.attachPointA = {bb.center().x, bb.center().y, bb.maxPt.z};
-            pmi.textLeaderPos = {bb.maxPt.x + 22.0, bb.center().y, bb.maxPt.z + 25.0};
-            pmi.fcf.characteristic = GdtCharacteristic::Position;
-            pmi.fcf.diameterZone = true;
-            pmi.fcf.toleranceValueMm = 0.02;
-            pmi.fcf.primaryDatum = "A";
-            pmi.fcf.secondaryDatum = "B";
-            pmi.primaryText = pmi.fcf.formattedSummary();
-            partDoc_->pmiAnnotations().push_back(pmi);
-            viewport3D_->update();
-        }
-        return;
+        return true;
     }
 
-    // 8. Interactive 2D Drafting Commands
+    // --- 7. View & Section Display Style Commands ---
+    if (commandId == "UG_VIEW_FIT") {
+        if (currentWorkbench_ == AppWorkbench::Drafting) draftingCanvas_->zoomToFitSheet();
+        else viewport3D_->fitViewToScene();
+        return true;
+    }
+    if (commandId == "UG_VIEW_SNAP_ORTHO") {
+        if (viewport3D_) viewport3D_->snapToClosestOrthographicView();
+        promptStatusLabel_->setText("相机已对齐至最近标准正交平面视图 (F8)");
+        return true;
+    }
+    if (commandId == "UG_VIEW_SECTION_TOGGLE") {
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
+            switchWorkbench(AppWorkbench::Modeling);
+        }
+        openBlockUiForCommand("UG_VIEW_SECTION_TOGGLE", kNullTag);
+        return true;
+    }
+    if (commandId == "UG_VIEW_SHADED_EDGES") {
+        if (viewport3D_) viewport3D_->setRenderStyle(RenderStyleMode::ShadedWithEdges);
+        return true;
+    }
+    if (commandId == "UG_VIEW_WIREFRAME") {
+        if (viewport3D_) viewport3D_->setRenderStyle(RenderStyleMode::Wireframe);
+        return true;
+    }
+    if (commandId == "UG_VIEW_XRAY") {
+        if (viewport3D_) viewport3D_->setRenderStyle(RenderStyleMode::TranslucentXRay);
+        return true;
+    }
+
+    // --- 8. 2D Engineering Drafting Commands ---
+    if (commandId == "UG_DRAFT_NEW_SHEET") {
+        switchWorkbench(AppWorkbench::Drafting);
+        DrawingSheet newSh;
+        newSh.sheetId = static_cast<SafeTag>(drawingSheets_.size() + 1);
+        newSh.size = DrawingSheetSize::A3_Landscape;
+        newSh.standard = DrawingStandard::GB_T;
+        newSh.sheetName = QString("图纸页 %1 (GB A3)").arg(newSh.sheetId).toStdString();
+        newSh.titleBlock.drawingTitle = partDoc_->partName();
+        newSh.titleBlock.materialText = partDoc_->material().nameZh;
+        bool autoViews = true;
+
+        if (!suppressPromptsForTests_) {
+            QDialog dlg(this);
+            dlg.setWindowTitle("新建国标 / ISO 工程图纸页 (GB/T 14689)");
+            auto* form = new QFormLayout(&dlg);
+            auto* sizeCb = new QComboBox(&dlg);
+            sizeCb->addItems({
+                "A4 横装 (297 × 210 mm)",
+                "A4 竖装 (210 × 297 mm)",
+                "A3 横装 (420 × 297 mm)",
+                "A2 横装 (594 × 420 mm)",
+                "A1 横装 (841 × 594 mm)",
+                "A0 横装 (1189 × 841 mm)"});
+            sizeCb->setCurrentIndex(2);
+            auto* stdCb = new QComboBox(&dlg);
+            stdCb->addItems({"GB/T 中国机械制图标准 (第一角)", "ISO 国际标准 (第一角)", "ASME 第三角投影"});
+            auto* titleEd = new QLineEdit(QString::fromStdString(newSh.titleBlock.drawingTitle), &dlg);
+            auto* numEd = new QLineEdit(QString("UGNX-GB-0%1").arg(newSh.sheetId), &dlg);
+            auto* autoChk = new QCheckBox("创建后一键投影标准三视图与剖视图", &dlg);
+            autoChk->setChecked(true);
+            form->addRow("标准图幅规格:", sizeCb);
+            form->addRow("制图投影标准:", stdCb);
+            form->addRow("标题栏图样名称:", titleEd);
+            form->addRow("图样代号:", numEd);
+            form->addRow("", autoChk);
+            auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+            connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            form->addRow(bb);
+            if (dlg.exec() != QDialog::Accepted) return true;
+
+            newSh.size = static_cast<DrawingSheetSize>(sizeCb->currentIndex());
+            newSh.standard = static_cast<DrawingStandard>(stdCb->currentIndex());
+            newSh.titleBlock.drawingTitle = titleEd->text().toStdString();
+            newSh.titleBlock.drawingNumber = numEd->text().toStdString();
+            newSh.sheetName = QString("图纸页 %1 (%2)").arg(newSh.sheetId).arg(sizeCb->currentText().left(2)).toStdString();
+            autoViews = autoChk->isChecked();
+        }
+
+        if (autoViews) {
+            DraftingEngine::createStandardThreeViewsAndIso(newSh, *partDoc_, 0.75, true);
+        }
+        drawingSheets_.push_back(std::move(newSh));
+        activeSheetIndex_ = static_cast<int>(drawingSheets_.size()) - 1;
+        draftingCanvas_->setSheet(&activeSheet());
+        refreshAllNavigatorsAndViewport(false);
+        draftingCanvas_->zoomToFitSheet();
+        return true;
+    }
     if (commandId == "UG_DRAFT_AUTO_3VIEW") {
         switchWorkbench(AppWorkbench::Drafting);
         DraftingEngine::createStandardThreeViewsAndIso(activeSheet(), *partDoc_, 1.0, true);
         draftingCanvas_->zoomToFitSheet();
         draftingCanvas_->update();
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_BASE_VIEW") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setPendingBaseOrientation(StandardViewOrientation::Front, 1.0);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::PlaceBaseView);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_PROJ_VIEW") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::PlaceProjectedView);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_SECTION_VIEW") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::PlaceSectionViewAA);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_DETAIL_VIEW") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::PlaceDetailView);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_SMART_DIM") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddSmartDimension);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_DIAMETER_DIM") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddDiameterDimension);
-        return;
+        return true;
+    }
+    if (commandId == "UG_DRAFT_RADIUS_DIM") {
+        switchWorkbench(AppWorkbench::Drafting);
+        draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddRadiusDimension);
+        return true;
     }
     if (commandId == "UG_DRAFT_GDT") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddGdtFrame);
-        return;
+        return true;
     }
     if (commandId == "UG_DRAFT_ROUGHNESS") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddSurfaceRoughness);
-        return;
+        return true;
+    }
+    if (commandId == "UG_DRAFT_LEADER_NOTE") {
+        switchWorkbench(AppWorkbench::Drafting);
+        draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddLeaderNote);
+        return true;
     }
     if (commandId == "UG_DRAFT_BALLOON") {
         switchWorkbench(AppWorkbench::Drafting);
         draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddBalloon);
-        return;
+        return true;
+    }
+    if (commandId == "UG_DRAFT_CENTERLINE_SYM") {
+        switchWorkbench(AppWorkbench::Drafting);
+        draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddSymmetryCenterline);
+        return true;
+    }
+    if (commandId == "UG_DRAFT_CENTERLINE_BOLT") {
+        switchWorkbench(AppWorkbench::Drafting);
+        draftingCanvas_->setInteractiveMode(DraftingInteractiveMode::AddBoltCircleCenterline);
+        return true;
     }
     if (commandId == "UG_DRAFT_BOM_UPDATE") {
         switchWorkbench(AppWorkbench::Drafting);
@@ -2263,19 +6444,10 @@ void MainWindow::executeCommand(const QString& commandId) {
             DraftingEngine::updateSheetFromPart(activeSheet(), *partDoc_);
         }
         draftingCanvas_->update();
-        return;
-    }
-    if (commandId == "UG_VIEW_FIT") {
-        if (currentWorkbench_ == AppWorkbench::Drafting) draftingCanvas_->zoomToFitSheet();
-        else viewport3D_->fitViewToScene();
-        return;
+        return true;
     }
 
-    // 9. Industrial Showcases
-    if (commandId == "UG_DEMO_GEARBOX") { buildParametricGearboxHousingShowcase(); return; }
-    if (commandId == "UG_DEMO_SHEETMETAL") { buildSheetMetalEnclosureShowcase(); return; }
-    if (commandId == "UG_DEMO_ASSEMBLY") { buildAssemblyWithStandardFastenersShowcase(); return; }
-    if (commandId == "UG_DEMO_DRAWING") { buildNationalStandardDrawingShowcase(); return; }
+    return false;
 }
 
 // ============================================================================
@@ -2285,7 +6457,6 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     partDoc_->resetNewPart("gearbox_housing_v2", true);
     partDoc_->setMaterialId("al_6061");
 
-    // Parametric Expressions (Ctrl+E)
     partDoc_->expressions().setExpression("base_len", "130", ExpressionUnit::LengthMm, "底座总长");
     partDoc_->expressions().setExpression("base_wid", "90", ExpressionUnit::LengthMm, "底座总宽");
     partDoc_->expressions().setExpression("flange_thk", "12", ExpressionUnit::LengthMm, "安装底板厚度");
@@ -2295,7 +6466,6 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     partDoc_->expressions().setExpression("bolt_offset_x", "base_len / 2 - 14", ExpressionUnit::LengthMm, "螺栓孔X向边距");
     partDoc_->expressions().setExpression("bolt_offset_y", "base_wid / 2 - 14", ExpressionUnit::LengthMm, "螺栓孔Y向边距");
 
-    // Step 1: Base Flange Sketch with Rounded / Rectangular profile
     FeatureRecord skBase;
     skBase.tag = partDoc_->allocateTag();
     skBase.kind = FeatureKind::Sketch;
@@ -2310,7 +6480,6 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     }
     const SafeTag skBaseTag = partDoc_->addFeature(std::move(skBase), false);
 
-    // Step 2: Extrude Base Flange
     FeatureRecord extBase;
     extBase.kind = FeatureKind::Extrude;
     extBase.name = "拉伸 (2) - 底板基体";
@@ -2318,21 +6487,18 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     extBase.paramsJson = json{{"sketchTag", skBaseTag}, {"endDistanceMm", "flange_thk"}, {"booleanMode", 0}}.dump();
     partDoc_->addFeature(std::move(extBase), false);
 
-    // Step 3: Extrude Central Bearing Tower Cylinder (Unite)
     FeatureRecord cylBoss;
     cylBoss.kind = FeatureKind::Cylinder;
     cylBoss.name = "圆柱 (3) - 主轴承座凸台";
     cylBoss.paramsJson = json{{"diameter", "boss_dia"}, {"height", "boss_height"}, {"booleanMode", 1}}.dump();
     partDoc_->addFeature(std::move(cylBoss), false);
 
-    // Step 4: Side Mounting Ear Boss
     FeatureRecord sideBlock;
     sideBlock.kind = FeatureKind::Block;
     sideBlock.name = "长方体 (4) - 侧向油道凸台";
     sideBlock.paramsJson = json{{"corner", {-48.0, -18.0, 12.0}}, {"dx", 96.0}, {"dy", 36.0}, {"dz", 22.0}, {"booleanMode", 1}}.dump();
     partDoc_->addFeature(std::move(sideBlock), false);
 
-    // Step 5: Main Center Counterbore Bearing Hole
     FeatureRecord centerHole;
     centerHole.kind = FeatureKind::Hole;
     centerHole.name = "沉头孔 (5) - Φ36H7 轴承室";
@@ -2348,7 +6514,6 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     }.dump();
     partDoc_->addFeature(std::move(centerHole), false);
 
-    // Step 6: 4x Corner Counterbore Mounting Holes
     FeatureRecord mountHoles;
     mountHoles.kind = FeatureKind::Hole;
     mountHoles.name = "孔系 (6) - 4×Φ9 底座安装孔";
@@ -2366,7 +6531,6 @@ void MainWindow::buildParametricGearboxHousingShowcase() {
     }.dump();
     partDoc_->addFeature(std::move(mountHoles), true);
 
-    // Add 3D PMI GD&T Annotation on top bearing bore
     PmiAnnotation3D pmi;
     pmi.id = partDoc_->allocateTag();
     pmi.kind = PmiAnnotationKind::FeatureControlFrame3D;
@@ -2394,13 +6558,11 @@ void MainWindow::buildSheetMetalEnclosureShowcase() {
     sm->prefs.neutralKFactor = 0.44;
     sm->baseTabPolygonUV = {{-75, -50}, {75, -50}, {75, 50}, {-75, 50}};
 
-    // 4-sided enclosure walls with folded safety Hems & mounting tabs!
     sm->flanges.push_back({"front_wall", 0, {-75, -50}, {75, -50}, 32.0, 90.0, 1.0, FlangeInsetMode::MaterialInside, true, 6.0, false, 0.0});
     sm->flanges.push_back({"right_wall", 1, {75, -50}, {75, 50}, 32.0, 90.0, 0.82, FlangeInsetMode::MaterialInside, false, 0.0, false, 0.0});
     sm->flanges.push_back({"back_wall", 2, {75, 50}, {-75, 50}, 32.0, 90.0, 1.0, FlangeInsetMode::MaterialInside, true, 6.0, false, 0.0});
     sm->flanges.push_back({"left_ear", 3, {-75, 50}, {-75, -50}, 24.0, -90.0, 0.70, FlangeInsetMode::MaterialInside, false, 0.0, false, 0.0});
 
-    // Ventilation cutouts & mounting holes on base tab
     sm->cutouts.push_back({{0.0, 0.0}, true, 24.0, 24.0});
     sm->cutouts.push_back({{-45.0, -25.0}, false, 26.0, 8.0});
     sm->cutouts.push_back({{-45.0, 0.0}, false, 26.0, 8.0});
@@ -2421,20 +6583,18 @@ void MainWindow::buildAssemblyWithStandardFastenersShowcase() {
     buildParametricGearboxHousingShowcase();
     assyDoc_ = std::make_unique<AssemblyDocument>("gearbox_drive_assembly");
 
-    // Component 1: Housing Base (Fixed)
     auto housingCopy = std::make_shared<PartDocument>();
     housingCopy->deserializeFromJsonString(partDoc_->serializeToJsonString(), nullptr);
     const SafeTag housingTag = assyDoc_->addComponent(housingCopy, "101_减速器箱体底座", RigidTransform::identity());
     if (auto* c = assyDoc_->findComponent(housingTag)) c->fixed = true;
 
-    // Component 2: Standard Deep-Groove Ball Bearing 6204 (OD=47, ID=20, B=14) seated in Φ47 counterbore!
     StandardPartParams brgP;
     brgP.kind = StandardPartKind::DeepGrooveBearing_GB276;
+    brgP.standardCode = "6204";
     brgP.innerBoreMm = 20.0; brgP.outerDiaMm = 47.0; brgP.widthMm = 14.0;
     auto bearingPart = ReuseLibrary::generateStandardPart(brgP);
     assyDoc_->addComponent(bearingPart, "201_GB276_深沟球轴承_6204", RigidTransform::translation({0.0, 0.0, 34.0}));
 
-    // Component 3: Precision Involute Spur Gear (m=2.5, z=26, bore=20) mounted above bearing!
     StandardPartParams gearP;
     gearP.kind = StandardPartKind::InvoluteSpurGear;
     gearP.gearModuleMm = 2.5; gearP.gearTeeth = 26; gearP.gearFaceWidthMm = 16.0; gearP.gearShaftBoreMm = 20.0;
@@ -2442,9 +6602,9 @@ void MainWindow::buildAssemblyWithStandardFastenersShowcase() {
     gearPart->setMaterialId("steel_40cr");
     assyDoc_->addComponent(gearPart, "301_渐开线圆柱齿轮_m2.5_z26", RigidTransform::translation({0.0, 0.0, 50.0}));
 
-    // Components 4..7: 4x GB/T 5783 M8x25 Hex Bolts in the 4 corner mounting holes!
     StandardPartParams boltP;
     boltP.kind = StandardPartKind::HexBolt_GB5783;
+    boltP.standardCode = "M8";
     boltP.nominalDiaMm = 8.0; boltP.lengthMm = 22.0;
     auto boltPart = ReuseLibrary::generateStandardPart(boltP);
     boltPart->setMaterialId("brass_h62");
@@ -2452,14 +6612,16 @@ void MainWindow::buildAssemblyWithStandardFastenersShowcase() {
         {51.0, 31.0, 12.0}, {-51.0, 31.0, 12.0}, {-51.0, -31.0, 12.0}, {51.0, -31.0, 12.0}
     };
     for (int i = 0; i < 4; ++i) {
-        assyDoc_->addComponent(boltPart, QString("40%1_GB5783_外六角螺栓_M8x22").arg(i + 1).toStdString(), RigidTransform::translation(boltLocs[i]));
+        assyDoc_->addComponent(
+            boltPart,
+            QString("40%1_GB5783_外六角螺栓_M8x22").arg(i + 1).toStdString(),
+            RigidTransform::translation(boltLocs[static_cast<std::size_t>(i)]));
     }
 
-    // Record representative Concentric & Touch Mates in Constraint Navigator
-    AssemblyMate m1; m1.kind = AssemblyMateKind::Concentric; m1.name = "同心配合 (轴承 ↔ 轴承室 Φ47)";
+    AssemblyMate m1; m1.mateTag = 1; m1.kind = AssemblyMateKind::Concentric; m1.name = "同心配合 (轴承 ↔ 轴承室 Φ47)";
     m1.compATag = housingTag; m1.satisfied = true;
     assyDoc_->matesMut().push_back(m1);
-    AssemblyMate m2; m2.kind = AssemblyMateKind::Touch; m2.name = "接触贴合 (齿轮端面 ↔ 轴承内圈)";
+    AssemblyMate m2; m2.mateTag = 2; m2.kind = AssemblyMateKind::Touch; m2.name = "接触贴合 (齿轮端面 ↔ 轴承内圈)";
     m2.compATag = housingTag; m2.satisfied = true;
     assyDoc_->matesMut().push_back(m2);
 
@@ -2479,15 +6641,20 @@ void MainWindow::buildNationalStandardDrawingShowcase() {
     sh.titleBlock.drawingNumber = "UGNX-GB-2026-01";
     DraftingEngine::createStandardThreeViewsAndIso(sh, *partDoc_, 0.68, true);
 
-    // Reposition views cleanly across A3 landscape sheet (420 x 297 mm) avoiding right-bottom Title Block & BOM
+    SafeTag topViewId = kNullTag;
     for (auto& v : sh.views) {
         if (v.orientation == StandardViewOrientation::Front) v.sheetPositionMm = {105.0, 205.0};
-        else if (v.orientation == StandardViewOrientation::Top) v.sheetPositionMm = {105.0, 95.0};
+        else if (v.orientation == StandardViewOrientation::Top) { v.sheetPositionMm = {105.0, 95.0}; topViewId = v.viewId; }
         else if (v.orientation == StandardViewOrientation::SectionAA || v.orientation == StandardViewOrientation::Left) v.sheetPositionMm = {225.0, 205.0};
         else if (v.orientation == StandardViewOrientation::Isometric) v.sheetPositionMm = {338.0, 218.0};
     }
+    for (auto& v : sh.views) {
+        if (v.orientation == StandardViewOrientation::SectionAA) {
+            if (topViewId != kNullTag) v.parentViewId = topViewId;
+            v.sectionCutLineSheetMm = {{53.0, 95.0}, {157.0, 95.0}};
+        }
+    }
 
-    // Populate BOM rows for the housing assembly schedule cleanly
     sh.bomRows = {
         {1, "UG-101", "减速器轴承座壳体", "6061-T6 铝合金", 1, 0.60, 0.60},
         {2, "GB276-6204", "深沟球轴承 6204", "GCr15 轴承钢", 1, 0.11, 0.11},
@@ -2495,7 +6662,6 @@ void MainWindow::buildNationalStandardDrawingShowcase() {
         {4, "GB5783-M8", "外六角螺栓 M8×22", "H62 黄铜", 4, 0.02, 0.08},
     };
 
-    // Populate representative National Standard Dimensions, Fits, GD&T & Roughness on Front View
     if (!sh.views.empty()) {
         const auto& fv = sh.views.front();
         const SafeTag vFront = fv.viewId;
@@ -2504,9 +6670,9 @@ void MainWindow::buildNationalStandardDrawingShowcase() {
 
         DraftingDimension2D dLen;
         dLen.id = 1; dLen.ownerViewId = vFront; dLen.kind = Dimension2DKind::Horizontal;
-        dLen.p1SheetMm = {fv.sheetPositionMm.x - halfLenPaper, fv.sheetPositionMm.y - 18.0};
-        dLen.p2SheetMm = {fv.sheetPositionMm.x + halfLenPaper, fv.sheetPositionMm.y - 18.0};
-        dLen.textSheetMm = {fv.sheetPositionMm.x, fv.sheetPositionMm.y - 29.0};
+        dLen.p1SheetMm = {fv.sheetPositionMm.x - halfLenPaper, fv.sheetPositionMm.y - 24.0};
+        dLen.p2SheetMm = {fv.sheetPositionMm.x + halfLenPaper, fv.sheetPositionMm.y - 24.0};
+        dLen.textSheetMm = {fv.sheetPositionMm.x, fv.sheetPositionMm.y - 38.0};
         dLen.modelValue = 130.0; dLen.upperTol = "+0.05"; dLen.lowerTol = "-0.05";
 
         DraftingDimension2D dBore;

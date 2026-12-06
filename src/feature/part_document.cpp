@@ -7,9 +7,20 @@
 #include "ugnx/kernel/tessellator.h"
 #include "ugnx/sketch/sketch_solver.h"
 
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Vertex.hxx>
+#include <gp_Pnt.hxx>
+
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <fstream>
+#include <map>
+#include <numbers>
 #include <nlohmann/json.hpp>
+#include <sstream>
 
 namespace ugnx {
 
@@ -59,6 +70,12 @@ json topoRefToJson(const TopoRef& r) {
         {"direction", vec3ToJson(r.direction)},
         {"characteristicSize", r.characteristicSize},
         {"radius", r.radius},
+        {"sceneBodyTag", r.sceneBodyTag},
+        {"componentInstanceTag", r.componentInstanceTag},
+        {"hasExactPickPoint", r.hasExactPickPoint},
+        {"exactPickPoint", vec3ToJson(r.exactPickPoint)},
+        {"normalizedBBoxUVW", vec3ToJson(r.normalizedBBoxUVW)},
+        {"adjacentCount", r.adjacentCount},
     };
 }
 
@@ -74,7 +91,59 @@ TopoRef jsonToTopoRef(const json& j) {
     r.direction = jsonToVec3(j.value("direction", json::array()), {0.0, 0.0, 1.0});
     r.characteristicSize = j.value("characteristicSize", 0.0);
     r.radius = j.value("radius", 0.0);
+    r.sceneBodyTag = j.value("sceneBodyTag", kNullTag);
+    r.componentInstanceTag = j.value("componentInstanceTag", kNullTag);
+    r.hasExactPickPoint = j.value("hasExactPickPoint", false);
+    r.exactPickPoint = jsonToVec3(j.value("exactPickPoint", json::array()));
+    r.normalizedBBoxUVW = jsonToVec3(j.value("normalizedBBoxUVW", json::array()), {0.5, 0.5, 0.5});
+    r.adjacentCount = j.value("adjacentCount", 0);
     return r;
+}
+
+CoordinateSystem buildOrthonormalCsys(const Vec3& origin, const Vec3& zRaw, const Vec3& xHintRaw = {1.0, 0.0, 0.0}) {
+    CoordinateSystem cs;
+    cs.origin = origin;
+    cs.zAxis = (zRaw.lengthSq() > 1e-14) ? zRaw.normalized() : Vec3{0.0, 0.0, 1.0};
+    Vec3 xProj = xHintRaw - cs.zAxis * xHintRaw.dot(cs.zAxis);
+    if (xProj.lengthSq() < 1e-12) {
+        const Vec3 alt = (std::abs(cs.zAxis.z) < 0.9) ? Vec3{0.0, 0.0, 1.0} : Vec3{1.0, 0.0, 0.0};
+        xProj = alt - cs.zAxis * alt.dot(cs.zAxis);
+    }
+    cs.xAxis = xProj.normalized();
+    cs.yAxis = cs.zAxis.cross(cs.xAxis).normalized();
+    return cs;
+}
+
+Vec3 rotateVecAroundAxis(const Vec3& v, const Vec3& unitAxis, double angleRad) {
+    const double c = std::cos(angleRad);
+    const double s = std::sin(angleRad);
+    return v * c + unitAxis.cross(v) * s + unitAxis * (unitAxis.dot(v) * (1.0 - c));
+}
+
+std::string toLowerAscii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+BooleanMode parseBooleanMode(const json& pj, BooleanMode defaultMode) {
+    if (!pj.is_object()) return defaultMode;
+    for (const char* key : {"mode", "booleanMode"}) {
+        if (!pj.contains(key)) continue;
+        const auto& v = pj[key];
+        if (v.is_number_integer()) {
+            const int iv = v.get<int>();
+            if (iv >= 0 && iv <= 3) return static_cast<BooleanMode>(iv);
+        } else if (v.is_string()) {
+            const std::string sv = toLowerAscii(v.get<std::string>());
+            if (sv == "none" || sv == "0" || sv == "create" || sv == "new") return BooleanMode::None;
+            if (sv == "unite" || sv == "fuse" || sv == "union" || sv == "add" || sv == "1") return BooleanMode::Unite;
+            if (sv == "subtract" || sv == "cut" || sv == "2") return BooleanMode::Subtract;
+            if (sv == "intersect" || sv == "common" || sv == "3") return BooleanMode::Intersect;
+        }
+    }
+    return defaultMode;
 }
 
 json sketchToJson(const Sketch& sk) {
@@ -483,18 +552,135 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
     std::map<SafeTag, BrepBody> sketchBuiltProfiles;
     ErrorCode firstFailure = ErrorCode::Ok;
 
-    auto findTargetSolidIndex = [&](SafeTag preferredTag = kNullTag) -> int {
-        if (preferredTag != kNullTag) {
-            for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
-                if (activeBodies_[i].bodyTag == preferredTag || activeBodies_[i].ownerFeatureTag == preferredTag) {
-                    return i;
-                }
+    auto findBodyIndexByTag = [&](SafeTag tag) -> int {
+        if (tag == kNullTag) return -1;
+        for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
+            if (activeBodies_[i].bodyTag == tag || activeBodies_[i].ownerFeatureTag == tag) {
+                return i;
             }
         }
+        return -1;
+    };
+
+    auto findTargetSolidIndex = [&](SafeTag preferredTag = kNullTag) -> int {
+        const int byTag = findBodyIndexByTag(preferredTag);
+        if (byTag >= 0) return byTag;
         for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
-            if (!activeBodies_[i].isSheet && !activeBodies_[i].isCurve) return i;
+            if (!activeBodies_[i].isSheet && !activeBodies_[i].isCurve && !activeBodies_[i].brep.isNull()) {
+                return i;
+            }
         }
         return activeBodies_.empty() ? -1 : 0;
+    };
+
+    auto resolveTargetBodyIndex = [&](const json& pj, const FeatureRecord& rec, bool preferSheet = false) -> int {
+        if (pj.is_object() && pj.contains("targetBodyTag")) {
+            const int idx = findBodyIndexByTag(pj.value("targetBodyTag", kNullTag));
+            if (idx >= 0) return idx;
+        }
+        for (const TopoRef& ref : rec.topoRefs) {
+            if (ref.sceneBodyTag != kNullTag) {
+                const int idx = findBodyIndexByTag(ref.sceneBodyTag);
+                if (idx >= 0) return idx;
+            }
+            if (ref.bodyFeatureTag != kNullTag) {
+                const int idx = findBodyIndexByTag(ref.bodyFeatureTag);
+                if (idx >= 0) return idx;
+            }
+        }
+        if (preferSheet) {
+            for (int i = static_cast<int>(activeBodies_.size()) - 1; i >= 0; --i) {
+                if (activeBodies_[i].isSheet && !activeBodies_[i].brep.isNull()) return i;
+            }
+            return activeBodies_.empty() ? -1 : static_cast<int>(activeBodies_.size()) - 1;
+        }
+        return findTargetSolidIndex(kNullTag);
+    };
+
+    auto findDatumByTag = [&](SafeTag tag) -> const DatumObject* {
+        if (tag == kNullTag) return nullptr;
+        for (const auto& d : activeDatums_) {
+            if (d.featureTag == tag) return &d;
+        }
+        return nullptr;
+    };
+
+    auto resolveBodyForRef = [&](const TopoRef& ref) -> const BrepBody* {
+        int idx = findBodyIndexByTag(ref.sceneBodyTag);
+        if (idx < 0) idx = findBodyIndexByTag(ref.bodyFeatureTag);
+        if (idx < 0) idx = findTargetSolidIndex(kNullTag);
+        if (idx >= 0 && idx < static_cast<int>(activeBodies_.size()) && !activeBodies_[idx].brep.isNull()) {
+            return &activeBodies_[idx].brep;
+        }
+        return nullptr;
+    };
+
+    auto extractSubshapeAsBody = [&](const TopoRef& ref) -> BrepBody {
+        const BrepBody* b = resolveBodyForRef(ref);
+        if (!b) {
+            if (ref.kind == SubshapeKind::Vertex && ref.hasExactPickPoint) {
+                return BrepBody(BRepBuilderAPI_MakeVertex(
+                    gp_Pnt(ref.exactPickPoint.x, ref.exactPickPoint.y, ref.exactPickPoint.z)).Vertex());
+            }
+            return {};
+        }
+        switch (ref.kind) {
+            case SubshapeKind::Face: {
+                const int fIdx = b->resolveFaceRef(ref);
+                if (fIdx >= 1 && fIdx <= b->faceCount()) return BrepBody(b->faceAt(fIdx));
+                break;
+            }
+            case SubshapeKind::Edge: {
+                const int eIdx = b->resolveEdgeRef(ref);
+                if (eIdx >= 1 && eIdx <= b->edgeCount()) return BrepBody(b->edgeAt(eIdx));
+                break;
+            }
+            case SubshapeKind::Vertex: {
+                if (ref.hasExactPickPoint) {
+                    return BrepBody(BRepBuilderAPI_MakeVertex(
+                        gp_Pnt(ref.exactPickPoint.x, ref.exactPickPoint.y, ref.exactPickPoint.z)).Vertex());
+                }
+                const int vIdx = b->resolveVertexRef(ref);
+                if (vIdx >= 1 && vIdx <= b->vertexCount()) return BrepBody(b->vertexAt(vIdx));
+                break;
+            }
+            case SubshapeKind::Solid:
+            case SubshapeKind::Shell:
+                return *b;
+        }
+        return {};
+    };
+
+    auto extractPointFromRef = [&](const TopoRef& ref, Vec3& outPt) -> bool {
+        if (ref.hasExactPickPoint) {
+            outPt = ref.exactPickPoint;
+            return true;
+        }
+        const BrepBody* b = resolveBodyForRef(ref);
+        if (!b) return false;
+        if (ref.kind == SubshapeKind::Vertex) {
+            const int vIdx = b->resolveVertexRef(ref);
+            if (vIdx >= 1 && vIdx <= b->vertexCount()) {
+                outPt = b->vertexPoint(vIdx);
+                return true;
+            }
+        } else if (ref.kind == SubshapeKind::Edge) {
+            const int eIdx = b->resolveEdgeRef(ref);
+            if (eIdx >= 1 && eIdx <= b->edgeCount()) {
+                const auto ei = b->inspectEdge(eIdx);
+                outPt = (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse)
+                            ? ei.centerPt
+                            : ei.midPt;
+                return true;
+            }
+        } else if (ref.kind == SubshapeKind::Face) {
+            const int fIdx = b->resolveFaceRef(ref);
+            if (fIdx >= 1 && fIdx <= b->faceCount()) {
+                outPt = b->inspectFace(fIdx).centroid;
+                return true;
+            }
+        }
+        return false;
     };
 
     auto pushNewSceneBody = [&](FeatureRecord& rec, BrepBody body, bool isSheet = false, bool isCurve = false) {
@@ -502,7 +688,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         obj.bodyTag = rec.tag;
         obj.ownerFeatureTag = rec.tag;
         obj.name = rec.name;
-        obj.isSheet = isSheet || body.isSheetBody();
+        obj.isSheet = isSheet || (!isCurve && body.isSheetBody());
         obj.isCurve = isCurve;
         obj.brep = std::move(body);
         activeBodies_.push_back(std::move(obj));
@@ -511,8 +697,23 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
 
     auto replaceTargetBody = [&](int idx, FeatureRecord& rec, BrepBody newBody) {
         activeBodies_[idx].brep = std::move(newBody);
-        activeBodies_[idx].isSheet = activeBodies_[idx].brep.isSheetBody();
+        activeBodies_[idx].isSheet = !activeBodies_[idx].isCurve && activeBodies_[idx].brep.isSheetBody();
         rec.producedBodyTags = {activeBodies_[idx].bodyTag};
+    };
+
+    auto commitSolidWithBooleanMode = [&](FeatureRecord& rec, const json& pj, BrepBody createdBody) -> Result<bool> {
+        const BooleanMode boolMode = parseBooleanMode(pj, BooleanMode::None);
+        const int tgt = resolveTargetBodyIndex(pj, rec, false);
+        if (boolMode != BooleanMode::None && tgt >= 0) {
+            auto bRes = ModelingOps::booleanOp(activeBodies_[tgt].brep, createdBody, boolMode);
+            if (!bRes.ok()) {
+                return Result<bool>::failure(bRes.code, bRes.message);
+            }
+            replaceTargetBody(tgt, rec, std::move(*bRes.value));
+            return Result<bool>::success(true);
+        }
+        pushNewSceneBody(rec, std::move(createdBody));
+        return Result<bool>::success(true);
     };
 
     for (int step = 0; step < static_cast<int>(features_.size()); ++step) {
@@ -555,17 +756,253 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         };
 
         switch (rec.kind) {
-        case FeatureKind::DatumCsys:
-        case FeatureKind::DatumPlane:
+        case FeatureKind::DatumCsys: {
+            DatumObject d;
+            d.featureTag = rec.tag;
+            d.kind = rec.kind;
+            d.name = rec.name;
+            d.csys = pj.contains("csys") ? jsonToCsys(pj["csys"]) : jsonToCsys(pj);
+            if (pj.contains("displayHalfSizeMm")) {
+                d.displayHalfSizeMm = evalParamExpr(pj, "displayHalfSizeMm", expressions_, 40.0);
+            }
+            activeDatums_.push_back(d);
+            rec.upToDate = true;
+            break;
+        }
+
+        case FeatureKind::DatumPlane: {
+            DatumObject d;
+            d.featureTag = rec.tag;
+            d.kind = rec.kind;
+            d.name = rec.name;
+            d.csys = pj.contains("csys") ? jsonToCsys(pj["csys"])
+                                         : (pj.contains("origin") ? jsonToCsys(pj) : CoordinateSystem::worldXY());
+            if (pj.contains("datumTag")) {
+                if (const auto* baseDatum = findDatumByTag(pj.value("datumTag", kNullTag))) {
+                    d.csys = baseDatum->csys;
+                }
+            }
+
+            const std::string sub = toLowerAscii(pj.value("subType", pj.value("mode", pj.value("method", std::string{}))));
+
+            // Collect any 3-point inputs from JSON or Vertex TopoRefs
+            std::vector<Vec3> threePts;
+            for (const char* arrKey : {"threePoints", "points"}) {
+                if (pj.contains(arrKey) && pj[arrKey].is_array()) {
+                    for (const auto& item : pj[arrKey]) threePts.push_back(jsonToVec3(item));
+                }
+            }
+            if (threePts.size() < 3 && pj.contains("p1") && pj.contains("p2") && pj.contains("p3")) {
+                threePts = {jsonToVec3(pj["p1"]), jsonToVec3(pj["p2"]), jsonToVec3(pj["p3"])};
+            }
+            if (threePts.size() < 3 && (sub == "threepoints" || sub == "three_points" || rec.topoRefs.size() >= 3)) {
+                std::vector<Vec3> refPts;
+                for (const auto& r : rec.topoRefs) {
+                    Vec3 pt{};
+                    if (extractPointFromRef(r, pt)) refPts.push_back(pt);
+                }
+                if (refPts.size() >= 3) threePts = std::move(refPts);
+            }
+
+            // Collect resolved planar faces from topoRefs
+            std::vector<FaceInspectionInfo> pickedFaces;
+            for (const auto& r : rec.topoRefs) {
+                if (r.kind == SubshapeKind::Face) {
+                    if (const BrepBody* b = resolveBodyForRef(r)) {
+                        const int fIdx = b->resolveFaceRef(r);
+                        if (fIdx >= 1 && fIdx <= b->faceCount()) {
+                            pickedFaces.push_back(b->inspectFace(fIdx));
+                        }
+                    }
+                }
+            }
+
+            if (threePts.size() >= 3) {
+                const Vec3 v1 = threePts[1] - threePts[0];
+                const Vec3 v2 = threePts[2] - threePts[0];
+                const Vec3 norm = v1.cross(v2);
+                if (norm.lengthSq() < 1e-12) {
+                    markError(ErrorCode::InvalidInput, "三点共线，无法构造基准平面");
+                    break;
+                }
+                const Vec3 center = (threePts[0] + threePts[1] + threePts[2]) / 3.0;
+                d.csys = buildOrthonormalCsys(center, norm, v1);
+            } else if ((sub == "bisector" || pickedFaces.size() >= 2) && pickedFaces.size() >= 2) {
+                const Vec3 p1 = pickedFaces[0].centroid;
+                const Vec3 n1 = pickedFaces[0].outwardNormal.normalized();
+                const Vec3 p2 = pickedFaces[1].centroid;
+                const Vec3 n2 = pickedFaces[1].outwardNormal.normalized();
+                const Vec3 mid = (p1 + p2) * 0.5;
+                const double dot12 = n1.dot(n2);
+
+                if (std::abs(dot12) > 0.9999) {
+                    // Parallel or anti-parallel faces -> exact midplane
+                    d.csys = buildOrthonormalCsys(mid, n1, pickedFaces[0].localFrame.xAxis);
+                } else {
+                    // Angled faces -> bisector plane passing through intersection line and interior bisector
+                    const Vec3 lineDir = n1.cross(n2).normalized();
+                    const double b = dot12;
+                    const double det = 1.0 - b * b;
+                    const double rhs1 = (p1 - mid).dot(n1);
+                    const double rhs2 = (p2 - mid).dot(n2);
+                    const double alpha = (rhs1 - b * rhs2) / det;
+                    const double beta = (rhs2 - b * rhs1) / det;
+                    const Vec3 pOnLine = mid + n1 * alpha + n2 * beta;
+
+                    Vec3 bisecNormal = (n1 - n2);
+                    if (bisecNormal.lengthSq() < 1e-10) {
+                        bisecNormal = (n1 + n2);
+                    }
+                    d.csys = buildOrthonormalCsys(pOnLine, bisecNormal, lineDir);
+                }
+            } else if (!pickedFaces.empty()) {
+                d.csys = pickedFaces[0].localFrame;
+            }
+
+            // Optional hinge rotation (angleDeg) around picked linear edge, explicit axisDir, or plane X-axis
+            if (pj.contains("angleDeg")) {
+                const double angDeg = evalParamExpr(pj, "angleDeg", expressions_, 0.0);
+                if (std::abs(angDeg) > 1e-7) {
+                    Vec3 hingeOrigin = d.csys.origin;
+                    Vec3 hingeDir = d.csys.xAxis;
+                    if (pj.contains("axisDir")) {
+                        hingeDir = jsonToVec3(pj["axisDir"], hingeDir).normalized();
+                    }
+                    if (pj.contains("axisOrigin")) {
+                        hingeOrigin = jsonToVec3(pj["axisOrigin"], hingeOrigin);
+                    }
+                    for (const auto& r : rec.topoRefs) {
+                        if (r.kind == SubshapeKind::Edge) {
+                            if (const BrepBody* b = resolveBodyForRef(r)) {
+                                const int eIdx = b->resolveEdgeRef(r);
+                                if (eIdx >= 1 && eIdx <= b->edgeCount()) {
+                                    const auto ei = b->inspectEdge(eIdx);
+                                    hingeOrigin = ei.midPt;
+                                    hingeDir = ei.midTangent.normalized();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const double angRad = angDeg * std::numbers::pi / 180.0;
+                    const Vec3 relOrig = d.csys.origin - hingeOrigin;
+                    d.csys.origin = hingeOrigin + rotateVecAroundAxis(relOrig, hingeDir, angRad);
+                    d.csys.zAxis = rotateVecAroundAxis(d.csys.zAxis, hingeDir, angRad).normalized();
+                    d.csys.xAxis = rotateVecAroundAxis(d.csys.xAxis, hingeDir, angRad).normalized();
+                    d.csys.yAxis = d.csys.zAxis.cross(d.csys.xAxis).normalized();
+                }
+            }
+
+            if (pj.contains("offsetMm")) {
+                const double off = evalParamExpr(pj, "offsetMm", expressions_, 0.0);
+                d.csys.origin = d.csys.origin + d.csys.zAxis * off;
+            }
+            if (pj.contains("reverseNormal") && pj.value("reverseNormal", false)) {
+                d.csys.zAxis = -d.csys.zAxis;
+                d.csys.yAxis = -d.csys.yAxis;
+            }
+            if (pj.contains("displayHalfSizeMm")) {
+                d.displayHalfSizeMm = evalParamExpr(pj, "displayHalfSizeMm", expressions_, 40.0);
+            }
+            activeDatums_.push_back(d);
+            rec.upToDate = true;
+            break;
+        }
+
         case FeatureKind::DatumAxis: {
             DatumObject d;
             d.featureTag = rec.tag;
             d.kind = rec.kind;
             d.name = rec.name;
-            d.csys = jsonToCsys(pj);
-            if (pj.contains("offsetMm")) {
-                const double off = evalParamExpr(pj, "offsetMm", expressions_, 0.0);
-                d.csys.origin = d.csys.origin + d.csys.zAxis * off;
+            Vec3 axOrigin = jsonToVec3(pj.value("origin", json::array()), {0.0, 0.0, 0.0});
+            Vec3 axDir = jsonToVec3(
+                pj.contains("direction") ? pj["direction"]
+                                         : (pj.contains("axisDir") ? pj["axisDir"] : pj.value("zAxis", json::array())),
+                {0.0, 0.0, 1.0});
+            if (pj.contains("csys")) {
+                const CoordinateSystem cs = jsonToCsys(pj["csys"]);
+                axOrigin = cs.origin;
+                axDir = cs.zAxis;
+            }
+
+            if (pj.contains("p1") && pj.contains("p2")) {
+                const Vec3 p1 = jsonToVec3(pj["p1"]);
+                const Vec3 p2 = jsonToVec3(pj["p2"]);
+                if ((p2 - p1).lengthSq() > 1e-12) {
+                    axOrigin = p1;
+                    axDir = (p2 - p1).normalized();
+                }
+            } else if (pj.contains("points") && pj["points"].is_array() && pj["points"].size() >= 2) {
+                const Vec3 p1 = jsonToVec3(pj["points"][0]);
+                const Vec3 p2 = jsonToVec3(pj["points"][1]);
+                if ((p2 - p1).lengthSq() > 1e-12) {
+                    axOrigin = p1;
+                    axDir = (p2 - p1).normalized();
+                }
+            } else if (rec.topoRefs.size() >= 2) {
+                // Two planar faces -> intersection axis; otherwise two points/vertices -> point-to-point axis
+                bool resolvedPlaneInter = false;
+                if (rec.topoRefs[0].kind == SubshapeKind::Face && rec.topoRefs[1].kind == SubshapeKind::Face) {
+                    const BrepBody* b1 = resolveBodyForRef(rec.topoRefs[0]);
+                    const BrepBody* b2 = resolveBodyForRef(rec.topoRefs[1]);
+                    if (b1 && b2) {
+                        const int f1 = b1->resolveFaceRef(rec.topoRefs[0]);
+                        const int f2 = b2->resolveFaceRef(rec.topoRefs[1]);
+                        if (f1 >= 1 && f2 >= 1) {
+                            const auto fi1 = b1->inspectFace(f1);
+                            const auto fi2 = b2->inspectFace(f2);
+                            const Vec3 crossDir = fi1.outwardNormal.cross(fi2.outwardNormal);
+                            if (crossDir.lengthSq() > 1e-8) {
+                                const Vec3 mid = (fi1.centroid + fi2.centroid) * 0.5;
+                                const double bDot = fi1.outwardNormal.dot(fi2.outwardNormal);
+                                const double det = 1.0 - bDot * bDot;
+                                const double r1 = (fi1.centroid - mid).dot(fi1.outwardNormal);
+                                const double r2 = (fi2.centroid - mid).dot(fi2.outwardNormal);
+                                axOrigin = mid + fi1.outwardNormal * ((r1 - bDot * r2) / det) +
+                                           fi2.outwardNormal * ((r2 - bDot * r1) / det);
+                                axDir = crossDir.normalized();
+                                resolvedPlaneInter = true;
+                            }
+                        }
+                    }
+                }
+                if (!resolvedPlaneInter) {
+                    Vec3 p1{}, p2{};
+                    if (extractPointFromRef(rec.topoRefs[0], p1) && extractPointFromRef(rec.topoRefs[1], p2) &&
+                        (p2 - p1).lengthSq() > 1e-12) {
+                        axOrigin = p1;
+                        axDir = (p2 - p1).normalized();
+                    }
+                }
+            } else if (rec.topoRefs.size() == 1) {
+                const TopoRef& r = rec.topoRefs[0];
+                if (const BrepBody* b = resolveBodyForRef(r)) {
+                    if (r.kind == SubshapeKind::Face) {
+                        const int fIdx = b->resolveFaceRef(r);
+                        if (fIdx >= 1) {
+                            const auto fi = b->inspectFace(fIdx);
+                            axOrigin = fi.localFrame.origin;
+                            axDir = fi.localFrame.zAxis;
+                        }
+                    } else if (r.kind == SubshapeKind::Edge) {
+                        const int eIdx = b->resolveEdgeRef(r);
+                        if (eIdx >= 1) {
+                            const auto ei = b->inspectEdge(eIdx);
+                            if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+                                axOrigin = ei.centerPt;
+                                axDir = ei.axisDir;
+                            } else {
+                                axOrigin = ei.midPt;
+                                axDir = ei.midTangent;
+                            }
+                        }
+                    }
+                }
+            }
+
+            d.csys = buildOrthonormalCsys(axOrigin, axDir);
+            if (pj.contains("displayHalfSizeMm")) {
+                d.displayHalfSizeMm = evalParamExpr(pj, "displayHalfSizeMm", expressions_, 40.0);
             }
             activeDatums_.push_back(d);
             rec.upToDate = true;
@@ -574,17 +1011,21 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
 
         case FeatureKind::Sketch: {
             if (!rec.ownedSketch) rec.ownedSketch = std::make_shared<Sketch>();
-            // Re-attach sketch plane dynamically if hosted on an upstream B-Rep planar face!
+            // Re-attach sketch plane dynamically if hosted on an upstream B-Rep planar face or DatumPlane!
             if (rec.ownedSketch->attachment().attachedToFace) {
-                const int hostIdx = findTargetSolidIndex(rec.ownedSketch->attachment().hostFaceRef.bodyFeatureTag);
+                const TopoRef& hostRef = rec.ownedSketch->attachment().hostFaceRef;
+                int hostIdx = findBodyIndexByTag(hostRef.sceneBodyTag);
+                if (hostIdx < 0) hostIdx = findTargetSolidIndex(hostRef.bodyFeatureTag);
                 if (hostIdx >= 0) {
-                    const int fIdx = activeBodies_[hostIdx].brep.resolveFaceRef(rec.ownedSketch->attachment().hostFaceRef);
+                    const int fIdx = activeBodies_[hostIdx].brep.resolveFaceRef(hostRef);
                     if (fIdx >= 1) {
                         const auto fi = activeBodies_[hostIdx].brep.inspectFace(fIdx);
                         if (fi.kind == AnalyticSurfaceKind::Plane) {
                             rec.ownedSketch->setPlane(fi.localFrame);
                         }
                     }
+                } else if (const auto* dtm = findDatumByTag(hostRef.bodyFeatureTag)) {
+                    rec.ownedSketch->setPlane(dtm->csys);
                 }
             }
             SketchSolverAndTools::solve(*rec.ownedSketch, &expressions_);
@@ -601,17 +1042,10 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             const double dx = evalParamExpr(pj, "dx", expressions_, 100.0);
             const double dy = evalParamExpr(pj, "dy", expressions_, 60.0);
             const double dz = evalParamExpr(pj, "dz", expressions_, 40.0);
-            const auto boolMode = static_cast<BooleanMode>(pj.value("booleanMode", 0));
             auto res = ModelingOps::makeBlock(corner, dx, dy, dz);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            const int tgt = findTargetSolidIndex();
-            if (boolMode != BooleanMode::None && tgt >= 0) {
-                auto bRes = ModelingOps::booleanOp(activeBodies_[tgt].brep, *res.value, boolMode);
-                if (!bRes.ok()) { markError(bRes.code, bRes.message); break; }
-                replaceTargetBody(tgt, rec, std::move(*bRes.value));
-            } else {
-                pushNewSceneBody(rec, std::move(*res.value));
-            }
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
@@ -620,17 +1054,10 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             CoordinateSystem csys = pj.contains("csys") ? jsonToCsys(pj["csys"]) : CoordinateSystem::worldXY();
             const double dia = evalParamExpr(pj, "diameter", expressions_, 40.0);
             const double h = evalParamExpr(pj, "height", expressions_, 60.0);
-            const auto boolMode = static_cast<BooleanMode>(pj.value("booleanMode", 0));
             auto res = ModelingOps::makeCylinder(csys, dia, h);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            const int tgt = findTargetSolidIndex();
-            if (boolMode != BooleanMode::None && tgt >= 0) {
-                auto bRes = ModelingOps::booleanOp(activeBodies_[tgt].brep, *res.value, boolMode);
-                if (!bRes.ok()) { markError(bRes.code, bRes.message); break; }
-                replaceTargetBody(tgt, rec, std::move(*bRes.value));
-            } else {
-                pushNewSceneBody(rec, std::move(*res.value));
-            }
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
@@ -642,7 +1069,8 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             const double h = evalParamExpr(pj, "height", expressions_, 50.0);
             auto res = ModelingOps::makeCone(csys, d1, d2, h);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            pushNewSceneBody(rec, std::move(*res.value));
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
@@ -652,7 +1080,8 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             const double dia = evalParamExpr(pj, "diameter", expressions_, 50.0);
             auto res = ModelingOps::makeSphere(c, dia);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            pushNewSceneBody(rec, std::move(*res.value));
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
@@ -663,7 +1092,8 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             const double rMin = evalParamExpr(pj, "minorRadius", expressions_, 10.0);
             auto res = ModelingOps::makeTorus(csys, rMaj, rMin);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            pushNewSceneBody(rec, std::move(*res.value));
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
@@ -671,11 +1101,16 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         case FeatureKind::Extrude: {
             const SafeTag skTag = pj.value("sketchTag", rec.parentTags.empty() ? kNullTag : rec.parentTags.front());
             BrepBody profile;
-            if (auto it = sketchBuiltProfiles.find(skTag); it != sketchBuiltProfiles.end()) {
-                profile = it->second;
-            } else if (auto* skFeat = findFeature(skTag); skFeat && skFeat->ownedSketch) {
+            if (auto* skFeat = findFeature(skTag); skFeat && skFeat->ownedSketch) {
                 auto built = SketchSolverAndTools::buildProfileFaceOrWire(*skFeat->ownedSketch, true);
                 if (built.ok()) profile = *built.value;
+            }
+            if (profile.isNull()) {
+                if (auto it = sketchBuiltProfiles.find(skTag); it != sketchBuiltProfiles.end()) {
+                    profile = it->second;
+                } else if (!rec.topoRefs.empty()) {
+                    profile = extractSubshapeAsBody(rec.topoRefs.front());
+                }
             }
             if (profile.isNull()) { markError(ErrorCode::InvalidInput, "找不到有效的草图截面轮廓"); break; }
 
@@ -688,7 +1123,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             ep.thinWall = pj.value("thinWall", false);
             ep.thinWallInnerOffsetMm = evalParamExpr(pj, "thinWallInnerOffsetMm", expressions_, 0.0);
             ep.thinWallOuterOffsetMm = evalParamExpr(pj, "thinWallOuterOffsetMm", expressions_, 2.0);
-            ep.booleanMode = static_cast<BooleanMode>(pj.value("booleanMode", 0));
+            ep.booleanMode = parseBooleanMode(pj, BooleanMode::None);
 
             if (auto* skFeat = findFeature(skTag); skFeat && skFeat->ownedSketch) {
                 ep.direction = skFeat->ownedSketch->plane().zAxis;
@@ -697,7 +1132,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
                 ep.direction = jsonToVec3(pj["direction"], ep.direction).normalized();
             }
 
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             const BrepBody* tgtPtr = (ep.booleanMode != BooleanMode::None && tgt >= 0) ? &activeBodies_[tgt].brep : nullptr;
             auto res = ModelingOps::extrude(profile, ep, tgtPtr);
             if (!res.ok()) { markError(res.code, res.message); break; }
@@ -713,7 +1148,13 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         case FeatureKind::Revolve: {
             const SafeTag skTag = pj.value("sketchTag", rec.parentTags.empty() ? kNullTag : rec.parentTags.front());
             BrepBody profile;
-            if (auto it = sketchBuiltProfiles.find(skTag); it != sketchBuiltProfiles.end()) profile = it->second;
+            if (auto* skFeat = findFeature(skTag); skFeat && skFeat->ownedSketch) {
+                auto built = SketchSolverAndTools::buildProfileFaceOrWire(*skFeat->ownedSketch, true);
+                if (built.ok()) profile = *built.value;
+            }
+            if (profile.isNull() && sketchBuiltProfiles.count(skTag)) {
+                profile = sketchBuiltProfiles[skTag];
+            }
             if (profile.isNull()) { markError(ErrorCode::InvalidInput, "找不到有效的旋转草图截面"); break; }
 
             RevolveParams rp;
@@ -721,9 +1162,9 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             rp.axisDirection = jsonToVec3(pj.value("axisDirection", json::array()), {0.0, 1.0, 0.0}).normalized();
             rp.startAngleDeg = evalParamExpr(pj, "startAngleDeg", expressions_, 0.0);
             rp.endAngleDeg = evalParamExpr(pj, "endAngleDeg", expressions_, 360.0);
-            rp.booleanMode = static_cast<BooleanMode>(pj.value("booleanMode", 0));
+            rp.booleanMode = parseBooleanMode(pj, BooleanMode::None);
 
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             const BrepBody* tgtPtr = (rp.booleanMode != BooleanMode::None && tgt >= 0) ? &activeBodies_[tgt].brep : nullptr;
             auto res = ModelingOps::revolve(profile, rp, tgtPtr);
             if (!res.ok()) { markError(res.code, res.message); break; }
@@ -734,17 +1175,25 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Sweep: {
-            const SafeTag secTag = pj.value("sectionTag", kNullTag);
-            const SafeTag spineTag = pj.value("spineTag", kNullTag);
+            const SafeTag secTag = pj.value("sectionTag", rec.parentTags.size() >= 1 ? rec.parentTags[0] : kNullTag);
+            const SafeTag spineTag = pj.value("spineTag", rec.parentTags.size() >= 2 ? rec.parentTags[1] : kNullTag);
             BrepBody sec = sketchBuiltProfiles.count(secTag) ? sketchBuiltProfiles[secTag]
                 : (findBody(secTag) ? findBody(secTag)->brep : BrepBody{});
             BrepBody spine = sketchBuiltProfiles.count(spineTag) ? sketchBuiltProfiles[spineTag]
                 : (findBody(spineTag) ? findBody(spineTag)->brep : BrepBody{});
+            if (sec.isNull() && !rec.topoRefs.empty()) {
+                sec = extractSubshapeAsBody(rec.topoRefs[0]);
+            }
+            if (spine.isNull() && rec.topoRefs.size() >= 2) {
+                spine = extractSubshapeAsBody(rec.topoRefs[1]);
+            } else if (spine.isNull() && !sec.isNull() && rec.topoRefs.size() == 1) {
+                spine = extractSubshapeAsBody(rec.topoRefs[0]);
+            }
             if (sec.isNull() || spine.isNull()) { markError(ErrorCode::InvalidInput, "扫掠缺少截面或引导线"); break; }
-            const auto boolMode = static_cast<BooleanMode>(pj.value("booleanMode", 0));
-            const int tgt = findTargetSolidIndex();
+            const BooleanMode boolMode = parseBooleanMode(pj, BooleanMode::None);
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             const BrepBody* tgtPtr = (boolMode != BooleanMode::None && tgt >= 0) ? &activeBodies_[tgt].brep : nullptr;
-            auto res = ModelingOps::sweepAlongPath(sec, spine, true, tgtPtr, boolMode);
+            auto res = ModelingOps::sweepAlongPath(sec, spine, pj.value("makeSolid", true), tgtPtr, boolMode);
             if (!res.ok()) { markError(res.code, res.message); break; }
             if (tgtPtr) replaceTargetBody(tgt, rec, std::move(*res.value));
             else pushNewSceneBody(rec, std::move(*res.value));
@@ -756,32 +1205,47 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             const SafeTag spineTag = pj.value("spineTag", rec.parentTags.empty() ? kNullTag : rec.parentTags.front());
             BrepBody spine = sketchBuiltProfiles.count(spineTag) ? sketchBuiltProfiles[spineTag]
                 : (findBody(spineTag) ? findBody(spineTag)->brep : BrepBody{});
+            if (spine.isNull() && !rec.topoRefs.empty()) {
+                spine = extractSubshapeAsBody(rec.topoRefs.front());
+            }
             if (spine.isNull()) { markError(ErrorCode::InvalidInput, "管道缺少中心路径曲线"); break; }
             const double od = evalParamExpr(pj, "outerDiameterMm", expressions_, 16.0);
-            const double id = evalParamExpr(pj, "innerDiameterMm", expressions_, 12.0);
+            const double id = evalParamExpr(pj, "innerDiameterMm", expressions_, 0.0);
             auto res = ModelingOps::makeTube(spine, od, id);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            pushNewSceneBody(rec, std::move(*res.value));
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
 
         case FeatureKind::Loft: {
             std::vector<BrepBody> sections;
-            for (SafeTag st : rec.parentTags) {
+            std::vector<SafeTag> sectionTags = rec.parentTags;
+            if (sectionTags.empty() && pj.contains("sectionTags") && pj["sectionTags"].is_array()) {
+                sectionTags = pj["sectionTags"].get<std::vector<SafeTag>>();
+            }
+            for (SafeTag st : sectionTags) {
                 if (sketchBuiltProfiles.count(st)) sections.push_back(sketchBuiltProfiles[st]);
                 else if (const auto* b = findBody(st)) sections.push_back(b->brep);
+            }
+            if (sections.size() < 2 && !rec.topoRefs.empty()) {
+                for (const auto& r : rec.topoRefs) {
+                    BrepBody sb = extractSubshapeAsBody(r);
+                    if (!sb.isNull()) sections.push_back(std::move(sb));
+                }
             }
             if (sections.size() < 2) { markError(ErrorCode::InvalidInput, "放样至少需要 2 个截面"); break; }
             auto res = ModelingOps::loftSections(sections, pj.value("makeSolid", true), pj.value("ruled", false));
             if (!res.ok()) { markError(res.code, res.message); break; }
-            pushNewSceneBody(rec, std::move(*res.value));
+            auto cRes = commitSolidWithBooleanMode(rec, pj, std::move(*res.value));
+            if (!cRes.ok()) { markError(cRes.code, cRes.message); break; }
             rec.upToDate = true;
             break;
         }
 
         case FeatureKind::Hole: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可打孔的目标实体"); break; }
             HoleParams hp;
             hp.type = static_cast<HoleType>(pj.value("holeType", 0));
@@ -795,15 +1259,26 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
             hp.csinkAngleDeg = evalParamExpr(pj, "csinkAngleDeg", expressions_, 90.0);
             hp.threadDesignation = pj.value("threadDesignation", "M8");
             hp.threadPitchMm = evalParamExpr(pj, "threadPitchMm", expressions_, 1.25);
+            hp.threadDepthMm = evalParamExpr(pj, "threadDepthMm", expressions_, 16.0);
             hp.modelHelicalThread = pj.value("modelHelicalThread", false);
 
-            // Resolve placement face normal if a TopoRef face was selected!
+            // Resolve placement face normal & exact pick location if a TopoRef face was selected!
             if (!rec.topoRefs.empty()) {
-                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
+                const TopoRef& fRef = rec.topoRefs.front();
+                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(fRef);
                 if (fIdx >= 1) {
                     const auto fi = activeBodies_[tgt].brep.inspectFace(fIdx);
                     hp.axisDirection = -fi.outwardNormal;
-                    if (!pj.contains("centers")) hp.centers.push_back(fi.centroid);
+                    if (!pj.contains("centers")) {
+                        if (fRef.hasExactPickPoint) {
+                            const Vec3 projPt =
+                                fRef.exactPickPoint -
+                                fi.outwardNormal * (fRef.exactPickPoint - fi.centroid).dot(fi.outwardNormal);
+                            hp.centers.push_back(projPt);
+                        } else {
+                            hp.centers.push_back(fi.centroid);
+                        }
+                    }
                 }
             }
             if (pj.contains("axisDirection")) {
@@ -822,13 +1297,32 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::HelicalThread: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可加工螺纹的目标实体"); break; }
             CoordinateSystem csys = pj.contains("csys") ? jsonToCsys(pj["csys"]) : CoordinateSystem::worldXY();
-            const double d = evalParamExpr(pj, "nominalDiaMm", expressions_, 12.0);
+            double d = evalParamExpr(pj, "nominalDiaMm", expressions_, 12.0);
+            bool internal = pj.value("internalThread", false);
+
+            if (!rec.topoRefs.empty() && !pj.contains("csys")) {
+                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
+                if (fIdx >= 1) {
+                    const auto fi = activeBodies_[tgt].brep.inspectFace(fIdx);
+                    if (fi.kind == AnalyticSurfaceKind::Cylinder) {
+                        csys = fi.localFrame;
+                        if (!pj.contains("nominalDiaMm") && fi.radius > 1e-4) {
+                            d = fi.radius * 2.0;
+                        }
+                        if (!pj.contains("internalThread")) {
+                            // Outward normal pointing toward cylinder axis => internal bore!
+                            const Vec3 toAxis = fi.localFrame.origin - fi.centroid;
+                            internal = (toAxis.dot(fi.outwardNormal) > 0.0);
+                        }
+                    }
+                }
+            }
+
             const double pitch = evalParamExpr(pj, "pitchMm", expressions_, 1.75);
             const double len = evalParamExpr(pj, "lengthMm", expressions_, 20.0);
-            const bool internal = pj.value("internalThread", false);
             auto res = ModelingOps::cutHelicalThread(activeBodies_[tgt].brep, csys, d, pitch, len, internal);
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
@@ -837,7 +1331,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::EdgeBlend: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可倒圆的目标实体"); break; }
             const double r1 = evalParamExpr(pj, "radiusStartMm", expressions_, evalParamExpr(pj, "radiusMm", expressions_, 3.0));
             const double r2 = evalParamExpr(pj, "radiusEndMm", expressions_, r1);
@@ -859,7 +1353,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Chamfer: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可倒斜角的目标实体"); break; }
             ChamferParams cp;
             cp.mode = static_cast<ChamferMode>(pj.value("mode", 0));
@@ -881,7 +1375,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Shell: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可抽壳的目标实体"); break; }
             ShellParams sp;
             sp.defaultThicknessMm = evalParamExpr(pj, "thicknessMm", expressions_, 2.0);
@@ -900,7 +1394,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Draft: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可拔模的目标实体"); break; }
             DraftFaceParams dp;
             dp.pullDirection = jsonToVec3(pj.value("pullDirection", json::array()), {0.0, 0.0, 1.0}).normalized();
@@ -910,6 +1404,9 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
                 const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(ref);
                 if (fIdx >= 1) dp.faceIndices.push_back(fIdx);
             }
+            if (dp.faceIndices.empty() && pj.contains("faceIndices")) {
+                dp.faceIndices = pj["faceIndices"].get<std::vector<int>>();
+            }
             auto res = ModelingOps::draftFaces(activeBodies_[tgt].brep, dp);
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
@@ -918,11 +1415,28 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Rib: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可添加加强筋的目标实体"); break; }
             CoordinateSystem plane = pj.contains("plane") ? jsonToCsys(pj["plane"]) : CoordinateSystem::worldZX();
             std::vector<Vec2> spine;
             for (const auto& v : pj.value("spineUV", json::array())) spine.push_back(jsonToVec2(v));
+            if (spine.size() < 2) {
+                const SafeTag skTag = pj.value("sketchTag", rec.parentTags.empty() ? kNullTag : rec.parentTags.front());
+                if (auto* skFeat = findFeature(skTag); skFeat && skFeat->ownedSketch) {
+                    plane = skFeat->ownedSketch->plane();
+                    for (const auto& cv : skFeat->ownedSketch->curves()) {
+                        if (cv.construction) continue;
+                        if (cv.type == SketchCurveType::LineSegment) {
+                            const auto* p1 = skFeat->ownedSketch->findPoint(cv.p1);
+                            const auto* p2 = skFeat->ownedSketch->findPoint(cv.p2);
+                            if (p1 && p2) {
+                                if (spine.empty()) spine.push_back(p1->pos);
+                                spine.push_back(p2->pos);
+                            }
+                        }
+                    }
+                }
+            }
             const double thk = evalParamExpr(pj, "thicknessMm", expressions_, 3.0);
             const double dep = evalParamExpr(pj, "depthMm", expressions_, 20.0);
             auto res = ModelingOps::makeRib(activeBodies_[tgt].brep, plane, spine, thk, dep);
@@ -934,28 +1448,106 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
 
         case FeatureKind::Boolean: {
             if (activeBodies_.size() < 2) { markError(ErrorCode::InvalidInput, "布尔运算至少需要两个实体"); break; }
-            const auto mode = static_cast<BooleanMode>(pj.value("booleanMode", 1));
-            auto res = ModelingOps::booleanOp(activeBodies_[0].brep, activeBodies_.back().brep, mode);
+            const BooleanMode mode = parseBooleanMode(pj, BooleanMode::Unite);
+            const bool keepToolBody = pj.value("keepToolBody", false);
+
+            int targetIdx = findBodyIndexByTag(pj.value("targetBodyTag", kNullTag));
+            if (targetIdx < 0 && !rec.topoRefs.empty()) {
+                targetIdx = findBodyIndexByTag(
+                    rec.topoRefs[0].sceneBodyTag != kNullTag ? rec.topoRefs[0].sceneBodyTag : rec.topoRefs[0].bodyFeatureTag);
+            }
+            int toolIdx = findBodyIndexByTag(pj.value("toolBodyTag", kNullTag));
+            if (toolIdx < 0 && rec.topoRefs.size() >= 2) {
+                toolIdx = findBodyIndexByTag(
+                    rec.topoRefs[1].sceneBodyTag != kNullTag ? rec.topoRefs[1].sceneBodyTag : rec.topoRefs[1].bodyFeatureTag);
+            }
+
+            // Fallback to first two solid bodies (or first & last body) if tags omitted
+            if (targetIdx < 0) {
+                for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
+                    if (!activeBodies_[i].isSheet && !activeBodies_[i].isCurve) { targetIdx = i; break; }
+                }
+                if (targetIdx < 0) targetIdx = 0;
+            }
+            if (toolIdx < 0 || toolIdx == targetIdx) {
+                for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
+                    if (i != targetIdx && !activeBodies_[i].isSheet && !activeBodies_[i].isCurve) { toolIdx = i; break; }
+                }
+                if (toolIdx < 0 || toolIdx == targetIdx) {
+                    toolIdx = (targetIdx == 0) ? static_cast<int>(activeBodies_.size()) - 1 : 0;
+                }
+            }
+
+            if (targetIdx < 0 || toolIdx < 0 || targetIdx == toolIdx) {
+                markError(ErrorCode::InvalidInput, "请选择两个不同的目标体与工具体");
+                break;
+            }
+
+            auto res = ModelingOps::booleanOp(activeBodies_[targetIdx].brep, activeBodies_[toolIdx].brep, mode);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            activeBodies_.pop_back();
-            replaceTargetBody(0, rec, std::move(*res.value));
+            replaceTargetBody(targetIdx, rec, std::move(*res.value));
+            if (!keepToolBody) {
+                activeBodies_.erase(activeBodies_.begin() + toolIdx);
+            }
             rec.upToDate = true;
             break;
         }
 
         case FeatureKind::SplitBody: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可拆分的目标实体"); break; }
-            CoordinateSystem plane = pj.contains("splitPlane") ? jsonToCsys(pj["splitPlane"]) : CoordinateSystem::worldZX();
+
+            CoordinateSystem plane = CoordinateSystem::worldZX();
+            if (pj.contains("splitPlane")) {
+                plane = jsonToCsys(pj["splitPlane"]);
+            } else if (pj.contains("plane")) {
+                plane = jsonToCsys(pj["plane"]);
+            } else if (pj.contains("datumTag")) {
+                if (const auto* dtm = findDatumByTag(pj.value("datumTag", kNullTag))) {
+                    plane = dtm->csys;
+                }
+            } else {
+                // Check if a planar face or datum was passed in topoRefs (e.g. Slot 2 split tool)
+                for (std::size_t rIdx = 0; rIdx < rec.topoRefs.size(); ++rIdx) {
+                    const TopoRef& r = rec.topoRefs[rIdx];
+                    if (const auto* dtm = findDatumByTag(r.bodyFeatureTag)) {
+                        plane = dtm->csys;
+                        break;
+                    }
+                    if (r.kind == SubshapeKind::Face && (rIdx > 0 || pj.contains("targetBodyTag"))) {
+                        if (const BrepBody* b = resolveBodyForRef(r)) {
+                            const int fIdx = b->resolveFaceRef(r);
+                            if (fIdx >= 1) {
+                                const auto fi = b->inspectFace(fIdx);
+                                if (fi.kind == AnalyticSurfaceKind::Plane) {
+                                    plane = fi.localFrame;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pj.contains("offsetMm")) {
+                plane.origin = plane.origin + plane.zAxis * evalParamExpr(pj, "offsetMm", expressions_, 0.0);
+            }
+
             auto res = ModelingOps::splitBodyByPlane(activeBodies_[tgt].brep, plane);
             if (!res.ok() || res.value->empty()) { markError(res.code, res.message); break; }
-            replaceTargetBody(tgt, rec, (*res.value)[0]);
+
+            const std::string baseName = activeBodies_[tgt].name.empty() ? rec.name : activeBodies_[tgt].name;
+            replaceTargetBody(tgt, rec, std::move((*res.value)[0]));
             for (std::size_t k = 1; k < res.value->size(); ++k) {
                 SceneBodyObject piece;
-                piece.bodyTag = rec.tag * 100 + k;
+                piece.bodyTag = (k == 1 && findBodyIndexByTag(rec.tag) < 0)
+                                    ? rec.tag
+                                    : (rec.tag * 100 + static_cast<SafeTag>(k));
                 piece.ownerFeatureTag = rec.tag;
-                piece.name = rec.name + "_" + std::to_string(k + 1);
-                piece.brep = (*res.value)[k];
+                piece.name = baseName + " (拆分块 " + std::to_string(k + 1) + ")";
+                piece.isSheet = (*res.value)[k].isSheetBody();
+                piece.isCurve = false;
+                piece.brep = std::move((*res.value)[k]);
+                rec.producedBodyTags.push_back(piece.bodyTag);
                 activeBodies_.push_back(std::move(piece));
             }
             rec.upToDate = true;
@@ -963,7 +1555,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Pattern: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可阵列的目标实体"); break; }
             PatternParams pp;
             pp.type = static_cast<PatternParams::Type>(pj.value("patternType", 0));
@@ -985,18 +1577,28 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::Mirror: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可镜像的目标实体"); break; }
             CoordinateSystem plane = pj.contains("mirrorPlane") ? jsonToCsys(pj["mirrorPlane"]) : CoordinateSystem::worldYZ();
-            auto res = ModelingOps::mirrorBody(activeBodies_[tgt].brep, plane, pj.value("uniteWithOriginal", true));
+            if (pj.contains("datumTag")) {
+                if (const auto* dtm = findDatumByTag(pj.value("datumTag", kNullTag))) {
+                    plane = dtm->csys;
+                }
+            }
+            const bool uniteWithOrig = pj.value("uniteWithOriginal", true);
+            auto res = ModelingOps::mirrorBody(activeBodies_[tgt].brep, plane, uniteWithOrig);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            replaceTargetBody(tgt, rec, std::move(*res.value));
+            if (uniteWithOrig) {
+                replaceTargetBody(tgt, rec, std::move(*res.value));
+            } else {
+                pushNewSceneBody(rec, std::move(*res.value), activeBodies_[tgt].isSheet, activeBodies_[tgt].isCurve);
+            }
             rec.upToDate = true;
             break;
         }
 
         case FeatureKind::ScaleBody: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可缩放的目标实体"); break; }
             const Vec3 c = jsonToVec3(pj.value("center", json::array()), {0.0, 0.0, 0.0});
             const double sf = evalParamExpr(pj, "scaleFactor", expressions_, 1.0);
@@ -1009,7 +1611,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
 
         // Synchronous Modeling (ADM)
         case FeatureKind::SyncDeleteFace: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
             std::vector<int> faces;
             for (const auto& ref : rec.topoRefs) {
@@ -1025,7 +1627,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::SyncPullFace: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
             std::vector<int> faces;
             for (const auto& ref : rec.topoRefs) {
@@ -1042,7 +1644,7 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::SyncMoveFace: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
             std::vector<int> faces;
             for (const auto& ref : rec.topoRefs) {
@@ -1059,11 +1661,11 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::SyncResizeCylinder: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
             int fIdx = pj.value("faceIndex", 1);
             if (!rec.topoRefs.empty()) fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
-            const double newDia = evalParamExpr(pj, "newDiameterMm", expressions_, 12.0);
+            const double newDia = evalParamExpr(pj, "newDiameterMm", expressions_, evalParamExpr(pj, "diameterMm", expressions_, 12.0));
             auto res = SyncModelingOps::resizeCylindricalFace(activeBodies_[tgt].brep, fIdx, newDia);
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
@@ -1072,11 +1674,11 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::SyncResizeBlend: {
-            const int tgt = findTargetSolidIndex();
+            const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
             int fIdx = pj.value("faceIndex", 1);
             if (!rec.topoRefs.empty()) fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
-            const double newR = evalParamExpr(pj, "newRadiusMm", expressions_, 5.0);
+            const double newR = evalParamExpr(pj, "newRadiusMm", expressions_, evalParamExpr(pj, "radiusMm", expressions_, 5.0));
             auto res = SyncModelingOps::resizeBlendFace(activeBodies_[tgt].brep, fIdx, newR);
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
@@ -1086,22 +1688,107 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
 
         // 3D Curves & Surfaces
         case FeatureKind::Curve3D: {
-            const std::string sub = pj.value("subType", "helix");
-            Result<BrepBody> res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "Unknown Curve3D subtype");
-            if (sub == "helix") {
+            const std::string sub = toLowerAscii(pj.value("subType", pj.value("type", pj.value("mode", "helix"))));
+            Result<BrepBody> res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "未知的 3D 曲线子类型: " + sub);
+
+            auto resolveCurveInput = [&](int slotIdx, const char* tagKey) -> BrepBody {
+                if (pj.contains(tagKey)) {
+                    const SafeTag t = pj.value(tagKey, kNullTag);
+                    if (sketchBuiltProfiles.count(t)) return sketchBuiltProfiles[t];
+                    if (const auto* b = findBody(t)) return b->brep;
+                }
+                if (static_cast<int>(rec.topoRefs.size()) > slotIdx) {
+                    BrepBody sb = extractSubshapeAsBody(rec.topoRefs[slotIdx]);
+                    if (!sb.isNull()) return sb;
+                }
+                if (static_cast<int>(rec.parentTags.size()) > slotIdx) {
+                    const SafeTag t = rec.parentTags[slotIdx];
+                    if (sketchBuiltProfiles.count(t)) return sketchBuiltProfiles[t];
+                    if (const auto* b = findBody(t)) return b->brep;
+                }
+                return {};
+            };
+
+            if (sub == "line") {
+                Vec3 p1 = jsonToVec3(pj.contains("p1") ? pj["p1"] : pj.value("startPoint", json::array()), {0.0, 0.0, 0.0});
+                Vec3 p2 = jsonToVec3(pj.contains("p2") ? pj["p2"] : pj.value("endPoint", json::array()), {50.0, 0.0, 0.0});
+                if (!pj.contains("p1") && !pj.contains("startPoint") && rec.topoRefs.size() >= 2) {
+                    extractPointFromRef(rec.topoRefs[0], p1);
+                    extractPointFromRef(rec.topoRefs[1], p2);
+                }
+                res = CurveSurfaceOps::makeLine3D(p1, p2);
+            } else if (sub == "arc") {
+                const Vec3 p1 = jsonToVec3(pj.value("p1", json::array()), {0.0, 0.0, 0.0});
+                const Vec3 pm = jsonToVec3(pj.value("pMid", json::array()), {25.0, 15.0, 0.0});
+                const Vec3 p2 = jsonToVec3(pj.value("p2", json::array()), {50.0, 0.0, 0.0});
+                res = CurveSurfaceOps::makeArc3Points(p1, pm, p2);
+            } else if (sub == "circle") {
+                const CoordinateSystem csys = pj.contains("csys") ? jsonToCsys(pj["csys"]) : CoordinateSystem::worldXY();
+                res = CurveSurfaceOps::makeCircle3D(csys, evalParamExpr(pj, "radiusMm", expressions_, 20.0));
+            } else if (sub == "helix") {
                 CoordinateSystem csys = pj.contains("csys") ? jsonToCsys(pj["csys"]) : CoordinateSystem::worldXY();
+                const double rDef = evalParamExpr(pj, "radiusMm", expressions_, 20.0);
+                const double rStart = evalParamExpr(pj, "radiusStartMm", expressions_, rDef);
+                const double rEnd = evalParamExpr(pj, "radiusEndMm", expressions_, rStart);
                 res = CurveSurfaceOps::makeHelix(
                     csys,
-                    evalParamExpr(pj, "radiusStartMm", expressions_, 20.0),
-                    evalParamExpr(pj, "radiusEndMm", expressions_, 20.0),
+                    rStart,
+                    rEnd,
                     evalParamExpr(pj, "pitchMm", expressions_, 8.0),
                     evalParamExpr(pj, "turns", expressions_, 4.0),
                     pj.value("rightHanded", true));
-            } else if (sub == "spline") {
+            } else if (sub == "spline" || sub == "studio_spline") {
                 std::vector<Vec3> pts;
                 for (const auto& v : pj.value("points", json::array())) pts.push_back(jsonToVec3(v));
-                res = CurveSurfaceOps::makeStudioSplineThroughPoints(pts, pj.value("closed", false));
+                if (pts.size() < 2) {
+                    for (const auto& r : rec.topoRefs) {
+                        Vec3 p{};
+                        if (extractPointFromRef(r, p)) pts.push_back(p);
+                    }
+                }
+                std::optional<Vec3> sTan = std::nullopt;
+                std::optional<Vec3> eTan = std::nullopt;
+                if (pj.contains("startTangent")) sTan = jsonToVec3(pj["startTangent"]);
+                if (pj.contains("endTangent")) eTan = jsonToVec3(pj["endTangent"]);
+                res = CurveSurfaceOps::makeStudioSplineThroughPoints(pts, pj.value("closed", false), sTan, eTan);
+            } else if (sub == "bridge") {
+                BrepBody curveA = resolveCurveInput(0, "curveATag");
+                BrepBody curveB = resolveCurveInput(1, "curveBTag");
+                if (curveA.isNull() || curveB.isNull()) {
+                    res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "桥接曲线需要选择两条曲线或边");
+                } else {
+                    const double scale = evalParamExpr(
+                        pj, "tangentMagnitudeScale", expressions_, evalParamExpr(pj, "tangentScale", expressions_, 1.0));
+                    res = CurveSurfaceOps::makeBridgeCurve(
+                        curveA,
+                        pj.value("atEndOfA", true),
+                        curveB,
+                        pj.value("atStartOfB", true),
+                        scale);
+                }
+            } else if (sub == "intersect" || sub == "intersection") {
+                BrepBody bodyA = resolveCurveInput(0, "bodyATag");
+                BrepBody bodyB = resolveCurveInput(1, "bodyBTag");
+                if ((bodyA.isNull() || bodyB.isNull()) && activeBodies_.size() >= 2) {
+                    if (bodyA.isNull()) bodyA = activeBodies_[0].brep;
+                    if (bodyB.isNull()) bodyB = activeBodies_[1].brep;
+                }
+                if (bodyA.isNull() || bodyB.isNull()) {
+                    res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "求交曲线需要两个面或实体");
+                } else {
+                    res = CurveSurfaceOps::intersectionCurve(bodyA, bodyB);
+                }
+            } else if (sub == "project") {
+                BrepBody crv = resolveCurveInput(0, "curveTag");
+                BrepBody surf = resolveCurveInput(1, "targetBodyTag");
+                if (surf.isNull()) {
+                    const int sIdx = findTargetSolidIndex(kNullTag);
+                    if (sIdx >= 0) surf = activeBodies_[sIdx].brep;
+                }
+                const Vec3 projDir = jsonToVec3(pj.value("direction", json::array()), {0.0, 0.0, -1.0});
+                res = CurveSurfaceOps::projectCurveOntoBody(crv, surf, projDir);
             }
+
             if (!res.ok()) { markError(res.code, res.message); break; }
             sketchBuiltProfiles[rec.tag] = *res.value;
             pushNewSceneBody(rec, std::move(*res.value), false, true);
@@ -1110,24 +1797,77 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::SurfaceBuilder: {
-            const std::string sub = pj.value("subType", "through_curves");
+            const std::string sub = toLowerAscii(pj.value("subType", pj.value("type", pj.value("mode", "throughcurves"))));
             std::vector<BrepBody> inputs;
-            for (SafeTag pt : rec.parentTags) {
+
+            std::vector<SafeTag> inputTags = rec.parentTags;
+            for (const char* arrKey : {"sectionTags", "wireTags", "inputTags"}) {
+                if (inputTags.empty() && pj.contains(arrKey) && pj[arrKey].is_array()) {
+                    inputTags = pj[arrKey].get<std::vector<SafeTag>>();
+                }
+            }
+            for (SafeTag pt : inputTags) {
                 if (sketchBuiltProfiles.count(pt)) inputs.push_back(sketchBuiltProfiles[pt]);
                 else if (const auto* b = findBody(pt)) inputs.push_back(b->brep);
             }
-            Result<BrepBody> res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "Insufficient surface inputs");
-            if (sub == "ruled" && inputs.size() >= 2) {
-                res = CurveSurfaceOps::makeRuledSurface(inputs[0], inputs[1]);
-            } else if (sub == "through_curves" && inputs.size() >= 2) {
-                res = CurveSurfaceOps::makeThroughCurvesSurface(inputs, pj.value("smooth", true));
-            } else if (sub == "fill_nsided" && !inputs.empty()) {
-                res = CurveSurfaceOps::makeNSidedFillSurface(inputs);
-            } else if (sub == "offset" && !inputs.empty()) {
-                res = CurveSurfaceOps::offsetSurface(inputs[0], evalParamExpr(pj, "offsetMm", expressions_, 5.0));
-            } else if (sub == "extend" && !inputs.empty()) {
-                res = CurveSurfaceOps::extendSheetUniform(inputs[0], evalParamExpr(pj, "extensionMm", expressions_, 10.0));
+            for (const auto& r : rec.topoRefs) {
+                BrepBody sb = extractSubshapeAsBody(r);
+                if (!sb.isNull()) inputs.push_back(std::move(sb));
             }
+            if (inputs.empty() && pj.contains("targetBodyTag")) {
+                if (const auto* b = findBody(pj.value("targetBodyTag", kNullTag))) {
+                    inputs.push_back(b->brep);
+                }
+            }
+
+            Result<BrepBody> res = Result<BrepBody>::failure(ErrorCode::InvalidInput, "曲面构造输入不足 (" + sub + ")");
+            if (sub == "ruled") {
+                if (inputs.size() >= 2) {
+                    res = CurveSurfaceOps::makeRuledSurface(inputs[0], inputs[1]);
+                }
+            } else if (sub == "throughcurves" || sub == "through_curves") {
+                if (inputs.size() >= 2) {
+                    res = CurveSurfaceOps::makeThroughCurvesSurface(inputs, pj.value("smooth", true));
+                }
+            } else if (sub == "nsided" || sub == "fill_nsided" || sub == "fill") {
+                std::vector<Vec3> guides;
+                for (const auto& gv : pj.value("guidePoints", json::array())) guides.push_back(jsonToVec3(gv));
+                if (!inputs.empty()) {
+                    res = CurveSurfaceOps::makeNSidedFillSurface(inputs, guides);
+                }
+            } else if (sub == "offset") {
+                if (inputs.empty()) {
+                    const int shIdx = resolveTargetBodyIndex(pj, rec, true);
+                    if (shIdx >= 0) inputs.push_back(activeBodies_[shIdx].brep);
+                }
+                if (!inputs.empty()) {
+                    res = CurveSurfaceOps::offsetSurface(inputs[0], evalParamExpr(pj, "offsetMm", expressions_, 5.0));
+                }
+            } else if (sub == "extend") {
+                if (inputs.empty()) {
+                    const int shIdx = resolveTargetBodyIndex(pj, rec, true);
+                    if (shIdx >= 0) inputs.push_back(activeBodies_[shIdx].brep);
+                }
+                if (!inputs.empty()) {
+                    res = CurveSurfaceOps::extendSheetUniform(inputs[0], evalParamExpr(pj, "extensionMm", expressions_, 10.0));
+                }
+            } else if (sub == "boundedplane" || sub == "bounded_plane") {
+                if (!inputs.empty()) {
+                    res = CurveSurfaceOps::makeBoundedPlane(inputs[0]);
+                }
+            } else if (sub == "extruded" || sub == "extrude") {
+                if (!inputs.empty()) {
+                    const Vec3 dir = jsonToVec3(pj.value("direction", json::array()), {0.0, 0.0, 1.0});
+                    res = CurveSurfaceOps::makeExtrudedSheet(inputs[0], dir, evalParamExpr(pj, "lengthMm", expressions_, 30.0));
+                }
+            } else if (sub == "revolved" || sub == "revolve") {
+                if (!inputs.empty()) {
+                    const Vec3 orig = jsonToVec3(pj.value("axisOrigin", json::array()), {0.0, 0.0, 0.0});
+                    const Vec3 dir = jsonToVec3(pj.value("axisDirection", json::array()), {0.0, 1.0, 0.0});
+                    res = CurveSurfaceOps::makeRevolvedSheet(inputs[0], orig, dir, evalParamExpr(pj, "angleDeg", expressions_, 360.0));
+                }
+            }
+
             if (!res.ok()) { markError(res.code, res.message); break; }
             pushNewSceneBody(rec, std::move(*res.value), true, false);
             rec.upToDate = true;
@@ -1135,11 +1875,36 @@ ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
         }
 
         case FeatureKind::TrimSheet: {
-            if (activeBodies_.empty()) { markError(ErrorCode::NoWorkPart, "没有片体可修剪"); break; }
-            CoordinateSystem trimPl = pj.contains("trimPlane") ? jsonToCsys(pj["trimPlane"]) : CoordinateSystem::worldZX();
-            auto res = CurveSurfaceOps::trimSheetByWireOrPlane(activeBodies_.back().brep, trimPl, pj.value("keepPositive", true));
+            const int shIdx = resolveTargetBodyIndex(pj, rec, true);
+            if (shIdx < 0) { markError(ErrorCode::NoWorkPart, "没有片体可修剪"); break; }
+
+            CoordinateSystem trimPl = CoordinateSystem::worldZX();
+            if (pj.contains("trimPlane")) {
+                trimPl = jsonToCsys(pj["trimPlane"]);
+            } else if (pj.contains("plane")) {
+                trimPl = jsonToCsys(pj["plane"]);
+            } else if (pj.contains("datumTag")) {
+                if (const auto* dtm = findDatumByTag(pj.value("datumTag", kNullTag))) {
+                    trimPl = dtm->csys;
+                }
+            } else if (rec.topoRefs.size() >= 2) {
+                const TopoRef& r = rec.topoRefs[1];
+                if (const auto* dtm = findDatumByTag(r.bodyFeatureTag)) {
+                    trimPl = dtm->csys;
+                } else if (r.kind == SubshapeKind::Face) {
+                    if (const BrepBody* b = resolveBodyForRef(r)) {
+                        const int fIdx = b->resolveFaceRef(r);
+                        if (fIdx >= 1) trimPl = b->inspectFace(fIdx).localFrame;
+                    }
+                }
+            }
+
+            const bool keepPos = pj.contains("keepPositiveNormalSide")
+                                     ? pj.value("keepPositiveNormalSide", true)
+                                     : pj.value("keepPositive", true);
+            auto res = CurveSurfaceOps::trimSheetByWireOrPlane(activeBodies_[shIdx].brep, trimPl, keepPos);
             if (!res.ok()) { markError(res.code, res.message); break; }
-            replaceTargetBody(static_cast<int>(activeBodies_.size()) - 1, rec, std::move(*res.value));
+            replaceTargetBody(shIdx, rec, std::move(*res.value));
             rec.upToDate = true;
             break;
         }

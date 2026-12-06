@@ -9,12 +9,36 @@
 
 namespace ugnx {
 
+struct SingleEntityMeasurement {
+    SubshapeKind kind = SubshapeKind::Solid;
+    std::string summaryTitleZh;
+    double lengthOrPerimeterMm = 0.0;
+    double areaMm2 = 0.0;
+    double volumeMm3 = 0.0;
+    double massKg = 0.0;
+    double radiusMm = 0.0;
+    double diameterMm = 0.0;
+    Vec3 keyPoint{0.0, 0.0, 0.0};          // Vertex / Edge mid / Arc center / Face centroid / Body COG
+    Vec3 directionOrNormal{0.0, 0.0, 1.0}; // Face normal / Cylinder axis / Edge tangent
+    bool hasDiameter = false;
+    MassProperties fullMassProps;
+};
+
 struct DistanceMeasurement {
     double minDistanceMm = 0.0;
     Vec3 pointOnA{0.0, 0.0, 0.0};
     Vec3 pointOnB{0.0, 0.0, 0.0};
     Vec3 deltaXYZ{0.0, 0.0, 0.0};
     double angleBetweenNormalsOrAxesDeg = 0.0;
+
+    // Extended Dual-Entity Engineering Readout (Hole/Cylinder Axis Center-to-Center, Parallelism, Coaxiality)
+    bool hasAxisOrCenterDistance = false;
+    double centerOrAxisDistanceMm = 0.0;
+    Vec3 centerPointA{0.0, 0.0, 0.0};
+    Vec3 centerPointB{0.0, 0.0, 0.0};
+    bool isParallel = false;
+    bool isConcentricOrCoaxial = false;
+    std::string relationSummaryZh;
 };
 
 struct InterferencePair {
@@ -56,6 +80,22 @@ public:
         const BrepBody& bodyB,
         SubshapeKind kindB,
         int indexB);
+
+    // Rich Single-Object Inspection (Face / Edge / Vertex / Solid Body) with world transform
+    static SingleEntityMeasurement inspectSingleEntity(
+        const BrepBody& body,
+        const TopoRef& ref,
+        const EngineeringMaterial& material = MaterialLibrary::defaultMaterial(),
+        const RigidTransform& worldXf = RigidTransform::identity());
+
+    // Rich Dual-Object Measurement (Min Distance + ΔX/ΔY/ΔZ + Hole/Cylinder Center Distance + Angle)
+    static Result<DistanceMeasurement> measureBetweenRefs(
+        const BrepBody& bodyA,
+        const TopoRef& refA,
+        const BrepBody& bodyB,
+        const TopoRef& refB,
+        const RigidTransform& xfA = RigidTransform::identity(),
+        const RigidTransform& xfB = RigidTransform::identity());
 
     // Assembly / Multi-body clearance & exact boolean intersection interference check
     static InterferencePair checkInterference(

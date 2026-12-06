@@ -55,6 +55,26 @@ enum class SketchInteractiveTool {
     SketchFillet,
     AddLinearDimension,
     AddRadiusDiameterDim,
+    SketchChamfer,
+    SketchOffset,
+    SketchMirror,
+    SketchProject3D,
+    PickConstraintEntities,
+};
+
+struct MeasurementOverlay3D {
+    bool active = false;
+    bool isDualEntity = false;
+    Vec3 pointA{0.0, 0.0, 0.0};
+    Vec3 pointB{0.0, 0.0, 0.0};
+    bool showDeltaXYZ = false;
+    bool hasCenterAxis = false;
+    Vec3 centerA{0.0, 0.0, 0.0};
+    Vec3 centerB{0.0, 0.0, 0.0};
+    double primaryValueMm = 0.0;
+    double secondaryAngleDeg = 0.0;
+    QString badgeText;
+    QString subBadgeText;
 };
 
 struct ManipulatorHandle3D {
@@ -81,8 +101,12 @@ public:
     [[nodiscard]] RenderStyleMode renderStyle() const noexcept { return renderStyle_; }
     void setSelectionFilter(SelectionFilterKind filter) noexcept { selectionFilter_ = filter; }
     void setEdgeChainIntent(EdgeChainIntent intent) noexcept { edgeChainIntent_ = intent; }
+    void setPointSnapMode(PointSnapMode mode) noexcept { pointSnapMode_ = mode; }
+    [[nodiscard]] PointSnapMode pointSnapMode() const noexcept { return pointSnapMode_; }
 
-    void setDynamicSectionEnabled(bool enabled, const CoordinateSystem& clipPlane = CoordinateSystem::worldZX());
+    void setDynamicSectionEnabled(
+        bool enabled,
+        const CoordinateSystem& clipPlane = {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}});
     [[nodiscard]] bool isDynamicSectionEnabled() const noexcept { return sectionEnabled_; }
     [[nodiscard]] const CoordinateSystem& sectionPlane() const noexcept { return sectionPlane_; }
     void setSectionOffset(double offsetMm);
@@ -99,14 +123,19 @@ public:
     void setCurvatureComb(const std::vector<CurvatureCombTooth>& comb);
     void setHeatmapLegend(const QString& title, const ScalarFieldStats& stats);
 
-    // 3D Direct Manipulation Arrow Handle + On-Canvas Floating Dimension Box
+    // 3D Direct Manipulation Arrow Handle + On-Canvas Floating Dimension Box + 3D Measure Overlay
     void setManipulator(const ManipulatorHandle3D& handle);
     void hideManipulator();
+    void setMeasurementOverlay(const MeasurementOverlay3D& overlay);
+    void clearMeasurementOverlay();
 
-    // Selection Access
+    // Multi-Slot Selection Access (Slot 1 Orange #F57C00 vs Slot 2 Cyan #0284C7) + Assembly 6-DOF Move
     [[nodiscard]] const std::vector<TopoRef>& currentSelection() const noexcept { return selectedRefs_; }
     void setCurrentSelection(const std::vector<TopoRef>& refs);
+    void setDualSlotHighlights(const std::vector<TopoRef>& slot1Orange, const std::vector<TopoRef>& slot2Cyan);
     void clearSelection();
+    void setAssemblyMoveComponentTag(SafeTag instanceTag);
+    [[nodiscard]] SafeTag assemblyMoveComponentTag() const noexcept { return assyMoveCompTag_; }
 
     // Interactive In-Viewport 2D Sketch Task Environment
     void enterSketchTask(Sketch* activeSketch, SafeTag sketchFeatureTag);
@@ -117,12 +146,17 @@ public:
     [[nodiscard]] SketchInteractiveTool sketchTool() const noexcept { return sketchTool_; }
     [[nodiscard]] const SketchSolveReport& lastSketchSolveReport() const noexcept { return lastSolveReport_; }
     void reSolveActiveSketch();
+    [[nodiscard]] const std::vector<std::pair<int, bool>>& pickedSketchEntities() const noexcept { return pickedSketchEntities_; }
+    void clearPickedSketchEntities();
 
 signals:
     void entityPicked(const TopoRef& ref, bool multiSelectToggle);
+    void boxSelectionCompleted(const std::vector<TopoRef>& refs, bool additive);
     void datumPlanePicked(SafeTag datumFeatureTag, const CoordinateSystem& plane);
     void manipulatorDragged(const QString& parameterKey, double newValue);
     void sketchModified(const SketchSolveReport& report);
+    void sketchConstraintEntitiesPicked(const std::vector<std::pair<int, bool>>& entityIdsAndIsPoint);
+    void assemblyComponentMoved(SafeTag instanceTag, const RigidTransform& newTransform);
     void cursorWorldCoordinatesChanged(const Vec3& pos);
     void statusPromptRequested(const QString& prompt);
 
@@ -148,9 +182,14 @@ private:
     void drawWcsTriadHud(QPainter& painter);
     void drawDatumCsysOverlay(QPainter& painter);
     void drawManipulatorOverlay(QPainter& painter);
+    void drawMeasurementOverlay(QPainter& painter);
+    void drawBoxSelectionOverlay(QPainter& painter);
+    void drawExplosionTracesAndTriad(QPainter& painter);
     void drawSketchCanvasOverlay(QPainter& painter);
+    void rebuildSectionCapCache();
     bool handleViewCubeClick(const QPoint& pos);
     bool hitTestManipulator(const QPoint& pos) const;
+    int hitTestAssemblyTriad(const QPoint& pos) const;
     void showQuickPickMenu(const QPoint& globalPos, const std::vector<PickHit>& hits, bool multiToggle);
 
     PartDocument* partDoc_ = nullptr;
@@ -159,6 +198,7 @@ private:
     RenderStyleMode renderStyle_ = RenderStyleMode::ShadedWithEdges;
     SelectionFilterKind selectionFilter_ = SelectionFilterKind::NoFilter;
     EdgeChainIntent edgeChainIntent_ = EdgeChainIntent::SingleEdge;
+    PointSnapMode pointSnapMode_ = PointSnapMode::AutoInfer;
 
     // Camera (Orbit target + distance + orthonormal right/up/forward)
     Vec3 camTarget_{0.0, 0.0, 0.0};
@@ -167,17 +207,21 @@ private:
     Vec3 camUp_{0.0, 0.0, 1.0};
     bool orthographic_ = false;
 
-    // Mouse interaction state
+    // Mouse interaction & Rubber-band Box Selection state
     QPoint lastMousePos_;
     QPoint pressMousePos_;
     bool orbiting_ = false;
     bool panning_ = false;
     bool draggingManipulator_ = false;
     double manipDragStartVal_ = 0.0;
+    bool boxSelecting_ = false;
+    QPoint boxCurrentPos_;
 
-    // Dynamic Sectioning
+    // Dynamic Sectioning + Solid Section Cap Meshes
     bool sectionEnabled_ = false;
-    CoordinateSystem sectionPlane_ = CoordinateSystem::worldZX();
+    CoordinateSystem sectionPlane_{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}};
+    std::vector<RenderMesh> sectionCapMeshes_;
+    bool sectionCapDirty_ = true;
 
     // Preview & Analysis Overlays
     bool hasPreview_ = false;
@@ -187,16 +231,23 @@ private:
     std::vector<CurvatureCombTooth> curvatureComb_;
     QString heatmapTitle_;
     ScalarFieldStats heatmapStats_;
+    MeasurementOverlay3D measurementOverlay_;
 
-    // Selection & Hover
+    // Selection, Multi-Slot Highlights & Hover
     std::vector<TopoRef> selectedRefs_;
+    std::vector<TopoRef> slot1OrangeRefs_;
+    std::vector<TopoRef> slot2CyanRefs_;
     std::optional<PickHit> hoverHit_;
+    std::string hoverSnapBadge_;
 
-    // 3D Handle + On-Canvas Floating Input
+    // 3D Handle + On-Canvas Floating Input + Assembly 6-DOF Move Triad
     ManipulatorHandle3D manipulator_;
     QLineEdit* onCanvasInput_ = nullptr;
+    SafeTag assyMoveCompTag_ = kNullTag;
+    int activeAssyTriadAxis_ = 0; // 0=none, 1..3=Trans X/Y/Z, 4..6=Rot X/Y/Z
+    RigidTransform assyDragStartXf_ = RigidTransform::identity();
 
-    // Sketch Task State
+    // Sketch Task State + On-Cursor Dynamic Input Boxes
     Sketch* activeSketch_ = nullptr;
     SafeTag activeSketchFeatTag_ = kNullTag;
     SketchInteractiveTool sketchTool_ = SketchInteractiveTool::SelectAndDrag;
@@ -204,13 +255,19 @@ private:
     SketchSnapResult currentSnap_;
     std::vector<Vec2> strokePointsUV_;
     int draggingSketchPointId_ = 0;
+    int draggingSketchDimId_ = 0;
+    std::vector<std::pair<int, bool>> pickedSketchEntities_; // {id, isPoint}
+    QLineEdit* dynInput1_ = nullptr;
+    QLineEdit* dynInput2_ = nullptr;
 
     // OpenGL Shaders & Buffers
     std::unique_ptr<QOpenGLShaderProgram> solidShader_;
     std::unique_ptr<QOpenGLShaderProgram> lineShader_;
+    std::unique_ptr<QOpenGLShaderProgram> hudShader_;
     unsigned int vao_ = 0;
     unsigned int vbo_ = 0;
     unsigned int ebo_ = 0;
+    unsigned int hudTex_ = 0;
     bool glReady_ = false;
 };
 

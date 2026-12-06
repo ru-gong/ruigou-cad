@@ -2798,6 +2798,158 @@ SketchSnapResult SketchSolverAndTools::snapCursor(
     return res;
 }
 
+SketchSnapResult SketchSolverAndTools::snapCursorWith3DBackground(
+    const Sketch& sketch,
+    const Vec2& rawCursorUV,
+    double snapRadiusMm,
+    const std::vector<const BrepBody*>& backgroundBodies,
+    const std::optional<Vec2>& strokeStartUV,
+    double gridSpacingMm) {
+    SketchSnapResult res = snapCursor(sketch, rawCursorUV, snapRadiusMm, strokeStartUV, gridSpacingMm);
+
+    // High-priority 2D sketch snaps (Origin, Endpoint, Center, Midpoint, Quadrant, Intersection) always win
+    if (res.kind == SketchSnapKind::Origin ||
+        res.kind == SketchSnapKind::Endpoint ||
+        res.kind == SketchSnapKind::Center ||
+        res.kind == SketchSnapKind::Midpoint ||
+        res.kind == SketchSnapKind::Quadrant ||
+        res.kind == SketchSnapKind::Intersection) {
+        return res;
+    }
+
+    if (backgroundBodies.empty()) {
+        return res;
+    }
+
+    const double tol = std::max(1e-6, snapRadiusMm);
+    const CoordinateSystem& frame = sketch.plane();
+    const Vec3 planeN = frame.zAxis.normalized();
+
+    double bestPrimaryDist = tol;
+    SketchSnapKind bestPrimaryKind = SketchSnapKind::None;
+    Vec2 bestPrimaryUV = rawCursorUV;
+    std::string bestPrimaryBadge;
+
+    double bestMidDist = tol;
+    bool found3DMid = false;
+    Vec2 bestMidUV = rawCursorUV;
+
+    for (const BrepBody* body : backgroundBodies) {
+        if (!body || body->isNull()) {
+            continue;
+        }
+
+        // 1. 3D Vertices -> "3D端点"
+        const int nVerts = body->vertexCount();
+        for (int vIdx = 1; vIdx <= nVerts; ++vIdx) {
+            const Vec2 uv = frame.projectToUV(body->vertexPoint(vIdx));
+            const double d = (rawCursorUV - uv).length();
+            if (d <= bestPrimaryDist) {
+                bestPrimaryDist = d;
+                bestPrimaryKind = SketchSnapKind::Endpoint;
+                bestPrimaryUV = uv;
+                bestPrimaryBadge = "3D端点";
+            }
+        }
+
+        // 2. 3D Edges: Circular/Elliptic centers -> "3D圆心", open endpoints -> "3D端点", open midpoints -> "3D中点"
+        const int nEdges = body->edgeCount();
+        for (int eIdx = 1; eIdx <= nEdges; ++eIdx) {
+            const EdgeInspectionInfo ei = body->inspectEdge(eIdx);
+            if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+                const Vec2 cUV = frame.projectToUV(ei.centerPt);
+                const double dc = (rawCursorUV - cUV).length();
+                if (dc <= bestPrimaryDist) {
+                    bestPrimaryDist = dc;
+                    bestPrimaryKind = SketchSnapKind::Center;
+                    bestPrimaryUV = cUV;
+                    bestPrimaryBadge = "3D圆心";
+                }
+            }
+            if (!ei.closed && ei.lengthMm > 1e-6) {
+                for (const Vec3& epPt : {ei.startPt, ei.endPt}) {
+                    const Vec2 eUV = frame.projectToUV(epPt);
+                    const double de = (rawCursorUV - eUV).length();
+                    if (de <= bestPrimaryDist) {
+                        bestPrimaryDist = de;
+                        bestPrimaryKind = SketchSnapKind::Endpoint;
+                        bestPrimaryUV = eUV;
+                        bestPrimaryBadge = "3D端点";
+                    }
+                }
+                const Vec2 mUV = frame.projectToUV(ei.midPt);
+                const double dm = (rawCursorUV - mUV).length();
+                if (dm <= bestMidDist) {
+                    bestMidDist = dm;
+                    found3DMid = true;
+                    bestMidUV = mUV;
+                }
+            }
+        }
+
+        // 3. 3D Cylindrical / Conical / Spherical / Toroidal Hole & Boss Centers -> "3D圆心"
+        const int nFaces = body->faceCount();
+        for (int fIdx = 1; fIdx <= nFaces; ++fIdx) {
+            const FaceInspectionInfo fi = body->inspectFace(fIdx);
+            if (fi.kind == AnalyticSurfaceKind::Cylinder ||
+                fi.kind == AnalyticSurfaceKind::Cone ||
+                fi.kind == AnalyticSurfaceKind::Sphere ||
+                fi.kind == AnalyticSurfaceKind::Torus) {
+                Vec3 center3D = fi.localFrame.origin;
+                if (fi.kind == AnalyticSurfaceKind::Cylinder || fi.kind == AnalyticSurfaceKind::Cone) {
+                    const Vec3 axDir = fi.localFrame.zAxis.normalized();
+                    const double denom = axDir.dot(planeN);
+                    if (std::abs(denom) > 1e-3) {
+                        const double t = (frame.origin - fi.localFrame.origin).dot(planeN) / denom;
+                        center3D = fi.localFrame.origin + axDir * t;
+                    }
+                }
+                const Vec2 cUV = frame.projectToUV(center3D);
+                const double dc = (rawCursorUV - cUV).length();
+                if (dc <= bestPrimaryDist) {
+                    bestPrimaryDist = dc;
+                    bestPrimaryKind = SketchSnapKind::Center;
+                    bestPrimaryUV = cUV;
+                    bestPrimaryBadge = "3D圆心";
+                }
+            }
+        }
+    }
+
+    if (bestPrimaryKind != SketchSnapKind::None || found3DMid) {
+        res = SketchSnapResult{};
+        if (bestPrimaryKind != SketchSnapKind::None) {
+            res.kind = bestPrimaryKind;
+            res.snappedUV = bestPrimaryUV;
+            res.badgeLabel = bestPrimaryBadge;
+        } else {
+            res.kind = SketchSnapKind::Midpoint;
+            res.snappedUV = bestMidUV;
+            res.badgeLabel = "3D中点";
+        }
+        res.targetPointId = 0;
+        res.targetCurveId = 0;
+
+        if (strokeStartUV.has_value()) {
+            const Vec2 start = *strokeStartUV;
+            const Vec2 delta = res.snappedUV - start;
+            if (delta.length() > 1e-4) {
+                if (std::abs(delta.y) <= tol * 0.25) {
+                    res.inferredHorizontal = true;
+                    res.guideLineStartUV = start;
+                    res.guideLineEndUV = res.snappedUV;
+                } else if (std::abs(delta.x) <= tol * 0.25) {
+                    res.inferredVertical = true;
+                    res.guideLineStartUV = start;
+                    res.guideLineEndUV = res.snappedUV;
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
 // ============================================================================
 // SketchSolverAndTools::quickTrimAt & quickExtendAt
 // ============================================================================
@@ -3781,6 +3933,501 @@ int SketchSolverAndTools::project3DEdgeIntoSketch(Sketch& sketch, const BrepBody
     } catch (const Standard_Failure&) {
         return 0;
     }
+}
+
+std::vector<int> SketchSolverAndTools::project3DFaceLoopsIntoSketch(
+    Sketch& sketch,
+    const BrepBody& body,
+    int faceIndex) {
+    std::vector<int> createdCurves;
+    if (body.isNull() || faceIndex < 1 || faceIndex > body.faceCount()) {
+        return createdCurves;
+    }
+
+    const std::vector<int> boundaryEdges = body.faceBoundaryEdges(faceIndex);
+    createdCurves.reserve(boundaryEdges.size());
+    for (int eIdx : boundaryEdges) {
+        const int cid = project3DEdgeIntoSketch(sketch, body, eIdx);
+        if (cid > 0) {
+            createdCurves.push_back(cid);
+        }
+    }
+
+    // Weld coincident endpoints across the newly projected loop curves so connected loops share corner points!
+    std::vector<int> candidateEndpointIds;
+    for (int cid : createdCurves) {
+        const SketchCurveEntity* cv = sketch.findCurve(cid);
+        if (!cv) continue;
+        if (cv->type == SketchCurveType::LineSegment) {
+            candidateEndpointIds.push_back(cv->p1);
+            candidateEndpointIds.push_back(cv->p2);
+        } else if (cv->type == SketchCurveType::Arc) {
+            candidateEndpointIds.push_back(cv->p2);
+            candidateEndpointIds.push_back(cv->p3);
+        } else if (cv->type == SketchCurveType::Spline && cv->splinePoints.size() >= 2) {
+            candidateEndpointIds.push_back(cv->splinePoints.front());
+            candidateEndpointIds.push_back(cv->splinePoints.back());
+        }
+    }
+
+    std::map<int, int> remap;
+    std::vector<int> canonicalIds;
+    for (int pid : candidateEndpointIds) {
+        if (remap.count(pid)) continue;
+        const SketchPointEntity* pt = sketch.findPoint(pid);
+        if (!pt) continue;
+        int matchedCanon = 0;
+        for (int canonId : canonicalIds) {
+            const SketchPointEntity* canonPt = sketch.findPoint(canonId);
+            if (canonPt && (canonPt->pos - pt->pos).length() <= 1e-4) {
+                matchedCanon = canonId;
+                break;
+            }
+        }
+        if (matchedCanon > 0) {
+            remap[pid] = matchedCanon;
+        } else {
+            canonicalIds.push_back(pid);
+            remap[pid] = pid;
+        }
+    }
+
+    std::vector<int> orphans;
+    for (int cid : createdCurves) {
+        SketchCurveEntity* cv = sketch.findCurve(cid);
+        if (!cv) continue;
+        auto remapSlot = [&](int& slot) {
+            auto it = remap.find(slot);
+            if (it != remap.end() && it->second != slot) {
+                orphans.push_back(slot);
+                slot = it->second;
+            }
+        };
+        if (cv->type == SketchCurveType::LineSegment) {
+            remapSlot(cv->p1);
+            remapSlot(cv->p2);
+        } else if (cv->type == SketchCurveType::Arc) {
+            remapSlot(cv->p2);
+            remapSlot(cv->p3);
+        } else if (cv->type == SketchCurveType::Spline && cv->splinePoints.size() >= 2) {
+            remapSlot(cv->splinePoints.front());
+            remapSlot(cv->splinePoints.back());
+            cv->p1 = cv->splinePoints.front();
+            cv->p2 = cv->splinePoints.back();
+        }
+    }
+    cleanupOrphanPoints(sketch, orphans);
+
+    return createdCurves;
+}
+
+std::string SketchSolverAndTools::constraintDisplayNameZh(SketchConstraintKind kind) {
+    switch (kind) {
+        case SketchConstraintKind::Coincident:     return "重合";
+        case SketchConstraintKind::PointOnCurve:   return "点在曲线上";
+        case SketchConstraintKind::Tangent:        return "相切";
+        case SketchConstraintKind::Concentric:     return "同心";
+        case SketchConstraintKind::Parallel:       return "平行";
+        case SketchConstraintKind::Perpendicular:  return "垂直";
+        case SketchConstraintKind::Horizontal:     return "水平";
+        case SketchConstraintKind::Vertical:       return "竖直";
+        case SketchConstraintKind::Collinear:      return "共线";
+        case SketchConstraintKind::Midpoint:       return "中点";
+        case SketchConstraintKind::EqualLength:    return "等长";
+        case SketchConstraintKind::EqualRadius:    return "等半径";
+        case SketchConstraintKind::Symmetric:      return "对称";
+        case SketchConstraintKind::Fixed:          return "固定";
+        case SketchConstraintKind::ConstantAngle:  return "恒定角度";
+        case SketchConstraintKind::ConstantLength: return "恒定长度";
+        case SketchConstraintKind::Slope:          return "斜率";
+        case SketchConstraintKind::Uniform:        return "均匀比例";
+        case SketchConstraintKind::NonUniform:     return "非均匀比例";
+    }
+    return "几何约束";
+}
+
+Result<int> SketchSolverAndTools::applyInteractiveConstraint(
+    Sketch& sketch,
+    SketchConstraintKind kind,
+    const std::vector<std::pair<int, bool>>& pickedEntityIdAndIsPoint) {
+    // Deduplicate identical {id, isPoint} picks while preserving pick order
+    std::vector<std::pair<int, bool>> picks;
+    picks.reserve(pickedEntityIdAndIsPoint.size());
+    for (const auto& item : pickedEntityIdAndIsPoint) {
+        if (item.first <= 0) continue;
+        if (std::find(picks.begin(), picks.end(), item) == picks.end()) {
+            picks.push_back(item);
+        }
+    }
+
+    if (picks.empty()) {
+        return Result<int>::failure(ErrorCode::InvalidInput, "请先在草图中选择要添加约束的点或曲线对象");
+    }
+
+    for (const auto& [id, isPt] : picks) {
+        if (isPt) {
+            if (!sketch.findPoint(id)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "所选草图点不存在或已被删除");
+            }
+        } else {
+            if (!sketch.findCurve(id)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "所选草图曲线不存在或已被删除");
+            }
+        }
+    }
+
+    auto isLineCurve = [&](int id) -> bool {
+        const auto* cv = sketch.findCurve(id);
+        return cv && cv->type == SketchCurveType::LineSegment;
+    };
+    auto isCircOrArcCurve = [&](int id) -> bool {
+        const auto* cv = sketch.findCurve(id);
+        return cv && (cv->type == SketchCurveType::Circle || cv->type == SketchCurveType::Arc);
+    };
+    auto hasCenterCurve = [&](int id) -> bool {
+        const auto* cv = sketch.findCurve(id);
+        return cv && (cv->type == SketchCurveType::Circle ||
+                      cv->type == SketchCurveType::Arc ||
+                      cv->type == SketchCurveType::Ellipse);
+    };
+
+    int lastAddedId = 0;
+
+    switch (kind) {
+        case SketchConstraintKind::Horizontal:
+        case SketchConstraintKind::Vertical: {
+            const std::string label = constraintDisplayNameZh(kind);
+            if (picks.size() == 2 && picks[0].second && picks[1].second) {
+                SketchConstraint c;
+                c.kind = kind;
+                c.entityA = picks[0].first;
+                c.entityB = picks[1].first;
+                c.entityAIsPoint = true;
+                c.entityBIsPoint = true;
+                lastAddedId = sketch.addConstraint(c);
+                break;
+            }
+            bool allValidLinesOrEllipses = true;
+            for (const auto& [id, isPt] : picks) {
+                const auto* cv = isPt ? nullptr : sketch.findCurve(id);
+                if (!cv || (cv->type != SketchCurveType::LineSegment && cv->type != SketchCurveType::Ellipse)) {
+                    allValidLinesOrEllipses = false;
+                    break;
+                }
+            }
+            if (!allValidLinesOrEllipses) {
+                return Result<int>::failure(
+                    ErrorCode::InvalidInput,
+                    label + "约束需要选择 1 条直线段（或椭圆），或选择 2 个草图点进行对齐");
+            }
+            for (const auto& [id, isPt] : picks) {
+                (void)isPt;
+                SketchConstraint c;
+                c.kind = kind;
+                c.entityA = id;
+                c.entityAIsPoint = false;
+                lastAddedId = sketch.addConstraint(c);
+            }
+            break;
+        }
+
+        case SketchConstraintKind::Fixed: {
+            for (const auto& [id, isPt] : picks) {
+                SketchConstraint c;
+                c.kind = SketchConstraintKind::Fixed;
+                c.entityA = id;
+                c.entityAIsPoint = isPt;
+                lastAddedId = sketch.addConstraint(c);
+            }
+            break;
+        }
+
+        case SketchConstraintKind::Coincident: {
+            if (picks.size() != 2) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "重合约束需要选择 2 个草图对象（点与点、点与曲线、或两个圆/圆弧）");
+            }
+            const auto [idA, ptA] = picks[0];
+            const auto [idB, ptB] = picks[1];
+            const bool valid =
+                (ptA && ptB) ||
+                (ptA != ptB) ||
+                (!ptA && !ptB && isCircOrArcCurve(idA) && isCircOrArcCurve(idB));
+            if (!valid) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "重合约束仅支持：点+点、点+曲线、或两个圆/圆弧");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Coincident;
+            c.entityA = idA;
+            c.entityB = idB;
+            c.entityAIsPoint = ptA;
+            c.entityBIsPoint = ptB;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::PointOnCurve: {
+            if (picks.size() != 2 || picks[0].second == picks[1].second) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "点在曲线上约束需要选择 1 个草图点和 1 条曲线");
+            }
+            const int ptId = picks[0].second ? picks[0].first : picks[1].first;
+            const int cvId = picks[0].second ? picks[1].first : picks[0].first;
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::PointOnCurve;
+            c.entityA = ptId;
+            c.entityB = cvId;
+            c.entityAIsPoint = true;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Tangent: {
+            if (picks.size() != 2 || picks[0].second || picks[1].second) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 2 条曲线（直线与圆/圆弧/椭圆，或两个圆/圆弧）");
+            }
+            const int idA = picks[0].first;
+            const int idB = picks[1].first;
+            const bool valid =
+                (isLineCurve(idA) && hasCenterCurve(idB)) ||
+                (hasCenterCurve(idA) && isLineCurve(idB)) ||
+                (isCircOrArcCurve(idA) && isCircOrArcCurve(idB));
+            if (!valid) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 1 条直线与 1 个圆/圆弧/椭圆，或 2 个圆/圆弧");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Tangent;
+            c.entityA = idA;
+            c.entityB = idB;
+            c.entityAIsPoint = false;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Concentric: {
+            if (picks.size() != 2 || picks[0].second || picks[1].second ||
+                !hasCenterCurve(picks[0].first) || !hasCenterCurve(picks[1].first)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "同心约束需要选择 2 个圆、圆弧或椭圆");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Concentric;
+            c.entityA = picks[0].first;
+            c.entityB = picks[1].first;
+            c.entityAIsPoint = false;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Parallel:
+        case SketchConstraintKind::Perpendicular:
+        case SketchConstraintKind::Collinear: {
+            const std::string label = constraintDisplayNameZh(kind);
+            if (picks.size() != 2 || picks[0].second || picks[1].second ||
+                !isLineCurve(picks[0].first) || !isLineCurve(picks[1].first)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, label + "约束需要选择 2 条直线段");
+            }
+            SketchConstraint c;
+            c.kind = kind;
+            c.entityA = picks[0].first;
+            c.entityB = picks[1].first;
+            c.entityAIsPoint = false;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Midpoint: {
+            if (picks.size() != 2 || picks[0].second == picks[1].second) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "中点约束需要选择 1 个草图点和 1 条直线段（或圆弧）");
+            }
+            const int ptId = picks[0].second ? picks[0].first : picks[1].first;
+            const int cvId = picks[0].second ? picks[1].first : picks[0].first;
+            const auto* cv = sketch.findCurve(cvId);
+            if (!cv || (cv->type != SketchCurveType::LineSegment && cv->type != SketchCurveType::Arc)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "中点约束的目标曲线必须是直线段或圆弧");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Midpoint;
+            c.entityA = ptId;
+            c.entityB = cvId;
+            c.entityAIsPoint = true;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::EqualLength: {
+            if (picks.size() != 2 || picks[0].second || picks[1].second) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "等长约束需要选择 2 条曲线（如两条直线段或圆弧）");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::EqualLength;
+            c.entityA = picks[0].first;
+            c.entityB = picks[1].first;
+            c.entityAIsPoint = false;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::EqualRadius: {
+            if (picks.size() != 2 || picks[0].second || picks[1].second ||
+                !hasCenterCurve(picks[0].first) || !hasCenterCurve(picks[1].first)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "等半径约束需要选择 2 个圆或圆弧");
+            }
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::EqualRadius;
+            c.entityA = picks[0].first;
+            c.entityB = picks[1].first;
+            c.entityAIsPoint = false;
+            c.entityBIsPoint = false;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Symmetric: {
+            if (picks.size() != 3) {
+                return Result<int>::failure(
+                    ErrorCode::InvalidInput,
+                    "对称约束需要依次选择 3 个对象：2 个对称对象（点/直线/圆弧）与 1 条对称中心线（或中心点）");
+            }
+            std::vector<int> ptIds;
+            std::vector<int> lineIds;
+            std::vector<int> circIds;
+            for (const auto& [id, isPt] : picks) {
+                if (isPt) {
+                    ptIds.push_back(id);
+                } else if (isLineCurve(id)) {
+                    lineIds.push_back(id);
+                } else if (isCircOrArcCurve(id)) {
+                    circIds.push_back(id);
+                }
+            }
+
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Symmetric;
+            if (ptIds.size() == 2 && lineIds.size() == 1) {
+                c.entityA = ptIds[0];
+                c.entityB = ptIds[1];
+                c.entityC = lineIds[0];
+                c.entityAIsPoint = true;
+                c.entityBIsPoint = true;
+            } else if (ptIds.size() == 3) {
+                c.entityA = ptIds[0];
+                c.entityB = ptIds[1];
+                c.entityC = ptIds[2];
+                c.entityAIsPoint = true;
+                c.entityBIsPoint = true;
+            } else if (circIds.size() == 2 && lineIds.size() == 1) {
+                c.entityA = circIds[0];
+                c.entityB = circIds[1];
+                c.entityC = lineIds[0];
+                c.entityAIsPoint = false;
+                c.entityBIsPoint = false;
+            } else if (lineIds.size() == 3) {
+                c.entityA = lineIds[0];
+                c.entityB = lineIds[1];
+                c.entityC = lineIds[2];
+                c.entityAIsPoint = false;
+                c.entityBIsPoint = false;
+            } else {
+                return Result<int>::failure(
+                    ErrorCode::InvalidInput,
+                    "对称约束仅支持：(2个点 + 1条对称轴直线)、(3个点)、(2条直线 + 第3条对称轴直线) 或 (2个圆/圆弧 + 1条对称轴直线)");
+            }
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::ConstantAngle: {
+            if (picks.size() == 1 && !picks[0].second && isLineCurve(picks[0].first)) {
+                const auto* cv = sketch.findCurve(picks[0].first);
+                const Vec2 d = sketch.findPoint(cv->p2)->pos - sketch.findPoint(cv->p1)->pos;
+                SketchConstraint c;
+                c.kind = SketchConstraintKind::ConstantAngle;
+                c.entityA = cv->id;
+                c.entityAIsPoint = false;
+                c.auxValue = std::atan2(d.y, d.x) * kRadToDeg;
+                lastAddedId = sketch.addConstraint(c);
+            } else if (picks.size() == 2 && !picks[0].second && !picks[1].second &&
+                       isLineCurve(picks[0].first) && isLineCurve(picks[1].first)) {
+                const auto* cvA = sketch.findCurve(picks[0].first);
+                const auto* cvB = sketch.findCurve(picks[1].first);
+                const Vec2 dA = sketch.findPoint(cvA->p2)->pos - sketch.findPoint(cvA->p1)->pos;
+                const Vec2 dB = sketch.findPoint(cvB->p2)->pos - sketch.findPoint(cvB->p1)->pos;
+                SketchConstraint c;
+                c.kind = SketchConstraintKind::ConstantAngle;
+                c.entityA = cvA->id;
+                c.entityB = cvB->id;
+                c.entityAIsPoint = false;
+                c.entityBIsPoint = false;
+                c.auxValue = std::atan2(dA.cross(dB), dA.dot(dB)) * kRadToDeg;
+                lastAddedId = sketch.addConstraint(c);
+            } else {
+                return Result<int>::failure(ErrorCode::InvalidInput, "恒定角度约束需要选择 1 条或 2 条直线段");
+            }
+            break;
+        }
+
+        case SketchConstraintKind::ConstantLength: {
+            if (picks.size() == 1 && !picks[0].second && isLineCurve(picks[0].first)) {
+                const auto* cv = sketch.findCurve(picks[0].first);
+                const double len = (sketch.findPoint(cv->p2)->pos - sketch.findPoint(cv->p1)->pos).length();
+                SketchConstraint c;
+                c.kind = SketchConstraintKind::ConstantLength;
+                c.entityA = cv->id;
+                c.entityAIsPoint = false;
+                c.auxValue = len;
+                lastAddedId = sketch.addConstraint(c);
+            } else if (picks.size() == 2 && picks[0].second && picks[1].second) {
+                const double len = (sketch.findPoint(picks[1].first)->pos - sketch.findPoint(picks[0].first)->pos).length();
+                SketchConstraint c;
+                c.kind = SketchConstraintKind::ConstantLength;
+                c.entityA = picks[0].first;
+                c.entityB = picks[1].first;
+                c.entityAIsPoint = true;
+                c.entityBIsPoint = true;
+                c.auxValue = len;
+                lastAddedId = sketch.addConstraint(c);
+            } else {
+                return Result<int>::failure(ErrorCode::InvalidInput, "恒定长度约束需要选择 1 条直线段或 2 个草图点");
+            }
+            break;
+        }
+
+        case SketchConstraintKind::Slope: {
+            if (picks.size() != 1 || picks[0].second || !isLineCurve(picks[0].first)) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "斜率约束需要选择 1 条直线段");
+            }
+            const auto* cv = sketch.findCurve(picks[0].first);
+            const Vec2 d = sketch.findPoint(cv->p2)->pos - sketch.findPoint(cv->p1)->pos;
+            SketchConstraint c;
+            c.kind = SketchConstraintKind::Slope;
+            c.entityA = cv->id;
+            c.entityAIsPoint = false;
+            c.auxValue = (std::abs(d.x) > 1e-6) ? (d.y / d.x) : 1e6;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+
+        case SketchConstraintKind::Uniform:
+        case SketchConstraintKind::NonUniform: {
+            if (picks.size() != 1 || picks[0].second) {
+                return Result<int>::failure(ErrorCode::InvalidInput, "比例约束需要选择 1 条样条或椭圆曲线");
+            }
+            SketchConstraint c;
+            c.kind = kind;
+            c.entityA = picks[0].first;
+            c.entityAIsPoint = false;
+            c.auxValue = 1.0;
+            lastAddedId = sketch.addConstraint(c);
+            break;
+        }
+    }
+
+    const SketchSolveReport report = solve(sketch);
+    return Result<int>::success(lastAddedId, report.statusTextZh);
 }
 
 // ============================================================================
