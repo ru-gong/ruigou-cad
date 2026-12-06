@@ -107,6 +107,9 @@ public:
         const std::string& instanceName = "",
         const RigidTransform& initialXf = RigidTransform::identity());
 
+    // Insert an occurrence with its placement expressed in the parent's coordinates.
+    SafeTag addComponentUnder(SafeTag parentTag, std::shared_ptr<PartDocument> part,
+                              const std::string& instanceName, const RigidTransform& localXf);
     bool removeComponent(SafeTag instanceTag);
     [[nodiscard]] AssemblyComponent* findComponent(SafeTag instanceTag);
     [[nodiscard]] const AssemblyComponent* findComponent(SafeTag instanceTag) const;

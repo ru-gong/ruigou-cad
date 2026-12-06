@@ -8,6 +8,9 @@
 #include "ugnx/sketch/sketch_solver.h"
 #include "ugnx/ui/horizon_theme.h"
 #include "ugnx/ui/ui_design_tokens.h"
+#include <QElapsedTimer>
+#include <QImage>
+#include <QLineF>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -21,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace ugnx::ui {
@@ -82,6 +86,63 @@ enum class SketchInteractiveTool {
     RapidDimensionSmart,
 };
 
+enum class OverlayColor : std::uint8_t { Slot1, Slot2, Amber, AxisX, AxisY, AxisZ, Neutral, Dim, Success };
+
+struct OverlaySeg {
+    Vec3 a, b;
+    OverlayColor color = OverlayColor::Slot1;
+    float widthPx = 2.0f;
+    Qt::PenStyle style = Qt::SolidLine;
+    bool arrowA = false, arrowB = false;
+    bool halo = true;
+    // For a view-scaled tick, b defines its direction from a.
+    float lengthPx = 0;
+};
+struct OverlayArrow {
+    Vec3 origin, dir;
+    float lengthPx = 56.f;
+    OverlayColor color = OverlayColor::Amber;
+    QString tag, vcKey;
+};
+struct OverlayArc {
+    Vec3 center, e1, e2;
+    double sweepRad = 0;
+    float radiusPx = 48.f;
+    OverlayColor color = OverlayColor::Slot1;
+    bool fillSector = true;
+    Qt::PenStyle style = Qt::SolidLine;
+};
+enum class MarkerShape : std::uint8_t { Dot, Ring, Cross, Target, Cog, RightAngle, PlaneGlyph, CenterCross };
+struct OverlayMarker {
+    Vec3 p;
+    MarkerShape shape = MarkerShape::Dot;
+    OverlayColor color = OverlayColor::Slot1;
+    float sizePx = 10.f;
+    Vec3 aux1{}, aux2{};
+};
+struct OverlayBox {
+    Vec3 corner[8];
+    OverlayColor color = OverlayColor::Amber;
+    bool dims = true;
+    Vec3 axis[3];
+    double len[3];
+};
+struct OverlayQuad {
+    Vec3 center, u, v;
+    float halfPx = 60.f;
+    OverlayColor color = OverlayColor::Amber;
+    float fillAlpha = 0.14f;
+};
+struct OverlayLabel {
+    Vec3 anchor;
+    QString main, sub;
+    OverlayColor accent = OverlayColor::Slot1;
+    bool primary = false;
+    QPointF preferredOffsetPx{56, -40};
+    Vec3 radialDirection{};
+    float radialAnchorPx = 0;
+};
+
 struct MeasurementOverlay3D {
     bool active = false;
     bool isDualEntity = false;
@@ -95,6 +156,28 @@ struct MeasurementOverlay3D {
     double secondaryAngleDeg = 0.0;
     QString badgeText;
     QString subBadgeText;
+    int schema = 1;
+    std::vector<OverlaySeg> segs;
+    std::vector<OverlayArrow> arrows;
+    std::vector<OverlayArc> arcs;
+    std::vector<OverlayMarker> markers;
+    std::vector<OverlayBox> boxes;
+    std::vector<OverlayQuad> quads;
+    std::vector<OverlayLabel> labels;
+    int pinId = 0;
+    QString pinTag;
+    std::uint64_t shapeRevision = 0;
+    bool stale = false;
+};
+
+struct ImportProgressViewState {
+    bool visible = false;
+    bool finished = false;
+    bool failed = false;
+    bool canceling = false;
+    QString titleText, stageText;
+    int percent = 0;
+    QString etaText, detailError;
 };
 
 struct ManipulatorHandle3D {
@@ -194,6 +277,15 @@ public:
     void hideManipulator();
     void setMeasurementOverlay(const MeasurementOverlay3D& overlay);
     void clearMeasurementOverlay();
+    void setConstructionHighlights(const std::vector<TopoRef>& amberRefs);
+    int pinMeasurement(MeasurementOverlay3D ov);
+    void unpinMeasurement(int pinId);
+    void clearPinnedMeasurements();
+    [[nodiscard]] const std::vector<MeasurementOverlay3D>& pinnedMeasurements() const noexcept { return pinnedOverlays_; }
+    void markPinnedStale(std::uint64_t currentShapeRevision);
+    void setImportProgressState(const ImportProgressViewState& state);
+    void clearImportProgressState();
+    [[nodiscard]] const ImportProgressViewState& importProgressState() const noexcept { return importProgress_; }
 
     // Multi-Slot Selection Access (Slot 1 Orange #F57C00 vs Slot 2 Cyan #0284C7) + Assembly 6-DOF Move
     [[nodiscard]] const std::vector<TopoRef>& currentSelection() const noexcept { return selectedRefs_; }
@@ -238,6 +330,10 @@ public:
     [[nodiscard]] static bool viewCubeLabelVisible(double facing) noexcept { return facing >= 0.30; }
 
 signals:
+    void pinnedMeasurementsChanged(int count);
+    void vectorArrowDoubleClicked(const QString& vcKey);
+    void importCancelRequested();
+    void importErrorDetailsRequested(const QString& detailError);
     void nurbsPoleMoved(int uIndex, int vIndex, const Vec3& newWorldPos, const NurbsControlGrid& updatedGrid);
     void middleButtonClicked();
     void contextMenuRequestedAt(const QPoint& globalPos, const std::optional<PickHit>& topHit);
@@ -301,6 +397,17 @@ private:
     void drawDatumCsysOverlay(QPainter& painter);
     void drawManipulatorOverlay(QPainter& painter);
     void drawMeasurementOverlay(QPainter& painter);
+    struct OverlayLayout;
+    void drawLegacyMeasurement(QPainter& painter, const MeasurementOverlay3D& ov, OverlayLayout& layout);
+    void drawOverlayPrimitives(QPainter& painter, const MeasurementOverlay3D& ov, double alphaScale,
+                               OverlayLayout& layout);
+    void drawOverlayLabel(QPainter& painter, const MeasurementOverlay3D& ov, QPointF anchor,
+                          QPointF offset, QString main, QString sub, QColor accent, bool primary,
+                          bool compact, OverlayLayout& layout, QPointF radialDirection = {});
+    QString liveArrowAt(QPointF pos) const;
+    void drawMeasurementAndImportControls(QPainter& painter);
+    void drawImportProgressCard(QPainter& painter, const QRectF& pinPill);
+    void requestImportCancel();
     void drawBoxSelectionOverlay(QPainter& painter);
     void drawExplosionTracesAndTriad(QPainter& painter);
     void drawSketchCanvasOverlay(QPainter& painter);
@@ -395,11 +502,24 @@ private:
     QString heatmapTitle_;
     ScalarFieldStats heatmapStats_;
     MeasurementOverlay3D measurementOverlay_;
+    std::vector<MeasurementOverlay3D> pinnedOverlays_;
+    int nextPinId_ = 1, hoveredPinId_ = 0;
+    struct PinLabelHit { QRectF rect; int id; QString value; };
+    std::vector<PinLabelHit> pinLabelHits_;
+    std::vector<std::pair<QLineF, QString>> liveArrowHits_;
+    QRectF pinClearRect_;
+    ImportProgressViewState importProgress_;
+    QWidget* importCard_ = nullptr;
+    QRectF importCardRect_, importActionRect_, importDetailsRect_;
+    QElapsedTimer importElapsed_, importFinishedElapsed_;
+    QTimer importHudTimer_;
+    bool suppressImportCompletion_ = false;
 
     // Selection, Multi-Slot Highlights & Hover
     std::vector<TopoRef> selectedRefs_;
     std::vector<TopoRef> slot1OrangeRefs_;
     std::vector<TopoRef> slot2CyanRefs_;
+    std::vector<TopoRef> slot3AmberRefs_;
     std::optional<PickHit> hoverHit_;
     std::string hoverSnapBadge_;
 
@@ -449,9 +569,24 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> solidShader_;
     std::unique_ptr<QOpenGLShaderProgram> lineShader_;
     std::unique_ptr<QOpenGLShaderProgram> hudShader_;
+    struct GpuMeshEntry {
+        GLuint solidVbo = 0, solidEbo = 0, sharpEdgeVbo = 0, allEdgeVbo = 0;
+        GLsizei sharpVertCount = 0, allVertCount = 0;
+        std::unordered_map<int, std::pair<GLint, GLsizei>> edgeSliceByIdx;
+        std::uint64_t lastUse = 0;
+    };
+    std::unordered_map<std::uint64_t, GpuMeshEntry> gpuMeshCache_;
+    std::uint64_t gpuUseClock_ = 0;
+    GpuMeshEntry& gpuEntry(std::uint64_t revision);
+    void deleteGpuEntry(const GpuMeshEntry& entry);
+    void releaseGlResources();
+    QMetaObject::Connection contextDestruction_;
+    QImage hudBuffer_;
+    int hudTexW_ = 0, hudTexH_ = 0;
     unsigned int vao_ = 0;
     unsigned int vbo_ = 0;
     unsigned int ebo_ = 0;
+    unsigned int screenQuadVbo_ = 0;
     unsigned int hudTex_ = 0;
     bool glReady_ = false;
     QSize captureSize_;

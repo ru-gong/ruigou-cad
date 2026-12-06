@@ -7,12 +7,14 @@
 #include <QCursor>
 #include <QHeaderView>
 #include <QMenu>
+#include <QRegularExpression>
 #include <QStyle>
 #include <QTabBar>
 #include <QToolTip>
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <numeric>
 
 namespace ugnx::ui {
 
@@ -192,7 +194,17 @@ void StepCueBanner::paintEvent(QPaintEvent*) {
     p.setFont(ds::uiFont(ds::type::body, QFont::DemiBold));
     p.setPen(pal.textPrimary);
     const QRect titleRect(x,0,width()-x-ds::space::xs,22);
-    p.drawText(titleRect, Qt::AlignVCenter, p.fontMetrics().elidedText(title, Qt::ElideRight, titleRect.width()));
+    const auto fitLine = [&p](const QRect& box, const QString& text) {
+        if (box.width() <= 0) return;
+        const int naturalWidth = std::max(box.width(),p.fontMetrics().horizontalAdvance(text));
+        p.save();
+        p.translate(box.topLeft());
+        p.scale(qreal(box.width()) / naturalWidth,1);
+        p.drawText(QRect(0,0,naturalWidth,box.height()),Qt::AlignVCenter,text);
+        p.restore();
+    };
+    if (property("measureCue").toBool()) fitLine(titleRect,title);
+    else p.drawText(titleRect, Qt::AlignVCenter, p.fontMetrics().elidedText(title, Qt::ElideRight, titleRect.width()));
 
     // Keep each shortcut beside its action when the dock narrows. The complete hint is also accessible.
     const QString mb2 = QStringLiteral("MB2"), enter = QStringLiteral("Enter"), esc = QStringLiteral("Esc");
@@ -204,19 +216,43 @@ void StepCueBanner::paintEvent(QPaintEvent*) {
     p.setFont(ds::uiFont(ds::type::caption));
     p.setPen(pal.textSecondary);
     const QFontMetrics fm = p.fontMetrics();
+    if (shortcutsAt < 0) {
+        // A controller-supplied hint carries its own keycaps and actions.
+        static const QRegularExpression token(QStringLiteral(R"(\[([^\]]+)\]|([^\[]+)|\[)"));
+        qreal naturalWidth = 0;
+        const auto tokens = token.globalMatch(state_.nextHint);
+        for (const auto& match : tokens)
+            naturalWidth += match.hasCaptured(1) ? keyWidth(match.captured(1)) : fm.horizontalAdvance(match.captured());
+        p.save();
+        p.translate(ds::space::md,0);
+        p.scale(std::min<qreal>(1,std::max(1,width()-2*ds::space::md)/std::max<qreal>(1,naturalWidth)),1);
+        qreal left = 0;
+        for (const auto& match : tokens) {
+            if (match.hasCaptured(1)) left += paintKey(p,{left,23},match.captured(1),pal);
+            else {
+                const auto text = match.captured();
+                const int span = fm.horizontalAdvance(text);
+                p.drawText(QRectF(left,22,span,20),Qt::AlignVCenter,text);
+                left += span;
+            }
+        }
+        p.restore();
+        return;
+    }
     const QString advanceLabel = advance + separator;
     const int actionsWidth = qCeil(keyWidth(mb2)) + ds::space::xxs + qCeil(keyWidth(enter)) + ds::space::xs
         + fm.horizontalAdvance(advanceLabel) + qCeil(keyWidth(esc)) + ds::space::xs + fm.horizontalAdvance(cancel);
     const int detailWidth = std::max(0, width() - 2 * ds::space::md - ds::space::xs - actionsWidth);
     const auto customAt = detail.indexOf(separator);
     QString shown = detail.left(customAt);
-    if (customAt >= 0) {
+    if (property("measureCue").toBool()) shown = detail;
+    else if (customAt >= 0) {
         const QString custom = fm.elidedText(detail.sliced(customAt + separator.size()), Qt::ElideRight,
             std::max(0, detailWidth - fm.horizontalAdvance(shown + separator)));
         if (!custom.isEmpty()) shown += separator + custom;
     }
     int hintX = ds::space::md;
-    p.drawText(QRect(hintX,22,detailWidth,20), Qt::AlignVCenter, shown);
+    fitLine(QRect(hintX,22,detailWidth,20),shown);
     hintX += std::min(detailWidth, fm.horizontalAdvance(shown)) + ds::space::xs;
     hintX += qCeil(paintKey(p, {qreal(hintX),23}, mb2, pal)) + ds::space::xxs;
     hintX += qCeil(paintKey(p, {qreal(hintX),23}, enter, pal)) + ds::space::xs;
@@ -478,11 +514,12 @@ void ScrubLabel::mouseReleaseEvent(QMouseEvent* event) {
 DataTableBox::DataTableBox(QWidget* parent) : QTableWidget(parent) {
     setObjectName(QStringLiteral("NxDataTable"));
     verticalHeader()->hide();
-    verticalHeader()->setMinimumSectionSize(ds::size::compactH);
+    verticalHeader()->setMinimumSectionSize(1);
     verticalHeader()->setDefaultSectionSize(ds::size::compactH);
     verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     horizontalHeader()->setStretchLastSection(false);
+    horizontalHeader()->setMinimumSectionSize(0);
     horizontalHeader()->setFont(ds::uiFont(ds::type::caption, QFont::DemiBold));
     setAlternatingRowColors(true);
     setSelectionMode(QAbstractItemView::NoSelection);
@@ -506,7 +543,6 @@ void DataTableBox::setRows(const QList<QStringList>& rows) {
         for (int col = 0; col < columnCount(); ++col) {
             const QString value = rows[row].value(col);
             auto* item = new QTableWidgetItem(value);
-            if (plainNumber(value)) item->setFont(ds::numericFont());
             item->setToolTip(value);
             setItem(row, col, item);
         }
@@ -515,6 +551,8 @@ void DataTableBox::setRows(const QList<QStringList>& rows) {
 }
 
 void DataTableBox::updateColumnLayout() {
+    const bool proportional = !columnRatios_.isEmpty() && columnRatios_.size() == columnCount();
+    setHorizontalScrollBarPolicy(proportional ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
     for (int col = 0; col < columnCount(); ++col) {
         bool numeric = rowCount() > 0;
         for (int row = 0; numeric && row < rowCount(); ++row) {
@@ -523,18 +561,74 @@ void DataTableBox::updateColumnLayout() {
         }
         const auto alignment = (col < alignments_.size() && alignments_[col] != Qt::Alignment{}
             ? alignments_[col] : numeric ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter;
-        horizontalHeader()->setSectionResizeMode(col, col >= 2 && numeric
+        horizontalHeader()->setSectionResizeMode(col, proportional ? QHeaderView::Fixed : col >= 2 && numeric
             ? QHeaderView::Stretch : QHeaderView::ResizeToContents);
         if (auto* header = horizontalHeaderItem(col)) header->setTextAlignment(alignment);
         for (int row = 0; row < rowCount(); ++row) {
-            if (auto* cell = item(row, col)) cell->setTextAlignment(alignment);
+            if (auto* cell = item(row, col)) {
+                cell->setTextAlignment(alignment);
+                const auto weight = emphasisRows_.contains(row) ? QFont::DemiBold : QFont::Normal;
+                cell->setFont(alignment.testFlag(Qt::AlignRight) ? ds::numericFont(8.5, weight)
+                                                               : ds::uiFont(ds::type::body, weight));
+            }
         }
     }
+    resizeRatioColumns();
     updateGeometry();
+}
+
+void DataTableBox::setColumnRatios(const QList<int>& ratios) {
+    columnRatios_ = ratios;
+    if (std::any_of(ratios.begin(), ratios.end(), [](int ratio) { return ratio < 0; }) ||
+        std::none_of(ratios.begin(), ratios.end(), [](int ratio) { return ratio > 0; }))
+        columnRatios_.clear();
+    updateColumnLayout();
+}
+
+void DataTableBox::resizeRatioColumns() {
+    if (columnRatios_.isEmpty() || columnRatios_.size() != columnCount()) return;
+    const qint64 total = std::accumulate(columnRatios_.begin(), columnRatios_.end(), qint64{0});
+    const int width = viewport()->width();
+    int remaining = width;
+    for (int col = 0; col < columnCount(); ++col) {
+        const int pixels = col + 1 == columnCount() ? remaining : int(qint64(width) * columnRatios_[col] / total);
+        setColumnWidth(col, pixels);
+        remaining -= pixels;
+    }
+}
+
+void DataTableBox::resizeEvent(QResizeEvent* event) {
+    QTableWidget::resizeEvent(event);
+    resizeRatioColumns();
+}
+
+void DataTableBox::setEmphasisRow(int row, bool on) {
+    if (row < 0 || emphasisRows_.contains(row) == on) return;
+    if (on) emphasisRows_.insert(row);
+    else emphasisRows_.remove(row);
+    for (int col = 0; col < columnCount(); ++col) {
+        if (auto* cell = item(row, col)) {
+            auto font = cell->font();
+            font.setWeight(on ? QFont::DemiBold : QFont::Normal);
+            cell->setFont(font);
+        }
+    }
+    viewport()->update();
+}
+
+void DataTableBox::paintEvent(QPaintEvent* event) {
+    QTableWidget::paintEvent(event);
+    QPainter painter(viewport());
+    for (int row : emphasisRows_) {
+        const QRect cell = visualRect(model()->index(row, 0));
+        if (cell.intersects(event->rect()))
+            painter.fillRect(cell.left(), cell.top(), 2, cell.height(), accentColor_);
+    }
 }
 
 void DataTableBox::setThemeMode(ThemeMode mode) {
     const auto p = ds::palette(mode);
+    accentColor_ = p.slot1;
     setStyleSheet(QStringLiteral(
         "QTableWidget { background: %1; alternate-background-color: %2; color: %3; border: 1px solid %4; }"
         "QTableWidget#NxDataTable::item { padding: 0 6px; }"
@@ -545,7 +639,7 @@ void DataTableBox::setThemeMode(ThemeMode mode) {
 
 QSize DataTableBox::sizeHint() const {
     return {QTableWidget::sizeHint().width(), horizontalHeader()->sizeHint().height()
-            + std::min(rowCount(),10) * ds::size::compactH + 2};
+            + std::min(rowCount(),10) * verticalHeader()->defaultSectionSize() + 2};
 }
 
 QSize DataTableBox::minimumSizeHint() const { return {0, sizeHint().height()}; }

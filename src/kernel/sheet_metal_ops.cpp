@@ -1793,8 +1793,10 @@ struct ImportTopology {
         : faces(body.faceCount()+1), edges(body.edgeCount()+1),
           neighbors(edges.size()), ripped(edges.size()) {
         NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edgeMap;
-        TopExp::MapShapes(body.shape(),TopAbs_EDGE,edgeMap);
-        for (int e = 1; e <= body.edgeCount(); ++e) edges[e] = body.inspectEdge(e);
+        for (int e = 1; e <= body.edgeCount(); ++e) {
+            edgeMap.Add(body.edgeAt(e));
+            edges[e] = body.inspectEdge(e);
+        }
         for (int e : rips) {
             if (e < 1 || e >= static_cast<int>(edges.size())) throw std::invalid_argument("Rip edge index out of range");
             ripped[e] = true;
@@ -1804,6 +1806,7 @@ struct ImportTopology {
             const auto outer = BRepTools::OuterWire(body.faceAt(f));
             for (BRepTools_WireExplorer it(outer); it.More(); it.Next()) {
                 const int e = edgeMap.FindIndex(it.Current());
+                if (!e) continue;
                 faces[f].outerEdges.push_back(e);
                 neighbors[e].push_back(f);
             }

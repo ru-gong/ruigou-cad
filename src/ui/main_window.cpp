@@ -1,3 +1,12 @@
+#include "ugnx/ui/measure_controller.h"
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
+#include <QEventLoop>
+#include <QProgressBar>
+#include <atomic>
+#include <span>
+#include <thread>
+#include <mutex>
 #include "ugnx/ui/main_window.h"
 
 #include "ugnx/core/standards_db.h"
@@ -56,6 +65,7 @@
 #include <QStatusBar>
 #include <QStyle>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -69,7 +79,30 @@
 #include <set>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace ugnx::ui {
+
+
+struct CadImportJob {
+    QString path;
+    bool importIntoPart = false;
+    UnitSystem units{};
+    std::weak_ptr<PartDocument> target;
+    std::string tabId, baseline;
+    std::atomic<bool> cancelFlag{false}, done{false};
+    std::atomic<int> stage{0}, faces{0}, meshedFaces{0};
+    QElapsedTimer elapsed;
+    std::jthread worker;
+    std::shared_ptr<PartDocument> part;
+    std::shared_ptr<AssemblyDocument> assembly;
+    int bodyCount = 0;
+    std::string error;
+
+    void prepare();
+};
 
 namespace {
 using json = nlohmann::json;
@@ -93,6 +126,12 @@ QHBoxLayout* compactRow(QWidget* parent) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(ds::space::xxs);
     return layout;
+}
+
+bool mutatesPartDuringImport(const QString& id) {
+    for (const auto* prefix:{"UG_MODELING_","UG_SKETCH_","UG_SURF_","UG_SMD_","UG_ADM_","UG_DATUM_","UG_CURVE_","UG_PMI_","UG_EDIT_","UG_REUSE_"})
+        if (id.startsWith(prefix)) return true;
+    return id=="UG_TOOLS_REPEAT_LAST_COMMAND" || id=="UG_WCS_SAVE_CSYS";
 }
 
 bool editsDocument(const QString& id) {
@@ -488,18 +527,19 @@ Result<std::vector<ImportedStepItem>> importCadItems(const QString& path) {
     return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::InvalidInput, "不支持的文件格式");
 }
 
-bool appendImportedItems(PartDocument& part, const std::vector<ImportedStepItem>& items, std::string& error) {
+bool appendImportedItems(PartDocument& part, std::span<const ImportedStepItem> items, std::string& error) {
     if (items.empty()) { error = "文件没有可导入的几何体"; return false; }
-    std::map<SafeTag, ColorRgba> colors;
+    std::map<SafeTag, const ImportedStepItem*> appearances;
     std::vector<SafeTag> added;
     for (const auto& item : items) {
         FeatureRecord f;
         f.kind = FeatureKind::ImportedBody;
         f.name = item.name.empty() ? "导入实体_" + std::to_string(added.size() + 1) : item.name;
-        f.importedSourceBody = item.body.transformed(item.placement);
+        f.importedSourceBody = item.placement.rot==RigidTransform::identity().rot && item.placement.trans.lengthSq()==0
+            ? item.body : item.body.transformed(item.placement);
         const auto tag = part.addFeature(std::move(f), false);
         added.push_back(tag);
-        if (item.hasColor) colors[tag] = item.color;
+        appearances[tag] = &item;
     }
     if (part.regenerateAll(&error) != ErrorCode::Ok) {
         for (auto tag : added) part.deleteFeature(tag, false);
@@ -507,9 +547,13 @@ bool appendImportedItems(PartDocument& part, const std::vector<ImportedStepItem>
         return false;
     }
     for (const auto& b : part.activeBodies()) {
-        if (const auto c = colors.find(b.ownerFeatureTag); c != colors.end()) {
+        const auto found = appearances.find(b.ownerFeatureTag);
+        if (found == appearances.end()) continue;
+        const auto& item = *found->second;
+        for (const auto& [index, color] : item.faceColors) part.layers().setFaceColor(b.bodyTag, index, color);
+        if (item.hasColor) {
             auto props = part.layers().objectProps(b.bodyTag);
-            props.color = c->second;
+            props.color = item.color;
             props.hasCustomColor = true;
             part.layers().setObjectProps(b.bodyTag, props);
         }
@@ -837,6 +881,7 @@ MainWindow::MainWindow(QWidget* parent)
     drawingSheets_.push_back(sheet);
     docTabs_.push_back({"drawing_0", sheet.sheetName, WorkspaceTabKind::Drawing, 0, -1, 0});
 
+    recentFileWrites_.setMaxThreadCount(1);
     QSettings prefs("UGNXStudio", "Studio4");
     themeMode_ = prefs.value("ui/darkTheme", false).toBool() ? ThemeMode::HorizonDark : ThemeMode::HorizonLight;
     defaultUnits_ = prefs.value("model/inchUnits", false).toBool() ? UnitSystem::InchPoundSecond : UnitSystem::MillimeterGramSecond;
@@ -874,10 +919,14 @@ MainWindow::MainWindow(QWidget* parent)
     docTabs_[0].title = partDoc_->partName();
     applyShellTheme();
     switchWorkbench(AppWorkbench::Modeling);
+    measureController_->prepare();
     viewport3D_->setFocus(Qt::OtherFocusReason);
 }
 
 MainWindow::~MainWindow() {
+    cancelPendingImport();
+    if (importTimer_) importTimer_->stop();
+    for (const auto& job : retiredImports_) if (job->worker.joinable()) job->worker.join();
     transientStateMap().erase(this);
 }
 
@@ -1131,7 +1180,7 @@ void MainWindow::setupDocumentTabBar() {
     docTabBar_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(docTabBar_, &QTabBar::customContextMenuRequested, this, [this](const QPoint& pos) {
         const int index = docTabBar_->tabAt(pos);
-        if (index < 0) return;
+        if (index < 0 || index >= documentTabCount()) return;
         QMenu actions(this);
         actions.addAction(QStringLiteral("关闭"), this, [this, index] { closeDocumentTab(index); });
         actions.addAction(QStringLiteral("关闭其他"), this, [this, index] {
@@ -1268,7 +1317,7 @@ void MainWindow::activateWorkPart(SafeTag tag) {
 void MainWindow::leaveDocument() {
     if (viewport3D_->isInSketchTask()) {
         viewport3D_->exitSketchTask();
-        partDoc_->regenerateAll(nullptr);
+        regeneratePart(nullptr);
     }
     if (blockUiPanel_->isCommandActive()) onBlockUiCancel();
     finishWorkPart();
@@ -1285,7 +1334,13 @@ void MainWindow::leaveDocument() {
 }
 
 void MainWindow::activateDocumentTab(int i) {
+    if (pendingImport_ && i==documentTabCount() && docTabBar_->tabData(i).toString()=="CAD_LOADING") {
+        centralStack_->setCurrentWidget(importPage_);
+        syncImportCommandAvailability();
+        return;
+    }
     if (i < 0 || i >= documentTabCount()) return;
+    if (i!=activeDocTabIndex_) viewport3D_->clearPinnedMeasurements();
     leaveDocument();
     activeDocTabIndex_ = i;
     auto& tab = docTabs_[i];
@@ -1302,11 +1357,17 @@ void MainWindow::activateDocumentTab(int i) {
     const QSignalBlocker guard(docTabBar_);
     refreshDocTabDecorations();
     docTabBar_->setCurrentIndex(i);
-    switchWorkbench(tab.kind == WorkspaceTabKind::Assembly ? AppWorkbench::Assemblies :
-                    tab.kind == WorkspaceTabKind::Drawing ? AppWorkbench::Drafting : AppWorkbench::Modeling);
+    const auto workbench=tab.kind==WorkspaceTabKind::Assembly ? AppWorkbench::Assemblies :
+        tab.kind==WorkspaceTabKind::Drawing ? AppWorkbench::Drafting : AppWorkbench::Modeling;
+    if (workbench!=AppWorkbench::Modeling || currentWorkbench_!=workbench || centralStack_->currentIndex()!=1) {
+        switchWorkbench(workbench);
+    } else if (resourceTabs_->currentIndex()==4 || resourceTabs_->currentIndex()==1) {
+        resourceTabs_->setCurrentIndex(0);
+    }
     refreshAllNavigatorsAndViewport(true);
     setStatusPrompt(QString::fromStdString(tab.title));
     if (tab.kind == WorkspaceTabKind::Drawing) draftingCanvas_->zoomToFitSheet();
+    if (pendingImport_) syncImportCommandAvailability();
 }
 
 int MainWindow::appendTab(WorkspaceDocumentTab tab) {
@@ -1315,7 +1376,7 @@ int MainWindow::appendTab(WorkspaceDocumentTab tab) {
     docTabs_.push_back(std::move(tab));
     tabDirty_.push_back(false);
     const QSignalBlocker guard(docTabBar_);
-    docTabBar_->addTab(QString::fromStdString(docTabs_.back().title));
+    docTabBar_->insertTab(index,QString::fromStdString(docTabs_.back().title));
     activateDocumentTab(index);
     return index;
 }
@@ -1365,6 +1426,12 @@ int MainWindow::createNewDrawingTab(const std::string& name) {
 }
 
 void MainWindow::closeDocumentTab(int i) {
+    if (i>=0 && i==documentTabCount() && docTabBar_->tabData(i).toString()=="CAD_LOADING") {
+        cancelPendingImport();
+        return;
+    }
+    if (i>=0 && i<documentTabCount() && pendingImport_ && pendingImport_->tabId==docTabs_[i].tabId)
+        cancelPendingImport();
     if (i < 0 || i >= documentTabCount()) return;
     const bool wasActive = i == activeDocTabIndex_;
     if (wasActive) leaveDocument();
@@ -1741,6 +1808,16 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
 void MainWindow::showEvent(QShowEvent* event) {
     QMainWindow::showEvent(event);
     updateMenuBarForWidth();
+    if (!measurePanelWarmed_) {
+        measurePanelWarmed_ = true;
+        if (measurePanel_->isHidden()) {
+            // Realize the persistent page at its splitter width before the first frame.
+            // No event loop runs between showing and restoring the closed panel.
+            const QSignalBlocker quiet(measurePanel_);
+            measurePanel_->show();
+            measurePanel_->hide();
+        }
+    }
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
@@ -2016,6 +2093,24 @@ void MainWindow::setupCentralWorkspace() {
     mainWorkspace->setStretchFactor(1, 0);
     mainWorkspace->setStretchFactor(2, 1);
     mainWorkspace->setSizes({316, 330, 954});
+    featurePanel_ = blockUiPanel_;
+    measurePanel_ = new BlockUiDialogPanel(mainWorkspace);
+    measurePanel_->setMinimumWidth(330);
+    measurePanel_->setMaximumWidth(390);
+    measurePanel_->hide();
+    mainWorkspace->insertWidget(2, measurePanel_);
+    measureController_ = std::make_unique<MeasureController>(this, measurePanel_, viewport3D_);
+    connect(measurePanel_, &BlockUiDialogPanel::parametersChanged, this, &MainWindow::updateMeasurePanelAndOverlay);
+    connect(measurePanel_, &BlockUiDialogPanel::okRequested, this, [this] { onBlockUiCommit(false); });
+    connect(measurePanel_, &BlockUiDialogPanel::applyRequested, this, [this] { onBlockUiCommit(true); });
+    connect(measurePanel_, &BlockUiDialogPanel::cancelRequested, this, &MainWindow::onBlockUiCancel);
+    connect(measurePanel_, &BlockUiDialogPanel::constructSlotsUpdated, viewport3D_, &Viewport3D::setConstructionHighlights);
+    connect(featurePanel_, &BlockUiDialogPanel::constructSlotsUpdated, viewport3D_, &Viewport3D::setConstructionHighlights);
+    connect(measurePanel_, &BlockUiDialogPanel::collectorSlotsUpdated, viewport3D_, &Viewport3D::setDualSlotHighlights);
+    connect(viewport3D_, &Viewport3D::importCancelRequested, this, &MainWindow::cancelPendingImport);
+    connect(viewport3D_, &Viewport3D::importErrorDetailsRequested, this, [this](const QString& error) {
+        showTextReport("导入详情", error);
+    });
 
     centralStack_->addWidget(mainWorkspace); // index 1
 
@@ -2071,14 +2166,16 @@ void MainWindow::setupCentralWorkspace() {
     connect(viewport3D_, &Viewport3D::selectionClearRequested, this, [this] {
         if (auto* collector = blockUiPanel_->activeCollector()) collector->clearRefs();
     });
-    connect(blockUiPanel_, &BlockUiDialogPanel::stepCueChanged, this, [this](const StepCueState& cue) {
+    auto showCue = [this](const StepCueState& cue) {
         viewport3D_->setCursorPrompt(cue.stepIndex > 0 && !cue.ready
             ? QStringLiteral("%1 (%2/%3)").arg(cue.instruction).arg(cue.stepIndex).arg(cue.stepCount) : QString());
         QStringList parts;
         if (!cue.instruction.isEmpty()) parts << cue.instruction;
         if (!cue.nextHint.isEmpty()) parts << cue.nextHint;
         setStatusPrompt(parts.isEmpty() ? QStringLiteral("就绪") : parts.join(QStringLiteral(" · ")).remove('[').remove(']'));
-    });
+    };
+    connect(blockUiPanel_, &BlockUiDialogPanel::stepCueChanged, this, showCue);
+    connect(measurePanel_, &BlockUiDialogPanel::stepCueChanged, this, showCue);
     connect(viewport3D_, &Viewport3D::radialCommandTriggered, this, [this](const QString& id) {
         if (id == "UG_ANALYSIS_MEASURE") executeCommand("UG_ANALYZE_MEASURE");
         else if (id == "UG_VIEW_SECTIONING") executeCommand("UG_VIEW_SECTION_TOGGLE");
@@ -2126,7 +2223,7 @@ void MainWindow::setupCentralWorkspace() {
             viewport3D_, &Viewport3D::setDualSlotHighlights);
 
     // Single-Entity 3D Pick -> Active Collector (with Box-Selection sync guard so box-selected items never double-toggle)
-    connect(viewport3D_, &Viewport3D::entityPicked, this, [this](const TopoRef& ref, bool /*multi*/) {
+    connect(viewport3D_, &Viewport3D::entityPicked, this, [this](const TopoRef& ref, bool multi) {
         if (!blockUiPanel_->isCommandActive()) {
             const int priority = filterCombo_->currentData().toInt();
             if (priority == kFeaturePriority || priority == kComponentPriority) {
@@ -2158,7 +2255,12 @@ void MainWindow::setupCentralWorkspace() {
         }
 
         if (auto* col = blockUiPanel_->activeCollector()) {
-            col->addOrToggleRef(ref);
+            if (blockUiPanel_==measurePanel_ && col->allowMultiple() && !multi) {
+                auto selected=col->selectedRefs();
+                std::erase_if(selected,[&](const auto& prior){return sameRefIdentity(prior,ref);});
+                selected.push_back(ref);
+                col->setSelectedRefs(selected);
+            } else col->addOrToggleRef(ref);
         }
     });
 
@@ -2509,6 +2611,8 @@ void MainWindow::setupLeftResourceBar() {
         QTimer::singleShot(0, this, [this] { refreshAllNavigatorsAndViewport(false); });
     });
     partNavTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    partNavTree_->setMouseTracking(true);
+    connect(partNavTree_, &QTreeWidget::itemEntered, this, [this](QTreeWidgetItem* item,int) { updateBodyMassTooltip(item); });
     connect(partNavTree_, &QTreeWidget::itemDoubleClicked, this, &MainWindow::onPartTreeItemDoubleClicked);
     connect(partNavTree_, &QTreeWidget::customContextMenuRequested, this, &MainWindow::onPartTreeContextMenu);
     connect(partNavTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
@@ -2586,9 +2690,13 @@ void MainWindow::setupLeftResourceBar() {
     pnVBox->addWidget(partNavTree_, 2);
 
     detailsPropTable_ = new QTableWidget(0, 2, partNavPage);
+    detailsPropTable_->setObjectName("UgMassDetails");
     detailsPropTable_->setHorizontalHeaderLabels({"属性 / 质量特性", "数值"});
-    detailsPropTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    detailsPropTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+    detailsPropTable_->setColumnWidth(0, 108);
     detailsPropTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    // Keep the value column stable as the body rows and scrollbar become visible.
+    detailsPropTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     detailsPropTable_->verticalHeader()->setVisible(false);
     detailsPropTable_->verticalHeader()->setMinimumSectionSize(24);
     detailsPropTable_->verticalHeader()->setDefaultSectionSize(24);
@@ -2807,7 +2915,7 @@ void MainWindow::setupLeftResourceBar() {
         partDoc_->pushUndoMark("修改表达式 " + nameItem->text().toStdString());
         auto res = partDoc_->expressions().setExpression(nameItem->text().toStdString(), formItem->text().toStdString());
         if (res.ok()) {
-            partDoc_->regenerateAll(nullptr);
+            regeneratePart(nullptr);
             updateDrawingSheetsForPart();
             refreshAllNavigatorsAndViewport(false);
         } else {
@@ -2894,6 +3002,11 @@ void MainWindow::setupLeftResourceBar() {
 void MainWindow::setupStatusBar() {
     auto* sb = statusBar();
     sb->setFixedHeight(ds::size::statusH);
+    importStatus_=new QProgressBar(sb);
+    importStatus_->setFixedSize(120,6);
+    importStatus_->setTextVisible(false);
+    sb->addPermanentWidget(importStatus_);
+    importStatus_->hide();
     sb->setStyleSheet("QStatusBar QLabel { padding: 0; }");
     promptStatusIcon_ = new QLabel(sb);
     promptStatusIcon_->setFixedSize(16, 16);
@@ -2932,13 +3045,19 @@ void MainWindow::setStatusPrompt(const QString& text) {
     promptStatusIcon_->setPixmap(VectorIcons::pixmap(glyph, 16, devicePixelRatioF(), themeMode_ == ThemeMode::HorizonDark));
 }
 
+void MainWindow::setThemeMode(ThemeMode mode) {
+    themeMode_ = mode;
+    applyShellTheme();
+}
+
 void MainWindow::applyShellTheme() {
     const auto p = ds::palette(themeMode_);
     setWindowIcon(VectorIcons::icon(CadIconId::AppLogo, p.dark));
     ribbonTabs_->setThemeMode(themeMode_);
     finder_->setThemeMode(themeMode_);
     cheatSheet_->setThemeMode(themeMode_);
-    blockUiPanel_->setThemeMode(themeMode_);
+    featurePanel_->setThemeMode(themeMode_);
+    measureController_->setThemeMode(themeMode_);
     resourceTabs_->setThemeMode(themeMode_);
     navDelegate_->setThemeMode(themeMode_);
     viewport3D_->setThemeMode(themeMode_);
@@ -3043,7 +3162,7 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
     if (currentWorkbench_ == AppWorkbench::SketchTask && wb != AppWorkbench::SketchTask) {
         if (viewport3D_ && viewport3D_->isInSketchTask()) {
             viewport3D_->exitSketchTask();
-            partDoc_->regenerateAll(nullptr);
+            regeneratePart(nullptr);
         }
         if (blockUiPanel_ &&
             blockUiPanel_->activeCommandId().startsWith("UG_SKETCH_")) {
@@ -3129,7 +3248,7 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
                 (frame.xAxis - datum.csys.xAxis).lengthSq() > 1e-18 ||
                 (frame.zAxis - datum.csys.zAxis).lengthSq() > 1e-18) {
                 feature.ownedSketch->setPlane(datum.csys);
-                partDoc_->regenerateAll();
+                regeneratePart();
                 updateDrawingSheetsForPart();
             }
             break;
@@ -3294,6 +3413,8 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
         : QString("回滚: #%1/%2").arg(rbIdx + 1).arg(feats.size()));
     rollbackSlider_->blockSignals(false);
 
+    syncPinnedRevision();
+
     // 2. Refresh Mass & Topology Properties Table
     detailsPropTable_->setRowCount(0);
     auto addPropRow = [&](const QString& k, const QString& v) {
@@ -3308,16 +3429,20 @@ void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
     addPropRow("工程材料", QString::fromStdString(partDoc_->material().nameZh));
     addPropRow("活动实体/片体", QString("%1 实体 / %2 片体曲线").arg(solidBodies.size()).arg(sheetAndCurveBodies.size()));
     if (const auto* bodyObj = partDoc_->primarySolidBody()) {
-        const auto mp = AnalysisOps::computeMassProperties(bodyObj->brep, partDoc_->material());
+        bool approximate = false;
+        auto mp = AnalysisOps::computeFastMassProperties(bodyObj->brep, bodyObj->mesh, partDoc_->material(), &approximate);
+        if (approximate && bodyObj->brep.faceCount()<=200) {
+            mp=AnalysisOps::computeMassProperties(bodyObj->brep,partDoc_->material());
+            approximate=false;
+        }
         addPropRow("拓扑面 / 边数", QString("%1 面 / %2 边").arg(bodyObj->brep.faceCount()).arg(bodyObj->brep.edgeCount()));
-        addPropRow("体积", QString("%1 cm³").arg(mp.volumeMm3 / 1000.0, 0, 'f', 2));
-        addPropRow("表面积", QString("%1 cm²").arg(mp.surfaceAreaMm2 / 100.0, 0, 'f', 2));
-        addPropRow("零件质量", QString("%1 kg (%2 g)").arg(mp.massKg, 0, 'f', 3).arg(mp.massGrams, 0, 'f', 1));
-        addPropRow("质心 (COG)", QString("(%1, %2, %3) mm")
-            .arg(mp.centerOfGravity.x, 0, 'f', 1)
-            .arg(mp.centerOfGravity.y, 0, 'f', 1)
-            .arg(mp.centerOfGravity.z, 0, 'f', 1));
+        for (const auto* name : {"体积", "表面积", "零件质量", "质心 (COG)"}) addPropRow(name, {});
+        updateMassRows(mp, approximate);
+        if (approximate) requestExactMass(bodyObj->brep, bodyObj->bodyTag, partDoc_->material());
     }
+
+    detailsPropTable_->doItemsLayout();
+    QCoreApplication::sendPostedEvents(detailsPropTable_, QEvent::LayoutRequest);
 
     // 3. Refresh Expressions Table
     expressionsTable_->blockSignals(true);
@@ -3665,229 +3790,7 @@ void MainWindow::onCommandFinderReturnPressed() {
 // True Non-Modal Dual-Slot 【测量 (UG_ANALYZE_MEASURE)】 Panel & 3D Overlay
 // ============================================================================
 void MainWindow::updateMeasurePanelAndOverlay() {
-    if (!blockUiPanel_ || !viewport3D_ ||
-        blockUiPanel_->activeCommandId() != QStringLiteral("UG_ANALYZE_MEASURE")) {
-        return;
-    }
-
-    const auto refs1 = blockUiPanel_->collectorRefs(QStringLiteral("obj1"));
-    const auto refs2 = blockUiPanel_->collectorRefs(QStringLiteral("obj2"));
-    const bool showDelta = blockUiPanel_->boolValue(QStringLiteral("showDeltaXYZ"));
-
-    // Case 0: Neither slot picked yet -> show whole-part summary & clear 3D overlay
-    if (refs1.empty() && refs2.empty()) {
-        viewport3D_->clearMeasurementOverlay();
-        QString html = QStringLiteral(
-            "<div style='line-height:1.5;'>"
-            "<b>操作提示：</b><br/>"
-            "1. 在三维视口点选<span style='color:#E87400;font-weight:bold;'>【对象 1 (橙色)】</span>查看单图元直径 Φ、面积、长度或质心；<br/>"
-            "2. 自动切换后点选<span style='color:#0284C7;font-weight:bold;'>【对象 2 (青色)】</span>实时测量<b>最小空间距离</b>、<b>圆孔轴心距</b>、<b>法向夹角</b>与 <b>ΔX/ΔY/ΔZ</b>。");
-        if (const auto* b = partDoc_->primarySolidBody()) {
-            const auto mp = AnalysisOps::computeMassProperties(b->brep, partDoc_->material());
-            const auto bb = b->brep.boundingBox();
-            html += QStringLiteral(
-                "<hr style='border:none;border-top:1px solid #CBD5E1;margin:6px 0;'/>"
-                "<b>当前主实体概览 (%1):</b><br/>"
-                "• 包络尺寸: %2 × %3 × %4 mm<br/>"
-                "• 精确体积: %5 mm³ (%6 cm³)<br/>"
-                "• 精确质量: <b>%7 kg</b> (%8)")
-                .arg(QString::fromStdString(partDoc_->partName()))
-                .arg(bb.size().x, 0, 'f', 2).arg(bb.size().y, 0, 'f', 2).arg(bb.size().z, 0, 'f', 2)
-                .arg(mp.volumeMm3, 0, 'f', 2).arg(mp.volumeMm3 / 1000.0, 0, 'f', 3)
-                .arg(mp.massKg, 0, 'f', 4)
-                .arg(QString::fromStdString(partDoc_->material().nameZh));
-        }
-        html += QStringLiteral("</div>");
-        blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
-        blockUiPanel_->setStatusBanner(QStringLiteral("请在视口点选【对象 1】开始精确 B-Rep 测量"), false);
-        return;
-    }
-
-    // Case 1: Single entity picked (either obj1 or obj2)
-    if (refs1.empty() || refs2.empty()) {
-        const TopoRef& singleRef = !refs1.empty() ? refs1.front() : refs2.front();
-        const bool isObj1 = !refs1.empty();
-        const auto ctx = resolveEntityContext(singleRef, *partDoc_, assyDoc_.get(), currentWorkbench_);
-        if (!ctx.body) {
-            viewport3D_->clearMeasurementOverlay();
-            blockUiPanel_->setStatusBanner(QStringLiteral("未找到可解析的目标实体"), true);
-            return;
-        }
-
-        const SingleEntityMeasurement m = AnalysisOps::inspectSingleEntity(
-            *ctx.body, singleRef, ctx.material, ctx.worldXf);
-
-        QString html = QStringLiteral("<table width='100%' cellspacing='2' cellpadding='2' style='font-size:8.8pt;'>");
-        html += QStringLiteral("<tr><td colspan='2'><b style='color:%1;'>[%2] %3</b> <span style='color:#64748B;'>(%4)</span></td></tr>")
-            .arg(isObj1 ? "#E87400" : "#0284C7")
-            .arg(isObj1 ? "对象 1" : "对象 2")
-            .arg(QString::fromStdString(m.summaryTitleZh.empty() ? "几何图元" : m.summaryTitleZh))
-            .arg(QString::fromStdString(ctx.ownerName));
-
-        if (m.hasDiameter) {
-            html += QStringLiteral(
-                "<tr><td><b>直径 Φ / 半径 R:</b></td>"
-                "<td><b style='color:#0284C7;font-size:10pt;'>Φ %1 mm</b> (R %2 mm)</td></tr>")
-                .arg(m.diameterMm, 0, 'f', 4)
-                .arg(m.radiusMm, 0, 'f', 4);
-        }
-        if (m.areaMm2 > 1e-9) {
-            html += QStringLiteral("<tr><td>精确表面积:</td><td><b>%1 mm²</b> (%2 cm²)</td></tr>")
-                .arg(m.areaMm2, 0, 'f', 3)
-                .arg(m.areaMm2 / 100.0, 0, 'f', 3);
-        }
-        if (m.lengthOrPerimeterMm > 1e-9) {
-            html += QStringLiteral("<tr><td>弧长 / 周长:</td><td><b>%1 mm</b></td></tr>")
-                .arg(m.lengthOrPerimeterMm, 0, 'f', 4);
-        }
-        if (m.volumeMm3 > 1e-9) {
-            html += QStringLiteral("<tr><td>体积 / 质量:</td><td><b>%1 cm³</b> / <b>%2 kg</b></td></tr>")
-                .arg(m.volumeMm3 / 1000.0, 0, 'f', 3)
-                .arg(m.massKg, 0, 'f', 4);
-        }
-        html += QStringLiteral("<tr><td>特征关键点:</td><td>(%1, %2, %3) mm</td></tr>")
-            .arg(m.keyPoint.x, 0, 'f', 3)
-            .arg(m.keyPoint.y, 0, 'f', 3)
-            .arg(m.keyPoint.z, 0, 'f', 3);
-        html += QStringLiteral("<tr><td>法向 / 轴向:</td><td>(%1, %2, %3)</td></tr>")
-            .arg(m.directionOrNormal.x, 0, 'f', 3)
-            .arg(m.directionOrNormal.y, 0, 'f', 3)
-            .arg(m.directionOrNormal.z, 0, 'f', 3);
-        html += QStringLiteral(
-            "<tr><td colspan='2' style='color:#006487;padding-top:4px;'>"
-            "💡 继续点选第二个特征即可测最小距离、孔心距与夹角</td></tr></table>");
-
-        blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
-
-        MeasurementOverlay3D ov;
-        ov.active = true;
-        ov.isDualEntity = false;
-        ov.pointA = m.keyPoint;
-        if (m.hasDiameter) {
-            ov.primaryValueMm = m.diameterMm;
-            ov.badgeText = QStringLiteral("Φ%1 mm (R%2)")
-                .arg(m.diameterMm, 0, 'f', 3)
-                .arg(m.radiusMm, 0, 'f', 3);
-        } else if (m.areaMm2 > 1e-6) {
-            ov.primaryValueMm = m.areaMm2;
-            ov.badgeText = QStringLiteral("面积 %1 mm²").arg(m.areaMm2, 0, 'f', 2);
-        } else if (m.lengthOrPerimeterMm > 1e-6) {
-            ov.primaryValueMm = m.lengthOrPerimeterMm;
-            ov.badgeText = QStringLiteral("长度 %1 mm").arg(m.lengthOrPerimeterMm, 0, 'f', 3);
-        } else {
-            ov.badgeText = QStringLiteral("点 (%1, %2, %3)")
-                .arg(m.keyPoint.x, 0, 'f', 2)
-                .arg(m.keyPoint.y, 0, 'f', 2)
-                .arg(m.keyPoint.z, 0, 'f', 2);
-        }
-        ov.subBadgeText = QStringLiteral("XYZ: (%1, %2, %3) mm")
-            .arg(m.keyPoint.x, 0, 'f', 2)
-            .arg(m.keyPoint.y, 0, 'f', 2)
-            .arg(m.keyPoint.z, 0, 'f', 2);
-        viewport3D_->setMeasurementOverlay(ov);
-        blockUiPanel_->setStatusBanner(ov.badgeText + QStringLiteral(" — 请继续点选【对象 2】"), false);
-        return;
-    }
-
-    // Case 2: Dual-Entity Measurement (Object 1 Orange <-> Object 2 Cyan)
-    const TopoRef& refA = refs1.front();
-    const TopoRef& refB = refs2.front();
-    const auto ctxA = resolveEntityContext(refA, *partDoc_, assyDoc_.get(), currentWorkbench_);
-    const auto ctxB = resolveEntityContext(refB, *partDoc_, assyDoc_.get(), currentWorkbench_);
-    if (!ctxA.body || !ctxB.body) {
-        viewport3D_->clearMeasurementOverlay();
-        blockUiPanel_->setStatusBanner(QStringLiteral("无法解析所选测量实体"), true);
-        return;
-    }
-
-    const auto dmRes = AnalysisOps::measureBetweenRefs(
-        *ctxA.body, refA, *ctxB.body, refB, ctxA.worldXf, ctxB.worldXf);
-    if (!dmRes.ok()) {
-        viewport3D_->clearMeasurementOverlay();
-        blockUiPanel_->setStatusBanner(QString::fromStdString(dmRes.message), true);
-        return;
-    }
-
-    const DistanceMeasurement& dm = *dmRes.value;
-    const SingleEntityMeasurement mA = AnalysisOps::inspectSingleEntity(*ctxA.body, refA, ctxA.material, ctxA.worldXf);
-    const SingleEntityMeasurement mB = AnalysisOps::inspectSingleEntity(*ctxB.body, refB, ctxB.material, ctxB.worldXf);
-
-    QString relationText = QString::fromStdString(dm.relationSummaryZh);
-    if (relationText.trimmed().isEmpty()) {
-        if (dm.isConcentricOrCoaxial) relationText = QStringLiteral("同轴 / 同心");
-        else if (dm.isParallel) relationText = QStringLiteral("平行");
-        else if (std::abs(dm.angleBetweenNormalsOrAxesDeg - 90.0) < 0.05) relationText = QStringLiteral("垂直 (90°)");
-        else if (dm.minDistanceMm < 1e-5) relationText = QStringLiteral("相交 / 贴合接触");
-        else relationText = QStringLiteral("空间一般位置");
-    }
-
-    QString html = QStringLiteral("<table width='100%' cellspacing='2' cellpadding='2' style='font-size:8.8pt;'>"
-        "<tr><td><span style='color:#E87400;font-weight:700;'>● 对象 1:</span></td><td>%1%2</td></tr>"
-        "<tr><td><span style='color:#0284C7;font-weight:700;'>● 对象 2:</span></td><td>%3%4</td></tr>"
-        "<tr><td colspan='2'><hr style='border:none;border-top:1px solid #CBD5E1;margin:3px 0;'/></td></tr>"
-        "<tr><td><b>最小空间距离 d<sub>min</sub>:</b></td>"
-        "<td><b style='font-size:10.5pt;color:#0F172A;'>%5 mm</b></td></tr>")
-        .arg(QString::fromStdString(mA.summaryTitleZh.empty() ? ctxA.ownerName : mA.summaryTitleZh))
-        .arg(mA.hasDiameter ? QStringLiteral(" (Φ%1)").arg(mA.diameterMm, 0, 'f', 2) : QString())
-        .arg(QString::fromStdString(mB.summaryTitleZh.empty() ? ctxB.ownerName : mB.summaryTitleZh))
-        .arg(mB.hasDiameter ? QStringLiteral(" (Φ%1)").arg(mB.diameterMm, 0, 'f', 2) : QString())
-        .arg(dm.minDistanceMm, 0, 'f', 4);
-
-    if (dm.hasAxisOrCenterDistance) {
-        html += QStringLiteral(
-            "<tr><td><b style='color:#0284C7;'>孔轴心距 / 圆心距 d<sub>center</sub>:</b></td>"
-            "<td><b style='font-size:10.8pt;color:#0284C7;'>%1 mm</b></td></tr>")
-            .arg(dm.centerOrAxisDistanceMm, 0, 'f', 4);
-    }
-    html += QStringLiteral(
-        "<tr><td><b>法向 / 轴线夹角 θ:</b></td><td><b>%1°</b></td></tr>"
-        "<tr><td><b>几何关系:</b></td><td><b style='color:#006487;'>%2</b></td></tr>")
-        .arg(dm.angleBetweenNormalsOrAxesDeg, 0, 'f', 3)
-        .arg(relationText);
-
-    if (showDelta) {
-        html += QStringLiteral(
-            "<tr><td><b>正交分量 ΔXYZ:</b></td>"
-            "<td><span style='color:#DC2626;font-weight:700;'>ΔX=%1</span>  "
-            "<span style='color:#16A34A;font-weight:700;'>ΔY=%2</span>  "
-            "<span style='color:#2563EB;font-weight:700;'>ΔZ=%3</span> mm</td></tr>")
-            .arg(dm.deltaXYZ.x, 0, 'f', 3)
-            .arg(dm.deltaXYZ.y, 0, 'f', 3)
-            .arg(dm.deltaXYZ.z, 0, 'f', 3);
-    }
-    html += QStringLiteral(
-        "<tr><td>最近点 P1:</td><td>(%1, %2, %3) mm</td></tr>"
-        "<tr><td>最近点 P2:</td><td>(%4, %5, %6) mm</td></tr></table>")
-        .arg(dm.pointOnA.x, 0, 'f', 2).arg(dm.pointOnA.y, 0, 'f', 2).arg(dm.pointOnA.z, 0, 'f', 2)
-        .arg(dm.pointOnB.x, 0, 'f', 2).arg(dm.pointOnB.y, 0, 'f', 2).arg(dm.pointOnB.z, 0, 'f', 2);
-
-    blockUiPanel_->setInfoBoxHtml(QStringLiteral("measureHtml"), html);
-
-    MeasurementOverlay3D ov;
-    ov.active = true;
-    ov.isDualEntity = true;
-    ov.pointA = dm.pointOnA;
-    ov.pointB = dm.pointOnB;
-    ov.showDeltaXYZ = showDelta;
-    ov.hasCenterAxis = dm.hasAxisOrCenterDistance;
-    ov.centerA = dm.centerPointA;
-    ov.centerB = dm.centerPointB;
-    ov.primaryValueMm = dm.minDistanceMm;
-    ov.secondaryAngleDeg = dm.angleBetweenNormalsOrAxesDeg;
-    ov.badgeText = dm.hasAxisOrCenterDistance
-        ? QStringLiteral("d_min = %1 mm  |  中心距 = %2 mm")
-            .arg(dm.minDistanceMm, 0, 'f', 3)
-            .arg(dm.centerOrAxisDistanceMm, 0, 'f', 3)
-        : QStringLiteral("最小距离 d = %1 mm").arg(dm.minDistanceMm, 0, 'f', 3);
-    ov.subBadgeText = QStringLiteral("θ = %1° (%2)  Δ(%3, %4, %5)")
-        .arg(dm.angleBetweenNormalsOrAxesDeg, 0, 'f', 2)
-        .arg(relationText)
-        .arg(dm.deltaXYZ.x, 0, 'f', 2)
-        .arg(dm.deltaXYZ.y, 0, 'f', 2)
-        .arg(dm.deltaXYZ.z, 0, 'f', 2);
-    viewport3D_->setMeasurementOverlay(ov);
-
-    blockUiPanel_->setStatusBanner(QStringLiteral("✓ ") + ov.badgeText, false);
+    measureController_->updateMeasure();
 }
 
 // ============================================================================
@@ -4107,8 +4010,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     // Capture pre-selection BEFORE clearing previous panel state
     const std::vector<TopoRef> preSelection = viewport3D_ ? viewport3D_->currentSelection() : std::vector<TopoRef>{};
 
-    if (blockUiPanel_->isCommandActive() && (previewUndoMark_ > 0 ||
-        isAssemblyDesignPanel(blockUiPanel_->activeCommandId()) || isEngineeringDiagnostic(blockUiPanel_->activeCommandId())))
+    if (blockUiPanel_->isCommandActive())
         onBlockUiCancel();
     sheetPanelBaseline_.reset();
     if (isSheetMetalMutatingSubCmd(commandId)) {
@@ -4134,9 +4036,17 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     winState(this).previewPmiTag = kNullTag;
     winState(this).savedAssyTransforms.clear();
 
-    previewUndoMark_ = (isAssemblyDesignPanel(commandId) || isEngineeringDiagnostic(commandId)) ? 0 :
+    // PMI and sketch panels currently write live annotations or geometry during preview.
+    const bool readOnlyPreview = isNonFeatureInteractivePanelCmd(commandId) &&
+        !commandId.startsWith("UG_SKETCH_") && !commandId.startsWith("UG_PMI_");
+    previewUndoMark_ = readOnlyPreview ? 0 :
         partDoc_->undoManager().setMark(
-        UndoVisibility::InternalMark, "DialogPreview", partDoc_->serializeToJsonString());
+        UndoVisibility::InternalMark, "DialogPreview", partDoc_->serializeForUndoMark());
+    if (commandId == "UG_ANALYZE_MEASURE") {
+        blockUiPanel_ = measurePanel_;
+        measureController_->begin(preSelection);
+        return;
+    }
 
     const auto* cmd = CommandRegistry::findById(commandId);
     const QString title = cmd ? cmd->titleZh : commandId;
@@ -4233,42 +4143,6 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         }
         viewport3D_->setDualSlotHighlights(collector->selectedRefs(), {});
         updateEngineeringDiagnostic(commandId);
-        return;
-    }
-
-    // --- 1. Non-Modal Dual-Entity Measure ---
-    if (commandId == "UG_ANALYZE_MEASURE") {
-        auto* gSel = blockUiPanel_->addBlockGroup("双槽智能测量选择 (橙色对象1 ↔ 青色对象2)");
-        auto* c1 = blockUiPanel_->addCollector(gSel, "obj1", "对象 1 — 点选任意面 / 边 / 顶点 / 实体", SubshapeKind::Face, false);
-        auto* c2 = blockUiPanel_->addCollector(gSel, "obj2", "对象 2 — 再点选第二个特征测距离/孔心距/夹角", SubshapeKind::Face, false);
-        blockUiPanel_->addToggle(gSel, "showDeltaXYZ", "显示 ΔX / ΔY / ΔZ 正交分量", true);
-        blockUiPanel_->addActionButton(gSel, "清空重选 (Clear && Re-pick)", [this, c1, c2]() {
-            {
-                QSignalBlocker b1(c1);
-                QSignalBlocker b2(c2);
-                c1->clearRefs();
-                c2->clearRefs();
-            }
-            blockUiPanel_->activateCollector("obj1");
-            viewport3D_->setDualSlotHighlights({}, {});
-            viewport3D_->clearMeasurementOverlay();
-            updateMeasurePanelAndOverlay();
-        });
-
-        auto* gOut = blockUiPanel_->addBlockGroup("精确 B-Rep 几何与工程测量读数");
-        blockUiPanel_->addReadOnlyInfoBox(gOut, "measureHtml", "");
-
-        if (preSelection.size() == 1) {
-            c1->setSelectedRefs({preSelection[0]});
-            blockUiPanel_->activateCollector("obj2");
-        } else if (preSelection.size() >= 2) {
-            c1->setSelectedRefs({preSelection[0]});
-            c2->setSelectedRefs({preSelection[1]});
-            blockUiPanel_->activateCollector("obj2");
-        } else {
-            blockUiPanel_->activateCollector("obj1");
-        }
-        updateMeasurePanelAndOverlay();
         return;
     }
 
@@ -4462,7 +4336,12 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
                 configureShapePanel(*kind, existingPj, editFeatureTag ? existingRefs : preSelection);
         }
         viewport3D_->setDualSlotHighlights(blockUiPanel_->slotRefsByIndex(0), blockUiPanel_->slotRefsByIndex(1));
-        onBlockUiPreviewChanged();
+        const auto* primary = partDoc_->primarySolidBody();
+        if (primary && primary->brep.faceCount() > 200)
+            QTimer::singleShot(100, this, [this, commandId, mark = previewUndoMark_] {
+                if (blockUiPanel_->activeCommandId() == commandId && previewUndoMark_ == mark) onBlockUiPreviewChanged();
+            });
+        else onBlockUiPreviewChanged();
         return;
     }
     if (commandId == "UG_MODELING_HOLE_FEATURE") {
@@ -5243,9 +5122,9 @@ Result<BrepBody> MainWindow::evaluateSheetMetalPanel(const QString& id, FeatureR
             const auto previous = sheet->ownedSheetMetal;
             sheet->ownedSheetMetal = model;
             std::string error;
-            if (partDoc_->regenerateAll(&error) != ErrorCode::Ok) {
+            if (regeneratePart(&error) != ErrorCode::Ok) {
                 sheet->ownedSheetMetal = previous;
-                partDoc_->regenerateAll();
+                regeneratePart();
                 return R::failure(ErrorCode::InvalidInput, error);
             }
             refreshSheetMetalFlatPattern(*flat.value);
@@ -6405,7 +6284,12 @@ Result<BrepBody> MainWindow::evaluateModelingPanel(FeatureKind kind, FeatureReco
     if (!invalidField.isEmpty()) return invalid("无效参数表达式 " + invalidField);
 
     // Use the same regeneration code for preview and commit, including feature material deltas and topology naming.
-    PartDocument preview = isolatedModelingHistory(*partDoc_);
+    // A new, standalone swept tool with its own default section has no host geometry.
+    const int limit=pj.value("limitType",0);
+    const bool standalone=!outRecord && !editing && input && input->kind==FeatureKind::Sketch &&
+        (kind==FeatureKind::Revolve || (kind==FeatureKind::Extrude && limit<=1));
+    PartDocument preview=standalone ? PartDocument("preview") : isolatedModelingHistory(*partDoc_);
+    if (standalone) preview.expressions()=partDoc_->expressions();
     if (input) {
         if (editing && editing->timestampOrder == 0) return invalid("无法在第一个特征前插入截面");
         input->tag = preview.allocateTag();
@@ -7871,7 +7755,9 @@ void MainWindow::onBlockUiPreviewChanged() {
             return;
         }
         const EngineeringMaterial& mat = partDoc_->material();
-        const MassProperties mp = AnalysisOps::computeMassProperties(bObj->brep, mat);
+        bool approximate=false;
+        const auto mp=AnalysisOps::computeFastMassProperties(bObj->brep,bObj->mesh,mat,&approximate);
+        if (approximate) requestExactMass(bObj->brep,bObj->bodyTag,mat);
         const auto& I = mp.inertiaTensorKgMm2;
         const QString html = QStringLiteral(
             "<div style='line-height:1.45;font-size:8.6pt;'>"
@@ -7902,7 +7788,7 @@ void MainWindow::onBlockUiPreviewChanged() {
             .arg(I[3], 0, 'f', 1).arg(I[4], 0, 'f', 1).arg(I[5], 0, 'f', 1)
             .arg(I[6], 0, 'f', 1).arg(I[7], 0, 'f', 1).arg(I[8], 0, 'f', 1);
         blockUiPanel_->setInfoBoxHtml("massHtml", html);
-        blockUiPanel_->setStatusBanner(QStringLiteral("✓ 质量 = %1 kg，重心与惯性张量已精确解算").arg(mp.massKg, 0, 'f', 4), false);
+        blockUiPanel_->setStatusBanner(approximate ? QStringLiteral("≈ 快速网格估算，精确值后台计算中…") : QStringLiteral("✓ 质量 = %1 kg，重心与惯性张量已精确解算").arg(mp.massKg, 0, 'f', 4), false);
         return;
     }
 
@@ -8301,11 +8187,11 @@ bool MainWindow::applySketchPanel(const QString& command) {
             feature->topoRefs.push_back(attachment.hostFaceRef);
         }
         std::string error;
-        if (partDoc_->regenerateAll(&error) != ErrorCode::Ok) {
+        if (regeneratePart(&error) != ErrorCode::Ok) {
             feature->ownedSketch->attachment() = old;
             feature->parentTags = parents;
             feature->topoRefs = oldRefs;
-            partDoc_->regenerateAll();
+            regeneratePart();
             return fail(QString::fromStdString(error));
         }
         updateDrawingSheetsForPart();
@@ -8450,6 +8336,11 @@ bool MainWindow::applyAssemblyPanel(const QString& id) {
 
 void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     const QString committedCmd = blockUiPanel_->activeCommandId();
+    if (committedCmd == "UG_ANALYZE_MEASURE") {
+        if (keepDialogOpen) measureController_->apply();
+        else measureController_->end();
+        return;
+    }
     const SafeTag editingTag = blockUiPanel_->editingFeatureTag();
 
     // Handle Non-Feature Interactive Panels on Commit (OK / Apply)
@@ -8531,9 +8422,6 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
             viewport3D_->setInterferenceBodies({});
             winState(this).savedAssyTransforms.clear();
         }
-        else if (committedCmd == "UG_ANALYZE_MEASURE") {
-            viewport3D_->clearMeasurementOverlay();
-        }
         else if (committedCmd == "UG_SKETCH_CONSTRAINT") {
             viewport3D_->clearPickedSketchEntities();
             viewport3D_->setSketchTool(SketchInteractiveTool::SelectAndDrag);
@@ -8585,7 +8473,7 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     if (sheetPanelBaseline_) {
         if (auto* sheet = partDoc_->findFeature(sheetPanelFeatureTag_)) {
             sheet->ownedSheetMetal = std::make_shared<SheetMetalPartModel>(*sheetPanelBaseline_);
-            partDoc_->regenerateAll(nullptr);
+            regeneratePart(nullptr);
         }
         sheetPanelBaseline_.reset();
     }
@@ -8606,7 +8494,7 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     if (isSheetMetalMutatingSubCmd(committedCmd)) {
         if (auto* smf = partDoc_->findFeature(builtRec.tag)) {
             smf->ownedSheetMetal = builtRec.ownedSheetMetal;
-            partDoc_->regenerateAll(nullptr);
+            regeneratePart(nullptr);
         }
     } else if (editingTag != kNullTag) {
         if (auto* existing = partDoc_->findFeature(editingTag)) {
@@ -8652,6 +8540,10 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
 }
 
 void MainWindow::onBlockUiCancel() {
+    if (blockUiPanel_ == measurePanel_) {
+        measureController_->end();
+        return;
+    }
     viewport3D_->clearNurbsPoleCage();
     poleBodyTag_ = kNullTag;
     modelingEditInputs_.reset();
@@ -8694,6 +8586,7 @@ void MainWindow::onBlockUiCancel() {
     viewport3D_->setCursorPrompt({});
     setStatusPrompt(QStringLiteral("就绪"));
 
+    bool restoredDocument = false;
     if (previewUndoMark_ > 0) {
         SafeTag sketchTag = kNullTag;
         const auto tool = viewport3D_->sketchTool();
@@ -8703,7 +8596,7 @@ void MainWindow::onBlockUiCancel() {
             viewport3D_->exitSketchTask();
         }
         if (auto snap = partDoc_->undoManager().rollbackToMark(previewUndoMark_)) {
-            partDoc_->deserializeFromJsonString(*snap, nullptr);
+            if (partDoc_->serializeForUndoMark() != *snap) restoredDocument = partDoc_->deserializeFromJsonString(*snap, nullptr);
         }
         if (auto* f = partDoc_->findFeature(sketchTag); f && f->ownedSketch) {
             viewport3D_->enterSketchTask(f->ownedSketch.get(), sketchTag);
@@ -8716,7 +8609,7 @@ void MainWindow::onBlockUiCancel() {
         if (flat.ok()) refreshSheetMetalFlatPattern(*flat.value);
         sheetPanelBaseline_.reset();
     }
-    refreshAllNavigatorsAndViewport(false);
+    if (restoredDocument || !modelingPanelKind(cancelledCmd)) refreshAllNavigatorsAndViewport(false);
 }
 
 // ============================================================================
@@ -9276,7 +9169,7 @@ void MainWindow::deleteSelection() {
     for (auto tag : remove) partDoc_->deleteFeature(tag, false);
     for (auto& f : heals) partDoc_->addFeature(std::move(f), false);
     std::string error;
-    if (partDoc_->regenerateAll(&error) != ErrorCode::Ok) {
+    if (regeneratePart(&error) != ErrorCode::Ok) {
         partDoc_->performUndo();
         setStatusPrompt(QString::fromStdString(error));
     } else {
@@ -9563,44 +9456,495 @@ void MainWindow::editPreferences(bool visualization) {
     }
 }
 
-void MainWindow::openDocumentPath(const QString& path, bool importIntoPart) {
-    if (path.isEmpty()) return;
-    std::string error;
-    if (QFileInfo(path).suffix().compare("ugnx", Qt::CaseInsensitive) == 0) {
-        if (loadWorkspaceFromFile(path.toStdString(), &error)) return;
-    } else {
-        auto items = importCadItems(path);
-        if (!items.ok()) error = items.message;
-        else {
-            if (blockUiPanel_->isCommandActive()) onBlockUiCancel();
-            const bool append = importIntoPart && activeDocTabIndex_ >= 0 &&
-                                docTabs_[activeDocTabIndex_].kind == WorkspaceTabKind::Part;
-            const auto name = QFileInfo(path).completeBaseName().toStdString();
-            auto part = append ? partDoc_ : std::make_shared<PartDocument>(name, defaultUnits_);
-            if (append) part->pushUndoMark("导入模型");
-            if (appendImportedItems(*part, *items.value, error)) {
-                if (!append) {
-                    const int i = static_cast<int>(openParts_.size());
-                    part->setFilePath(path.toStdString());
-                    openParts_.push_back(part);
-                    appendTab({{}, name, WorkspaceTabKind::Part, i});
-                } else refreshAllNavigatorsAndViewport(true);
-                WorkspaceArchive::recordRecentFile(path.toStdString(), QFileInfo(path).suffix().toUpper().toStdString());
-                return;
+
+ErrorCode MainWindow::regeneratePart(std::string* error) {
+    const auto result=partDoc_->regenerateAll(error);
+    syncPinnedRevision();
+    return result;
+}
+
+void MainWindow::syncPinnedRevision() {
+    const auto* primary=partDoc_->primarySolidBody();
+    const auto revision=primary ? primary->brep.shapeRevisionId() : 0;
+    if (revision!=primaryRevision_) viewport3D_->markPinnedStale(revision);
+    primaryRevision_=revision;
+}
+
+void MainWindow::updateBodyMassTooltip(QTreeWidgetItem* item) {
+    if (!item || item->data(0,kRoleNodeKind)!="body") return;
+    const auto* body=partDoc_->findBody(item->data(0,kRoleBodyTag).toULongLong());
+    if (!body || body->isSheet || body->isCurve) return;
+    bool approximate=false;
+    auto mp=AnalysisOps::computeFastMassProperties(body->brep,body->mesh,partDoc_->material(),&approximate);
+    if (approximate && body->brep.faceCount()<=200) {
+        mp=AnalysisOps::computeMassProperties(body->brep,partDoc_->material());
+        approximate=false;
+    }
+    const QString prefix=approximate ? QStringLiteral("≈ ") : QString{};
+    item->setToolTip(0,QString("%1\n体积 %2%3 cm³\n表面积 %2%4 cm²\n质量 %2%5 kg%6")
+        .arg(item->text(0),prefix).arg(mp.volumeMm3/1000,0,'f',2).arg(mp.surfaceAreaMm2/100,0,'f',2)
+        .arg(mp.massKg,0,'f',3).arg(approximate ? "\n快速网格估算，精确值后台计算中…" : ""));
+    if (approximate) requestExactMass(body->brep,body->bodyTag,partDoc_->material());
+}
+
+void MainWindow::updateMassRows(const MassProperties& mp, bool approximate) {
+    const QStringList values{QString("%1 cm³").arg(mp.volumeMm3/1000,0,'f',2),
+        QString("%1 cm²").arg(mp.surfaceAreaMm2/100,0,'f',2),
+        QString("%1 kg (%2 g)").arg(mp.massKg,0,'f',3).arg(mp.massGrams,0,'f',1),
+        QString("(%1, %2, %3) mm").arg(mp.centerOfGravity.x,0,'f',1).arg(mp.centerOfGravity.y,0,'f',1).arg(mp.centerOfGravity.z,0,'f',1)};
+    const double measures[]{mp.volumeMm3,mp.surfaceAreaMm2,mp.massKg};
+    const auto palette=ds::palette(themeMode_);
+    QList<QPersistentModelIndex> upgraded;
+    for (int i=0; i<values.size(); ++i) {
+        auto* item = detailsPropTable_->item(4+i,1);
+        if (!item) continue;
+        item->setText((approximate ? "≈ " : "") + values[i]);
+        item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        const auto estimate=item->data(Qt::UserRole);
+        QString tip=approximate ? QStringLiteral("快速网格估算，精确值后台计算中…") : values[i];
+        if (!approximate && estimate.isValid()) {
+            if (i<3 && measures[i]!=0) {
+                const double deviation=std::abs(estimate.toDouble()-measures[i])*100./std::abs(measures[i]);
+                if (deviation>1.) tip+=QString("\n网格估算偏差 %1%").arg(deviation,0,'f',1);
+            }
+            upgraded.append(detailsPropTable_->model()->index(4+i,1));
+        }
+        item->setForeground(approximate ? palette.textSecondary : palette.textPrimary);
+        item->setData(Qt::UserRole,approximate ? QVariant(i<3 ? measures[i] : 0.) : QVariant{});
+        item->setToolTip(tip);
+    }
+    if (!upgraded.isEmpty()) {
+        auto* flash=new QVariantAnimation(detailsPropTable_);
+        flash->setStartValue(palette.accentSubtle);
+        QColor transparent=palette.accentSubtle;
+        transparent.setAlpha(0);
+        flash->setEndValue(transparent);
+        flash->setDuration(ds::motion::flashMs);
+        connect(flash,&QVariantAnimation::valueChanged,this,[this,upgraded](const QVariant& background) {
+            for (const auto& index:upgraded) if (index.isValid())
+                detailsPropTable_->model()->setData(index,background,Qt::BackgroundRole);
+        });
+        flash->start(QAbstractAnimation::DeleteWhenStopped);
+    }
+}
+
+void MainWindow::requestExactMass(const BrepBody& body, SafeTag tag, const EngineeringMaterial& material) {
+    const auto key = std::make_pair(tag, body.shapeRevisionId());
+    if (!massJobs_.insert(key).second) return;
+    auto* watcher = new QFutureWatcher<MassProperties>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this,watcher,key,doc=std::weak_ptr(partDoc_),body] {
+        massJobs_.erase(key);
+        watcher->deleteLater();
+        const auto* primary = partDoc_->primarySolidBody();
+        if (!AnalysisOps::hasCachedMassProperties(body)) {
+            if (doc.lock()==partDoc_ && primary && primary->brep.shapeRevisionId()==key.second) {
+                for (int row=4;row<8;++row) if (auto* item=detailsPropTable_->item(row,1)) {
+                    item->setToolTip("精确积分失败，显示为网格估算");
+                    item->setIcon(VectorIcons::icon(CadIconId::UiStatusWarning,themeMode_==ThemeMode::HorizonDark));
+                }
+            }
+            return;
+        }
+        if (doc.lock()==partDoc_ && primary && primary->bodyTag==key.first &&
+            primary->brep.shapeRevisionId()==key.second) {
+            updateMassRows(AnalysisOps::computeMassProperties(primary->brep,partDoc_->material()),false);
+        }
+        if (doc.lock()==partDoc_) {
+            const auto* nodeBody=partDoc_->findBody(key.first);
+            if (nodeBody && nodeBody->brep.shapeRevisionId()==key.second) {
+                for (QTreeWidgetItemIterator it(partNavTree_);*it;++it) {
+                    if ((*it)->data(0,kRoleBodyTag).toULongLong()==key.first) { updateBodyMassTooltip(*it); break; }
+                }
             }
         }
+        if (blockUiPanel_==measurePanel_ && measureController_->mode()==MeasureMode::Body)
+            measureController_->updateMeasure();
+        else if (blockUiPanel_->activeCommandId()=="UG_ANALYZE_MASS_PROPS") onBlockUiPreviewChanged();
+    });
+    watcher->setFuture(QtConcurrent::run([body, material] { return AnalysisOps::computeMassProperties(body,material); }));
+}
+
+void CadImportJob::prepare() {
+    auto finished = qScopeGuard([this] { done.store(true,std::memory_order_release); });
+    auto warmBodies = [this](const PartDocument& document) {
+        for (const auto& b : document.activeBodies()) {
+            if (cancelFlag) return;
+            const int faces = b.brep.faceCount();
+            (void)b.brep.edgeCount();
+            (void)b.brep.vertexCount();
+            (void)b.brep.boundingBox();
+            if (faces <= 200)
+                AnalysisOps::computeMassProperties(b.brep, document.material());
+            else
+                AnalysisOps::computeFastMassProperties(b.brep, b.mesh, document.material());
+        }
+    };
+    try {
+        const auto suffix=QFileInfo(path).suffix().toLower();
+        const bool hierarchy=!importIntoPart && (suffix=="stp" || suffix=="step");
+        std::vector<ImportedStepItem> items;
+        {
+            // XCAF uses a process-wide application and STEP translation settings.
+            static std::mutex readerMutex;
+            std::lock_guard lock(readerMutex);
+            if (cancelFlag) return;
+            stage=1;
+            if (hierarchy) {
+                auto r=CadExchange::importStepHierarchy(path.toStdString());
+                if (!r.ok()) { error=r.message; return; }
+                if (cancelFlag) return;
+                stage=2;
+                if (r.value->isAssemblyStructure && r.value->assembly) {
+                    for (const auto& p:r.value->uniqueParts) {
+                        const auto& bodies=p->activeBodies();
+                        if (std::any_of(bodies.begin(),bodies.end(),[](const auto& b){return b.mesh.empty();}) &&
+                            p->regenerateAll(&error)!=ErrorCode::Ok) return;
+                        warmBodies(*p);
+                        if (cancelFlag) return;
+                    }
+                    assembly=std::move(r.value->assembly);
+                    for (const auto& c:assembly->components()) if (c.part && !c.isSubAssemblyNode)
+                        for (const auto& b:c.part->activeBodies()) { ++bodyCount; faces+=b.brep.faceCount(); }
+                    stage=4;
+                    return;
+                }
+                items=std::move(r.value->flatItems);
+            } else {
+                auto r=importCadItems(path);
+                if (!r.ok()) { error=r.message; return; }
+                items=std::move(*r.value);
+            }
+        }
+        if (cancelFlag) return;
+        stage=2;
+        bodyCount=int(items.size());
+        for (const auto& item:items) faces+=item.body.faceCount();
+        part=std::make_shared<PartDocument>(QFileInfo(path).completeBaseName().toStdString(),units);
+        if (!baseline.empty() && !part->deserializeFromJsonString(baseline,&error)) return;
+        if (cancelFlag) return;
+        stage=3;
+        if (items.empty()) { error="文件没有可导入的几何体"; return; }
+        // Bound the number of history replays. Existing imported meshes move through
+        // the document's revision cache when later batches are regenerated.
+        const int batchFaces=std::max(1,faces.load()/8);
+        size_t begin=0;
+        int inBatch=0;
+        for (size_t i=0;i<items.size();++i) {
+            if (cancelFlag) return;
+            inBatch+=items[i].body.faceCount();
+            if (i+1!=items.size() && (inBatch<batchFaces || !baseline.empty())) continue;
+            if (!appendImportedItems(*part,std::span(items).subspan(begin,i+1-begin),error)) {
+                if (error.empty()) error="无法生成导入几何";
+                return;
+            }
+            meshedFaces+=inBatch;
+            inBatch=0;
+            begin=i+1;
+        }
+        warmBodies(*part);
+        stage=4;
+    } catch (const Standard_Failure& failure) {
+        error=failure.GetMessageString()?failure.GetMessageString():"几何解析失败";
+    } catch (const std::exception& failure) {
+        error=failure.what();
     }
-    setStatusPrompt(QString::fromStdString(error));
-    if (!suppressPromptsForTests_) QMessageBox::warning(this, "打开失败", QString::fromStdString(error));
+}
+
+std::shared_ptr<CadImportJob> MainWindow::createImportJob(const QString& path, bool importIntoPart) {
+    auto job=std::make_shared<CadImportJob>();
+    job->path=path;
+    job->units=defaultUnits_;
+    job->importIntoPart=importIntoPart;
+    if (importIntoPart && currentWorkbench_!=AppWorkbench::Gateway && activeDocTabIndex_>=0 &&
+        docTabs_[activeDocTabIndex_].kind==WorkspaceTabKind::Part) {
+        if (blockUiPanel_->isCommandActive() && blockUiPanel_!=measurePanel_) onBlockUiCancel();
+        job->target=partDoc_;
+        job->tabId=docTabs_[activeDocTabIndex_].tabId;
+        job->baseline=partDoc_->serializeForUndoMark();
+    }
+    job->elapsed.start();
+    return job;
+}
+
+void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool showProgress) {
+    if (job->cancelFlag) return;
+    const bool merge=!job->tabId.empty();
+    if (job->error.empty() && merge) {
+        auto doc=job->target.lock();
+        const auto tab=std::find_if(docTabs_.begin(),docTabs_.end(),[&](const auto& t){return t.tabId==job->tabId;});
+        if (!doc || tab==docTabs_.end()) {
+            viewport3D_->clearImportProgressState();
+            setStatusPrompt("目标零件已关闭，已取消导入");
+            return;
+        }
+        if (doc->serializeForUndoMark()!=job->baseline) {
+            job->error="目标零件已修改，请重新导入";
+        } else {
+            if (doc==partDoc_ && blockUiPanel_->isCommandActive()) onBlockUiCancel();
+            if (doc==partDoc_ && viewport3D_->isInSketchTask()) switchWorkbench(AppWorkbench::Modeling);
+            const auto suffix=QFileInfo(job->path).suffix().toUpper();
+            const auto label=QString("导入 %1（%2 个实体）").arg(suffix=="STP"?"STEP":suffix).arg(job->bodyCount);
+            job->part->setFilePath(doc->filePath());
+            job->part->undoManager()=std::move(doc->undoManager());
+            job->part->undoManager().setMark(UndoVisibility::VisibleToUser,label.toStdString(),job->baseline);
+            *doc=std::move(*job->part);
+            markTabDirty(int(tab-docTabs_.begin()));
+            if (doc==partDoc_) refreshAllNavigatorsAndViewport(false);
+        }
+    } else if (job->error.empty() && job->assembly) {
+        const int i=int(openAssemblies_.size());
+        openAssemblies_.push_back(job->assembly);
+        appendTab({{},job->assembly->name(),WorkspaceTabKind::Assembly,-1,i});
+    } else if (job->error.empty() && job->part) {
+        const int i=int(openParts_.size());
+        job->part->setFilePath(job->path.toStdString());
+        openParts_.push_back(job->part);
+        appendTab({{},job->part->partName(),WorkspaceTabKind::Part,i});
+    }
+    ImportProgressViewState state;
+    state.visible=true;
+    state.failed=!job->error.empty();
+    state.finished=!state.failed;
+    state.percent=state.failed?0:100;
+    const QString name=QFileInfo(job->path).fileName();
+    if (state.failed) {
+        state.titleText="打开失败 · "+name;
+        state.stageText=state.detailError=QString::fromStdString(job->error);
+        setStatusPrompt(state.stageText);
+    } else {
+        auto recordRecent = [path=job->path.toStdString(),kind=QFileInfo(job->path).suffix().toUpper().toStdString()] {
+            WorkspaceArchive::recordRecentFile(path,kind);
+        };
+        // A contended recent-files registry may wait on a file lock. Keep async opens responsive.
+        if (showProgress) recentFileWrites_.start(std::move(recordRecent));
+        else recordRecent();
+        state.titleText=QString("%1 %2 · %3 个体 · %4 面 · %5 s")
+            .arg(merge?"已导入":"已打开",name).arg(job->bodyCount)
+            .arg(QLocale(QLocale::English).toString(job->faces.load()))
+            .arg(job->elapsed.elapsed()/1000.,0,'f',1);
+        state.stageText=job->assembly?"已按装配打开":"完成";
+        setStatusPrompt(job->importIntoPart && !merge ? QStringLiteral("当前没有活动零件，已作为新零件打开") : state.titleText);
+    }
+    if (showProgress) viewport3D_->setImportProgressState(state);
+}
+
+void MainWindow::syncImportCommandAvailability() {
+    const bool locked=pendingImport_ && (pendingImport_->target.lock()==partDoc_ ||
+                                        centralStack_->currentWidget()==importPage_);
+    auto update=[locked](auto* control) {
+        if (!mutatesPartDuringImport(control->objectName())) return;
+        if (locked && control->isEnabled()) {
+            control->setProperty("importPriorTooltip",control->toolTip());
+            control->setEnabled(false);
+            control->setToolTip("导入进行中，完成后可用");
+        } else if (!locked && control->property("importPriorTooltip").isValid()) {
+            control->setEnabled(true);
+            control->setToolTip(control->property("importPriorTooltip").toString());
+            control->setProperty("importPriorTooltip",{});
+        }
+    };
+    for (auto* action:findChildren<QAction*>()) update(action);
+    for (auto* button:ribbonTabs_->findChildren<QToolButton*>()) update(button);
+}
+
+void MainWindow::removeImportPlaceholder() {
+    const int i=documentTabCount();
+    if (i<docTabBar_->count() && docTabBar_->tabData(i).toString()=="CAD_LOADING") {
+        const QSignalBlocker quiet(docTabBar_);
+        docTabBar_->removeTab(i);
+        docTabBar_->setCurrentIndex(activeDocTabIndex_);
+    }
+    if (importPage_ && centralStack_->currentWidget()==importPage_)
+        centralStack_->setCurrentIndex(currentWorkbench_==AppWorkbench::Gateway?0:1);
+    syncImportCommandAvailability();
+}
+
+namespace {
+void updateImportProgressBar(QProgressBar* bar, int value) {
+    if (bar->value()==value) return;
+    // QProgressBar::setValue can repaint the top-level GL backing store synchronously.
+    // Let both progress indicators share the next posted paint instead.
+    const bool enabled=bar->updatesEnabled();
+    if (enabled) bar->setUpdatesEnabled(false);
+    bar->setValue(value);
+    if (enabled) bar->setUpdatesEnabled(true);
+}
+}
+
+void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart) {
+    if (path.isEmpty()) return;
+    if (QFileInfo(path).suffix().compare("ugnx",Qt::CaseInsensitive)==0) {
+        openDocumentPath(path,importIntoPart);
+        return;
+    }
+    cancelPendingImport();
+    auto job=createImportJob(path,importIntoPart);
+    pendingImport_=job;
+    if (job->tabId.empty()) {
+        if (!importPage_) {
+            importPage_=new QWidget(centralStack_);
+            auto* layout=new QHBoxLayout(importPage_);
+            layout->setContentsMargins(0,0,0,0);
+            auto* tree=new QTreeWidget(importPage_);
+            tree->setHeaderHidden(true);
+            tree->setFixedWidth(resourceTabs_->width());
+            auto* loading=new QTreeWidgetItem(tree,{"正在加载组件树…"});
+            auto font=loading->font(0);
+            font.setItalic(true);
+            loading->setFont(0,font);
+            layout->addWidget(tree);
+            auto* pane=new QFrame(importPage_);
+            auto* progressLayout=new QVBoxLayout(pane);
+            progressLayout->setAlignment(Qt::AlignCenter);
+            importTitle_=new QLabel(pane);
+            importTitle_->setAlignment(Qt::AlignCenter);
+            importTitle_->setFont(ds::uiFont(ds::type::subtitle,QFont::DemiBold));
+            importStage_=new QLabel(pane);
+            importStage_->setAlignment(Qt::AlignCenter);
+            importProgress_=new QProgressBar(pane);
+            importProgress_->setFixedWidth(320);
+            importProgress_->setTextVisible(false);
+            auto* cancel=new QPushButton(QStringLiteral("取消"),pane);
+            connect(cancel,&QPushButton::clicked,this,&MainWindow::cancelPendingImport);
+            progressLayout->addWidget(importTitle_);
+            progressLayout->addWidget(importStage_);
+            progressLayout->addWidget(importProgress_,0,Qt::AlignHCenter);
+            progressLayout->addWidget(cancel,0,Qt::AlignHCenter);
+            layout->addWidget(pane,1);
+            centralStack_->addWidget(importPage_);
+        }
+        const QSignalBlocker quiet(docTabBar_);
+        const int i=docTabBar_->addTab(QFileInfo(path).fileName());
+        docTabBar_->setTabData(i,QStringLiteral("CAD_LOADING"));
+        docTabBar_->setTabIcon(i,style()->standardIcon(QStyle::SP_BrowserReload));
+        docTabBar_->setCurrentIndex(i);
+        centralStack_->setCurrentWidget(importPage_);
+    }
+    syncImportCommandAvailability();
+    ImportProgressViewState state;
+    state.visible=true;
+    state.titleText=QString("%1 %2").arg(importIntoPart?"正在导入":"正在打开",QFileInfo(path).fileName());
+    state.stageText="读取文件";
+    if (job->tabId.empty()) {
+        importTitle_->setText(state.titleText);
+        importStage_->setText(state.stageText);
+        updateImportProgressBar(importProgress_,0);
+    }
+    viewport3D_->setImportProgressState(state); // Viewport delays painting for the first 400 ms.
+    setStatusPrompt(state.titleText);
+    if (!importTimer_) {
+        importTimer_=new QTimer(this);
+        importTimer_->setInterval(16);
+        connect(importTimer_,&QTimer::timeout,this,[this] {
+            std::erase_if(retiredImports_,[](const auto& j){return j->done.load(std::memory_order_acquire);});
+            auto current=pendingImport_;
+            if (!current) {
+                if (retiredImports_.empty()) importTimer_->stop();
+                return;
+            }
+            if (current->done.load(std::memory_order_acquire)) {
+                pendingImport_.reset();
+                const bool paint=viewport3D_->updatesEnabled();
+                if (paint) viewport3D_->setUpdatesEnabled(false);
+                removeImportPlaceholder();
+                finishImport(current,true);
+                importStatus_->hide();
+                if (paint) QTimer::singleShot(0,viewport3D_,[view=viewport3D_] { view->setUpdatesEnabled(true); });
+                return;
+            }
+            static const QStringList stages{"读取文件","解析文件实体","构建拓扑与装配树","网格细化","准备显示"};
+            static constexpr int progress[]{0,10,40,55,90};
+            const int i=current->stage.load();
+            auto hud=viewport3D_->importProgressState();
+            const int total=current->faces.load(),completed=current->meshedFaces.load();
+            const QLocale digits(QLocale::English);
+            const int pct=progress[i]+(i==3 && total ? 35*completed/total : 0);
+            const QString stage=stages[i]+(i==3?QString(" · %1 / %2 面").arg(digits.toString(completed),digits.toString(total)):"");
+            if (hud.stageText!=stage) {
+                hud.stageText=stage;
+                hud.percent=pct;
+                if (pct>0 && current->elapsed.elapsed()>=2000) {
+                    const int seconds=qRound(current->elapsed.elapsed()*.001*(100-pct)/pct);
+                    hud.etaText=seconds>0 ? QString("约剩 %1 s").arg(seconds) : QStringLiteral("即将完成");
+                }
+                viewport3D_->setImportProgressState(hud);
+                if (current->tabId.empty()) {
+                    importStage_->setText(hud.stageText);
+                    updateImportProgressBar(importProgress_,pct);
+                }
+            }
+            if (current->elapsed.elapsed()>=400) {
+                updateImportProgressBar(importStatus_,pct);
+                importStatus_->show();
+            }
+        });
+    }
+    job->worker=std::jthread([ptr=job.get()] {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        ptr->prepare();
+    });
+    importTimer_->start();
+}
+
+void MainWindow::cancelPendingImport() {
+    if (!pendingImport_) return;
+    pendingImport_->cancelFlag=true;
+    retiredImports_.push_back(std::move(pendingImport_));
+    removeImportPlaceholder();
+    viewport3D_->clearImportProgressState();
+    importStatus_->hide();
+    setStatusPrompt("已取消导入");
+}
+bool MainWindow::isImportInProgress() const noexcept { return bool(pendingImport_); }
+
+bool MainWindow::waitForPendingImport(int timeoutMs) {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (pendingImport_ && elapsed.elapsed()<timeoutMs) {
+        QEventLoop loop;
+        connect(importTimer_, &QTimer::timeout, &loop, [this,&loop] {
+            if (!pendingImport_) loop.quit();
+        });
+        QTimer timer;
+        timer.setTimerType(Qt::PreciseTimer);
+        timer.setSingleShot(true);
+        connect(&timer,&QTimer::timeout,&loop,&QEventLoop::quit);
+        timer.start(static_cast<int>(std::clamp<qint64>(timeoutMs-elapsed.elapsed(),0,10)));
+        loop.exec();
+    }
+    return !pendingImport_;
+}
+
+void MainWindow::openDocumentPath(const QString& path, bool importIntoPart) {
+    if (path.isEmpty()) return;
+    cancelPendingImport();
+    if (QFileInfo(path).suffix().compare("ugnx", Qt::CaseInsensitive)==0) {
+        std::string error;
+        if (!loadWorkspaceFromFile(path.toStdString(),&error)) setStatusPrompt(QString::fromStdString(error));
+    } else if (!suppressPromptsForTests_) {
+        openDocumentPathAsync(path,importIntoPart);
+    } else {
+        cancelPendingImport();
+        auto job=createImportJob(path,importIntoPart);
+        job->prepare();
+        finishImport(job,false);
+    }
 }
 
 bool MainWindow::executeCommandHandled(const QString& rawCommandId) {
     const QString commandId = rawCommandId.trimmed().toUpper();
+    if (pendingImport_ && (pendingImport_->target.lock()==partDoc_ || centralStack_->currentWidget()==importPage_) &&
+        mutatesPartDuringImport(commandId)) {
+        setStatusPrompt("导入进行中，完成后可用");
+        return false;
+    }
     if (commandId.isEmpty()) return false;
     const bool handled = dispatchCommand(commandId);
     // Dialogs own their edits until OK or Apply. Delete records only a successful mutation.
     if (handled && editsDocument(commandId) && commandId != "UG_EDIT_DELETE" &&
-        commandId != "UG_TOOLS_REPEAT_LAST_COMMAND" && blockUiPanel_->activeCommandId() != commandId)
+        commandId != "UG_TOOLS_REPEAT_LAST_COMMAND" && !commandId.startsWith("UG_FILE_IMPORT_") && blockUiPanel_->activeCommandId() != commandId)
         markTabDirty(activeDocTabIndex_);
     return handled;
 }
@@ -10259,7 +10603,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         auto* smf = findOrCreateSheetMetalFeature(*partDoc_);
         if (smf && smf->ownedSheetMetal) {
             smf->ownedSheetMetal->currentlyUnbent = !smf->ownedSheetMetal->currentlyUnbent;
-            partDoc_->regenerateAll(nullptr);
+            regeneratePart(nullptr);
             if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting) {
                 switchWorkbench(AppWorkbench::SheetMetal);
             }

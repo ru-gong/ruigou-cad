@@ -9,6 +9,7 @@
 #include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
 #include <QMouseEvent>
 #include <QPair>
 #include <QPushButton>
@@ -16,10 +17,16 @@
 #include <QWidget>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace ugnx::ui {
+
+enum class SelectionFilterKind;
+enum class SlotRole { Primary, Secondary, Construct, Auxiliary };
+class MeasureReadoutCard;
+class VectorConstructorWidget;
 
 // NX Selection Intent Collector Pill (Orange active border + selected entity count badge)
 class SelectionCollectorWidget : public QFrame {
@@ -38,7 +45,7 @@ public:
     [[nodiscard]] bool isActiveSlot() const noexcept { return active_; }
 
     void setActiveSlot(bool active);
-    void setSlotColorIndex(int index); // 0 = NX Orange (#E87400), 1 = NX Cyan-Teal (#0284C7)
+    void setSlotColorIndex(int index); // Orange, cyan, then dashed amber.
     [[nodiscard]] int slotColorIndex() const noexcept { return slotColorIndex_; }
     void setSelectedRefs(const std::vector<TopoRef>& refs);
     void addOrToggleRef(const TopoRef& ref);
@@ -56,6 +63,16 @@ protected:
 private:
     friend class BlockUiDialogPanel;
     void updateVisuals();
+    struct VisualState {
+        ThemeMode theme;
+        bool active;
+        int slotColor, ownerColor;
+        bool filled;
+        bool operator==(const VisualState&) const = default;
+    };
+    std::optional<VisualState> lastStyle_;
+    SubshapeKind lastGlyphKind_{};
+    qreal lastGlyphDpr_ = 0;
     ThemeMode mode_ = ThemeMode::HorizonLight;
     bool optional_ = false;
     QLabel* glyph_ = nullptr;
@@ -66,6 +83,10 @@ private:
     bool allowMultiple_ = true;
     bool active_ = false;
     int slotColorIndex_ = 0;
+    int ownerColorIndex_ = -1;
+    SlotRole role_ = SlotRole::Auxiliary;
+    SelectionFilterKind filter_{};
+    QString cuePrefix_;
     std::vector<TopoRef> refs_;
     ElidedLabel* titleLbl_ = nullptr;
     QLabel* countBadge_ = nullptr;
@@ -77,6 +98,7 @@ class BlockUiDialogPanel : public QFrame {
     Q_OBJECT
 public:
     explicit BlockUiDialogPanel(QWidget* parent = nullptr);
+    ~BlockUiDialogPanel() override;
 
     void beginCommand(const QString& commandId, const QString& titleText, SafeTag editingFeatureTag = kNullTag);
     void clearPanel();
@@ -87,6 +109,14 @@ public:
 
     // Collapsible Accordion Group Builder
     QVBoxLayout* addBlockGroup(const QString& groupTitle);
+    QVBoxLayout* addBlockGroup(const QString& groupTitle, const QString& groupKey);
+    void beginBatchUpdate() { ++batchUpdateDepth_; }
+    void endBatchUpdate();
+    void setGroupVisible(const QString& groupKey, bool visible);
+    void setGroupExpanded(const QString& groupKey, bool expanded);
+    void setGroupTitle(const QString& groupKey, const QString& title);
+    [[nodiscard]] bool isGroupVisible(const QString& groupKey) const;
+    void setFieldRowVisible(const QString& fieldKey, bool visible);
 
     // Block UI Controls (61 NX widget semantics distilled into composable industrial builders)
     SelectionCollectorWidget* addCollector(
@@ -95,6 +125,29 @@ public:
         const QString& label,
         SubshapeKind kind,
         bool allowMultiple = true);
+    SelectionCollectorWidget* addCollector(QVBoxLayout* group, const QString& key, const QString& label,
+                                           SubshapeKind kind, bool allowMultiple, SlotRole role, int slotColorIndex);
+    void setCollectorPrompt(const QString& key, const QString& prompt);
+    void setCollectorExpectedKind(const QString& key, SubshapeKind kind);
+    void setCollectorAllowMultiple(const QString& key, bool multi);
+    void setCollectorSlotColor(const QString& key, int slotColorIndex);
+    void setCollectorRole(const QString& key, SlotRole role);
+    void setCollectorSelectionFilter(const QString& key, SelectionFilterKind filter);
+    void setCollectorOwnerStripe(const QString& key, int ownerColorIndex);
+    [[nodiscard]] std::vector<TopoRef> refsByRole(SlotRole role) const;
+
+    void setCommandModeStrip(QWidget* strip);
+    MeasureReadoutCard* addReadoutCard(QVBoxLayout* group, const QString& key);
+    [[nodiscard]] MeasureReadoutCard* readoutCard(const QString& key) const;
+    VectorConstructorWidget* addVectorConstructor(QVBoxLayout* group, const QString& key,
+                                                  const QString& title, int ownerColorIndex);
+    [[nodiscard]] VectorConstructorWidget* vectorConstructor(const QString& key) const;
+
+    void setReadyCue(const QString& instruction, const QString& nextHint);
+    void setExtraReadyGate(std::function<std::optional<QString>()> gate);
+    void setCuePrefixForCollector(const QString& key, const QString& prefix);
+    enum class FooterButton { Ok, Apply, Cancel, Reset };
+    void setFooterButton(FooterButton b, const QString& text, const QString& tooltip, bool visible = true);
 
     QLineEdit* addExpressionField(
         QVBoxLayout* group,
@@ -163,10 +216,20 @@ signals:
     void collectorSlotsUpdated(const std::vector<TopoRef>& slot1OrangeRefs, const std::vector<TopoRef>& slot2CyanRefs);
     void okRequested();
     void applyRequested();
+    void resetRequested();
+    void collectorActivatedEx(const QString& key, SubshapeKind kind, SelectionFilterKind filter);
+    void constructSlotsUpdated(const std::vector<TopoRef>& amberRefs);
+    void groupVisibilityChanged(const QString& groupKey, bool visible);
     void cancelRequested();
     void stepCueChanged(const StepCueState& cue);
 
 private:
+    friend class VectorConstructorWidget;
+    bool isCollectorLogicallyVisible(const SelectionCollectorWidget* col) const;
+    void selectCollector(SelectionCollectorWidget* target);
+    void advanceFromVector(VectorConstructorWidget* completed);
+    int batchUpdateDepth_ = 0;
+    bool changingVisibility_ = false;
     void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     bool handleEnter(QKeyEvent* event);
@@ -178,6 +241,17 @@ private:
     ThemeMode mode_ = ThemeMode::HorizonLight;
     const ExpressionTable* exprs_ = nullptr;
     QString hint_;
+    QString readyInstruction_, readyHint_;
+    std::function<std::optional<QString>()> extraReadyGate_;
+    QFrame* modeStripHost_ = nullptr;
+    QWidget* modeStrip_ = nullptr;
+    struct Group { QFrame* card; QPushButton* toggle; };
+    QMap<QString, Group> groups_;
+    QMap<QString, QWidget*> fieldRows_;
+    QMap<QString, MeasureReadoutCard*> readoutCards_;
+    QMap<QString, VectorConstructorWidget*> constructors_;
+    QList<VectorConstructorWidget*> constructorOrder_;
+    QMap<FooterButton, QPushButton*> footerButtons_;
     StepCueBanner* stepBanner_ = nullptr;
     QLabel* headerIcon_ = nullptr;
     QLabel* editBadge_ = nullptr;
@@ -191,7 +265,7 @@ private:
     SelectionCollectorWidget* activeCollector_ = nullptr;
 
     std::vector<SelectionCollectorWidget*> collectorOrder_;
-    std::map<QString, SelectionCollectorWidget*> collectors_;
+    QMap<QString, SelectionCollectorWidget*> collectors_;
     std::map<QString, QLineEdit*> lineEdits_;
     std::map<QString, QComboBox*> combos_;
     std::map<QString, QCheckBox*> checks_;

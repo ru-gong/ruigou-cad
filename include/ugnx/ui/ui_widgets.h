@@ -14,6 +14,7 @@
 #include <QPaintEvent>
 #include <QPainter>
 #include <QResizeEvent>
+#include <QSet>
 #include <QStringList>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
@@ -150,12 +151,20 @@ public:
     explicit DataTableBox(QWidget* parent = nullptr);
     void setColumns(const QStringList& headers, const QList<Qt::Alignment>& alignments = {});
     void setRows(const QList<QStringList>& rows);
+    void setColumnRatios(const QList<int>& ratios);
+    void setEmphasisRow(int row, bool on);
     void setThemeMode(ThemeMode mode);
     [[nodiscard]] QSize sizeHint() const override;   // fits up to 10 rows
     [[nodiscard]] QSize minimumSizeHint() const override;
 private:
     void updateColumnLayout();
+    void resizeRatioColumns();
+    void resizeEvent(QResizeEvent* event) override;
+    void paintEvent(QPaintEvent* event) override;
     QList<Qt::Alignment> alignments_;
+    QList<int> columnRatios_;
+    QSet<int> emphasisRows_;
+    QColor accentColor_;
 };
 
 // West-side resource tabs: icon on top, CJK characters stacked top-to-bottom (never rotated).

@@ -757,7 +757,8 @@ int UndoJournalManager::setMark(
     while (undoStack_.size() > maxMarks_) {
         undoStack_.erase(undoStack_.begin());
     }
-    if (!recoveryPath_.empty() && vis == UndoVisibility::VisibleToUser) {
+    if (!recoveryPath_.empty() && vis == UndoVisibility::VisibleToUser &&
+        currentSerializedState.find("\"importedShapePoolId\"") == std::string::npos) {
         writeRecoverySnapshot(currentSerializedState);
     }
     return id;

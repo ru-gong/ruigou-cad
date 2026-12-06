@@ -1,5 +1,6 @@
 #include "ugnx/ui/block_ui_panel.h"
 #include "ugnx/ui/command_registry.h"
+#include "ugnx/ui/measure_widgets.h"
 #include "ugnx/ui/ui_design_tokens.h"
 
 #include <QAction>
@@ -12,6 +13,7 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QStylePainter>
 #include <QTextEdit>
@@ -319,32 +321,58 @@ void SelectionCollectorWidget::mousePressEvent(QMouseEvent* event) {
 }
 
 void SelectionCollectorWidget::updateVisuals() {
-    const auto p = ds::palette(mode_);
     const bool filled = !refs_.empty();
-    const QColor slot = slotColorIndex_ % 2 ? p.slot2 : p.slot1;
-    const QColor tint = slotColorIndex_ % 2 ? p.slot2Bg : p.slot1Bg;
-    const QColor border = active_ || filled ? slot : p.borderSubtle;
-    setStyleSheet(QStringLiteral(
-        "QFrame#NxSelectionCollector { background: %1; border: %2px %3 %4; border-radius: 16px; }"
-        "QLabel { background: transparent; border: none; color: %5; }"
-        "QPushButton#NxClearCollector { background: transparent; border: none; border-radius: 10px; padding: 0; min-height: 0; }"
-        "QPushButton#NxClearCollector:hover { background: %6; }")
-        .arg((active_ ? tint : p.card).name()).arg(active_ ? 2 : 1)
-        .arg(slotColorIndex_ >= 2 ? QStringLiteral("dashed") : QStringLiteral("solid"),border.name(),
-             p.textPrimary.name(),p.errorBg.name()));
-    stripe_->setStyleSheet(QStringLiteral("background: %1; border: none; border-radius: 1px;")
-                               .arg(active_ ? slot.name() : QStringLiteral("transparent")));
-    titleLbl_->setFont(ds::uiFont(ds::type::body, active_ ? QFont::DemiBold : QFont::Normal));
+    const VisualState state{mode_, active_, slotColorIndex_, ownerColorIndex_, filled};
+    const bool themeChanged = !lastStyle_ || lastStyle_->theme != mode_;
+    if (!lastStyle_ || *lastStyle_ != state) {
+        const auto p = ds::palette(mode_);
+        const auto slotColor = [&](int index) { return index == 0 ? p.slot1 : index == 1 ? p.slot2 : p.warning; };
+        const QColor slot = slotColor(slotColorIndex_);
+        const QColor tint = slotColorIndex_ == 0 ? p.slot1Bg : slotColorIndex_ == 1 ? p.slot2Bg : p.warningBg;
+        const QColor border = slot;
+        const bool paletteChanged = themeChanged || lastStyle_->slotColor != slotColorIndex_;
+        const bool activeChanged = !lastStyle_ || lastStyle_->active != active_;
+        if (activeChanged) setProperty("activeSlot",active_);
+        if (paletteChanged) {
+            setStyleSheet(QStringLiteral(
+                "QFrame#NxSelectionCollector { background: %1; border: 1px %2 %3; border-radius: 16px; }"
+                "QFrame#NxSelectionCollector[activeSlot=\"true\"] { border-width: 2px; }"
+                "QLabel { background: transparent; border: none; color: %4; }"
+                "QPushButton#NxClearCollector { background: transparent; border: none; border-radius: 10px; padding: 0; min-height: 0; }"
+                "QPushButton#NxClearCollector:hover { background: %5; }")
+                .arg(tint.name(),slotColorIndex_ >= 2 ? QStringLiteral("dashed") : QStringLiteral("solid"),
+                     border.name(),p.textPrimary.name(),p.errorBg.name()));
+        } else if (activeChanged) {
+            // Re-evaluate just this frame's border without cascading a new sheet to its children.
+            style()->unpolish(this);
+            style()->polish(this);
+            update();
+        }
+        if (paletteChanged || lastStyle_->ownerColor != ownerColorIndex_ || (activeChanged && ownerColorIndex_ < 0)) {
+            stripe_->setStyleSheet(QStringLiteral("background: %1; border: none; border-radius: 1px;")
+                                       .arg(ownerColorIndex_ >= 0 ? slotColor(ownerColorIndex_).name() :
+                                            active_ ? slot.name() : QStringLiteral("transparent")));
+        }
+        if (activeChanged) titleLbl_->setFont(ds::uiFont(ds::type::body, active_ ? QFont::DemiBold : QFont::Normal));
+        if (paletteChanged || lastStyle_->filled != filled || (activeChanged && !filled)) {
+            countBadge_->setStyleSheet(QStringLiteral(
+                "background: %1; color: %2; border: 1px solid %3; border-radius: 9px; padding: 0 6px; font-weight: 600; font-size: 8pt;")
+                .arg((filled ? slot : active_ ? tint : p.inputDisabled).name(),
+                     (filled ? p.textOnAccent : p.textSecondary).name(),border.name()));
+        }
+        clearBtn_->setVisible(filled);
+        lastStyle_ = state;
+    }
+    const qreal dpr = devicePixelRatioF();
+    if (themeChanged || lastGlyphKind_ != expectedKind_ || lastGlyphDpr_ != dpr) {
+        glyph_->setPixmap(VectorIcons::pixmap(subshapeIcon(expectedKind_), 16, dpr, mode_ == ThemeMode::HorizonDark));
+        lastGlyphKind_ = expectedKind_;
+        lastGlyphDpr_ = dpr;
+    }
+    if (themeChanged) clearBtn_->setIcon(VectorIcons::icon(CadIconId::UiClose, mode_ == ThemeMode::HorizonDark));
     const QString count = filled ? QStringLiteral("已选 %1").arg(refs_.size())
         : !active_ ? QStringLiteral("未选") : optional_ ? QStringLiteral("可选") : QStringLiteral("待选择");
     countBadge_->setText(count);
-    countBadge_->setStyleSheet(QStringLiteral(
-        "background: %1; color: %2; border: 1px solid %3; border-radius: 9px; padding: 0 6px; font-weight: 600; font-size: 8pt;")
-        .arg((filled ? slot : active_ ? tint : p.inputDisabled).name(),
-             (filled ? p.textOnAccent : p.textSecondary).name(),border.name()));
-    glyph_->setPixmap(VectorIcons::pixmap(subshapeIcon(expectedKind_), 16, devicePixelRatioF(), p.dark));
-    clearBtn_->setIcon(VectorIcons::icon(CadIconId::UiClose,p.dark));
-    clearBtn_->setVisible(filled);
     setAccessibleName(promptLabel_ + QLatin1Char(' ') + count);
 }
 
@@ -393,6 +421,13 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     rootLayout->addWidget(headerBar);
     stepBanner_ = new StepCueBanner(this);
     rootLayout->addWidget(stepBanner_);
+    modeStripHost_ = new QFrame(this);
+    modeStripHost_->setObjectName(QStringLiteral("NxCommandModeStripHost"));
+    auto* stripLayout = new QVBoxLayout(modeStripHost_);
+    stripLayout->setContentsMargins(8,6,8,6);
+    stripLayout->setSpacing(0);
+    modeStripHost_->hide();
+    rootLayout->addWidget(modeStripHost_);
     statusBanner_ = new QLabel(this);
     statusBanner_->setObjectName(QStringLiteral("NxStatusBanner"));
     statusBanner_->setWordWrap(true);
@@ -449,6 +484,12 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     auto* cancelBtn = footerButton(QStringLiteral("取消"),1);
     connect(cancelBtn,&QPushButton::clicked,this,&BlockUiDialogPanel::cancelRequested);
     auto* resetBtn = footerButton(QStringLiteral("重置"),1);
+    footerButtons_ = {{FooterButton::Ok, okBtn}, {FooterButton::Apply, applyBtn},
+                      {FooterButton::Cancel, cancelBtn}, {FooterButton::Reset, resetBtn}};
+    for (auto* button : footerButtons_) {
+        button->setProperty("defaultText", button->text());
+        button->setProperty("defaultTip", button->toolTip());
+    }
     rootLayout->addWidget(footerFrame);
 
     auto* escape = new QAction(this);
@@ -461,6 +502,11 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     setFocusPolicy(Qt::StrongFocus);
 
     auto performReset = [this]() {
+        // The measurement controller owns the per-mode reset, including its vector inputs.
+        if (activeCommandId_ == QStringLiteral("UG_ANALYZE_MEASURE") && modeStrip_) {
+            emit resetRequested();
+            return;
+        }
         for (auto* col : collectorOrder_) {
             if (!col) continue;
             QSignalBlocker blk(col);
@@ -490,10 +536,16 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
         updateVisibleCollector();
         emitDualSlotState();
         emit parametersChanged();
+        emit resetRequested();
     };
     connect(resetBtn, &QPushButton::clicked, this, performReset);
     connect(resetHeaderBtn, &QToolButton::clicked, this, performReset);
     setThemeMode(palette().window().color().lightness() < 120 ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
+}
+
+BlockUiDialogPanel::~BlockUiDialogPanel() {
+    for (auto* vc : constructorOrder_) vc->host_ = nullptr;
+    qApp->removeEventFilter(this);
 }
 
 void BlockUiDialogPanel::beginCommand(
@@ -502,6 +554,7 @@ void BlockUiDialogPanel::beginCommand(
     SafeTag editingFeatureTag) {
     clearPanel();
     activeCommandId_ = commandId;
+    stepBanner_->setProperty("measureCue",commandId == QStringLiteral("UG_ANALYZE_MEASURE"));
     editingFeatureTag_ = editingFeatureTag;
     qApp->installEventFilter(this);
 
@@ -528,6 +581,25 @@ void BlockUiDialogPanel::clearPanel() {
     checks_.clear();
     infoBoxes_.clear();
     tables_.clear();
+    fieldRows_.clear();
+    groups_.clear();
+    const auto editors = std::exchange(constructorOrder_, {});
+    constructors_.clear();
+    readoutCards_.clear();
+    readyInstruction_.clear();
+    readyHint_.clear();
+    extraReadyGate_ = {};
+    for (auto* vc : editors) {
+        vc->blockSignals(true);
+        vc->host_ = nullptr;
+        delete vc;
+    }
+    setCommandModeStrip(nullptr);
+    for (auto* button : footerButtons_) {
+        button->setText(button->property("defaultText").toString());
+        button->setToolTip(button->property("defaultTip").toString());
+        button->show();
+    }
     exprs_ = nullptr;
     hint_.clear();
 
@@ -550,6 +622,10 @@ void BlockUiDialogPanel::clearPanel() {
 }
 
 QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle) {
+    return addBlockGroup(groupTitle, {});
+}
+
+QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle, const QString& groupKey) {
     auto* card = new QFrame(this);
     card->setObjectName(QStringLiteral("NxBlockGroupCard"));
     auto* cardLayout = new QVBoxLayout(card);
@@ -570,13 +646,63 @@ QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle) {
     layout->setSpacing(ds::space::sm);
     cardLayout->addWidget(content);
     connect(toggle,&QPushButton::toggled,card,[this,toggle,content](bool expanded) {
-        content->setVisible(expanded);
+        {
+            QScopedValueRollback change(changingVisibility_,true);
+            content->setVisible(expanded);
+        }
         toggle->setIcon(VectorIcons::icon(expanded ? CadIconId::UiChevronDown : CadIconId::UiChevronRight,
                                           mode_ == ThemeMode::HorizonDark));
+        updateVisibleCollector();
+        emitDualSlotState();
     });
+    if (!groupKey.isEmpty()) groups_.insert(groupKey, {card, toggle});
     groupsContainerLayout_->addWidget(card);
     card->show();
     return layout;
+}
+
+void BlockUiDialogPanel::endBatchUpdate() {
+    Q_ASSERT(batchUpdateDepth_ > 0);
+    if (--batchUpdateDepth_ == 0) {
+        updateVisibleCollector();
+        emitDualSlotState();
+    }
+}
+
+void BlockUiDialogPanel::setGroupVisible(const QString& key, bool visible) {
+    const auto it = groups_.constFind(key);
+    if (it == groups_.cend() || it->card->isHidden() == !visible) return;
+    {
+        QScopedValueRollback change(changingVisibility_,true);
+        it->card->setVisible(visible);
+    }
+    updateVisibleCollector();
+    emitDualSlotState();
+    emit groupVisibilityChanged(key, visible);
+}
+
+bool BlockUiDialogPanel::isGroupVisible(const QString& key) const {
+    const auto it = groups_.constFind(key);
+    return it != groups_.cend() && !it->card->isHidden();
+}
+
+void BlockUiDialogPanel::setGroupTitle(const QString& key, const QString& title) {
+    if (auto it = groups_.constFind(key); it != groups_.cend()) it->toggle->setText(title);
+}
+
+void BlockUiDialogPanel::setGroupExpanded(const QString& key, bool expanded) {
+    if (auto it = groups_.constFind(key); it != groups_.cend()) it->toggle->setChecked(expanded);
+}
+
+void BlockUiDialogPanel::setFieldRowVisible(const QString& key, bool visible) {
+    if (auto* row = fieldRows_.value(key)) {
+        {
+            QScopedValueRollback change(changingVisibility_,true);
+            row->setVisible(visible);
+        }
+        updateVisibleCollector();
+        emitDualSlotState();
+    }
 }
 
 SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
@@ -585,10 +711,18 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
     const QString& label,
     SubshapeKind kind,
     bool allowMultiple) {
-    auto* col = new SelectionCollectorWidget(key, label, kind, allowMultiple, this);
+    const int index = static_cast<int>(collectorOrder_.size());
+    const SlotRole role = index == 0 ? SlotRole::Primary : index == 1 ? SlotRole::Secondary : SlotRole::Auxiliary;
+    return addCollector(group, key, label, kind, allowMultiple, role, index);
+}
+
+SelectionCollectorWidget* BlockUiDialogPanel::addCollector(QVBoxLayout* group, const QString& key,
+    const QString& label, SubshapeKind kind, bool allowMultiple, SlotRole role, int slotColorIndex) {
+    auto* col = new SelectionCollectorWidget(key, label, kind, allowMultiple, group ? group->parentWidget() : this);
     col->mode_ = mode_;
+    col->role_ = role;
+    col->slotColorIndex_ = std::max(0, slotColorIndex);
     col->updateVisuals();
-    col->setSlotColorIndex(static_cast<int>(collectorOrder_.size()));
 
     if (group) {
         group->addWidget(col);
@@ -599,9 +733,22 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
     col->show();
     collectorOrder_.push_back(col);
     collectors_[key] = col;
+    fieldRows_[key] = col;
 
     connect(col, &SelectionCollectorWidget::activated, this, &BlockUiDialogPanel::activateCollector);
-    connect(col, &SelectionCollectorWidget::singlePickSatisfied, this, [this](const QString&) {
+    connect(col, &SelectionCollectorWidget::singlePickSatisfied, this, [this,col](const QString&) {
+        if (!isCollectorLogicallyVisible(col)) return;
+        // Complete the current vector's inputs before its solver can advance to another owner.
+        for (auto* vc : constructorOrder_) {
+            if (!vc->isAncestorOf(col)) continue;
+            for (const auto& key : vc->subCollectorKeys()) {
+                if (collectors_.value(key)->selectedRefs().empty()) {
+                    activateCollector(key);
+                    break;
+                }
+            }
+            return;
+        }
         advanceToNextUnfilledCollector();
     });
     connect(col, &SelectionCollectorWidget::selectionModified, this, [this]() {
@@ -611,12 +758,123 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
         emit parametersChanged();
     });
 
-    if (activeCollector_ == nullptr) {
+    if (!activeCollector_ && isCollectorLogicallyVisible(col)) {
         activateCollector(key);
     } else {
         refreshCue();
     }
     return col;
+}
+
+void BlockUiDialogPanel::setCollectorPrompt(const QString& key, const QString& prompt) {
+    if (auto* col = collectors_.value(key)) {
+        col->promptLabel_ = prompt;
+        col->titleLbl_->setFullText(prompt);
+        col->updateVisuals();
+        refreshCue();
+    }
+}
+
+void BlockUiDialogPanel::setCollectorExpectedKind(const QString& key, SubshapeKind kind) {
+    if (auto* col = collectors_.value(key)) {
+        col->expectedKind_ = kind;
+        col->updateVisuals();
+        if (col == activeCollector_) emit collectorActivatedEx(key, kind, col->filter_);
+    }
+}
+
+void BlockUiDialogPanel::setCollectorAllowMultiple(const QString& key, bool multi) {
+    if (auto* col = collectors_.value(key)) {
+        col->allowMultiple_ = multi;
+        if (!multi && col->refs_.size() > 1) col->setSelectedRefs({col->refs_.back()});
+        refreshCue();
+    }
+}
+
+void BlockUiDialogPanel::setCollectorSlotColor(const QString& key, int index) {
+    if (auto* col = collectors_.value(key)) col->setSlotColorIndex(index);
+}
+
+void BlockUiDialogPanel::setCollectorRole(const QString& key, SlotRole role) {
+    if (auto* col = collectors_.value(key)) {
+        col->role_ = role;
+        emitDualSlotState();
+    }
+}
+
+void BlockUiDialogPanel::setCollectorSelectionFilter(const QString& key, SelectionFilterKind filter) {
+    if (auto* col = collectors_.value(key)) {
+        col->filter_ = filter;
+        if (col == activeCollector_) emit collectorActivatedEx(key, col->expectedKind_, filter);
+    }
+}
+
+void BlockUiDialogPanel::setCollectorOwnerStripe(const QString& key, int index) {
+    if (auto* col = collectors_.value(key)) {
+        col->ownerColorIndex_ = index;
+        col->updateVisuals();
+    }
+}
+
+void BlockUiDialogPanel::setCuePrefixForCollector(const QString& key, const QString& prefix) {
+    if (auto* col = collectors_.value(key)) {
+        col->cuePrefix_ = prefix;
+        refreshCue();
+    }
+}
+
+void BlockUiDialogPanel::setCommandModeStrip(QWidget* strip) {
+    if (strip == modeStrip_) return;
+    delete modeStrip_;
+    modeStrip_ = strip;
+    if (strip) {
+        modeStripHost_->layout()->addWidget(strip);
+        if (auto* selector = qobject_cast<MeasureModeSelector*>(strip)) selector->setThemeMode(mode_);
+        strip->show();
+    }
+    modeStripHost_->setVisible(strip != nullptr);
+}
+
+MeasureReadoutCard* BlockUiDialogPanel::addReadoutCard(QVBoxLayout* group, const QString& key) {
+    auto* card = new MeasureReadoutCard(this);
+    card->setThemeMode(mode_);
+    (group ? group : groupsContainerLayout_)->addWidget(card);
+    readoutCards_[key] = card;
+    fieldRows_[key] = card;
+    return card;
+}
+
+MeasureReadoutCard* BlockUiDialogPanel::readoutCard(const QString& key) const { return readoutCards_.value(key); }
+
+VectorConstructorWidget* BlockUiDialogPanel::addVectorConstructor(QVBoxLayout* group, const QString& key,
+                                                                   const QString& title, int ownerColorIndex) {
+    auto* vc = new VectorConstructorWidget(this, key, title, ownerColorIndex);
+    (group ? group : groupsContainerLayout_)->addWidget(vc);
+    fieldRows_[key] = vc;
+    vc->show();
+    return vc;
+}
+
+VectorConstructorWidget* BlockUiDialogPanel::vectorConstructor(const QString& key) const { return constructors_.value(key); }
+
+void BlockUiDialogPanel::setReadyCue(const QString& instruction, const QString& nextHint) {
+    if (readyInstruction_ == instruction && readyHint_ == nextHint) return;
+    readyInstruction_ = instruction;
+    readyHint_ = nextHint;
+    refreshCue();
+}
+
+void BlockUiDialogPanel::setExtraReadyGate(std::function<std::optional<QString>()> gate) {
+    extraReadyGate_ = std::move(gate);
+    refreshCue();
+}
+
+void BlockUiDialogPanel::setFooterButton(FooterButton b, const QString& text, const QString& tooltip, bool visible) {
+    if (auto* button = footerButtons_.value(b)) {
+        button->setText(text);
+        button->setToolTip(tooltip);
+        button->setVisible(visible);
+    }
 }
 
 QLineEdit* BlockUiDialogPanel::addExpressionField(
@@ -703,6 +961,7 @@ QLineEdit* BlockUiDialogPanel::addField(QVBoxLayout* group, const QString& key, 
     layoutFieldRow(fieldLabel, fx, edit, unit);
     (group ? group : groupsContainerLayout_)->addWidget(rowWidget);
     lineEdits_[key] = edit;
+    fieldRows_[key] = rowWidget;
     connect(edit,&QLineEdit::textChanged,this,&BlockUiDialogPanel::parametersChanged);
     return edit;
 }
@@ -730,6 +989,7 @@ QComboBox* BlockUiDialogPanel::addEnumCombo(
     (group ? group : groupsContainerLayout_)->addWidget(rowWidget);
 
     combos_[key] = combo;
+    fieldRows_[key] = rowWidget;
     connect(combo, &QComboBox::currentIndexChanged, this, [this](int) {
         emit parametersChanged();
     });
@@ -755,6 +1015,7 @@ QCheckBox* BlockUiDialogPanel::addToggle(
     }
 
     checks_[key] = chk;
+    fieldRows_[key] = chk;
     connect(chk, &QCheckBox::toggled, this, [this](bool) {
         emit parametersChanged();
     });
@@ -773,6 +1034,7 @@ QLabel* BlockUiDialogPanel::addReadOnlyInfoBox(
     lbl->setContentsMargins(8,6,8,6);
     (group ? group : groupsContainerLayout_)->addWidget(lbl);
     infoBoxes_[key] = lbl;
+    fieldRows_[key] = lbl;
     return lbl;
 }
 
@@ -856,8 +1118,8 @@ bool BlockUiDialogPanel::boolValue(const QString& key) const {
 }
 
 std::vector<TopoRef> BlockUiDialogPanel::collectorRefs(const QString& key) const {
-    auto it = collectors_.find(key);
-    return (it != collectors_.end() && it->second) ? it->second->selectedRefs() : std::vector<TopoRef>{};
+    const auto* col = collectors_.value(key);
+    return col ? col->selectedRefs() : std::vector<TopoRef>{};
 }
 
 std::vector<TopoRef> BlockUiDialogPanel::slotRefsByIndex(int zeroBasedCollectorIndex) const {
@@ -870,17 +1132,49 @@ std::vector<TopoRef> BlockUiDialogPanel::slotRefsByIndex(int zeroBasedCollectorI
 }
 
 void BlockUiDialogPanel::activateCollector(const QString& key) {
-    activeCollector_ = nullptr;
-    for (auto* col : collectorOrder_) {
-        if (!col) continue;
-        const bool match = (col->slotKey() == key);
-        col->setActiveSlot(match);
-        if (match) {
-            activeCollector_ = col;
+    auto* target = collectors_.value(key);
+    if (target && !isCollectorLogicallyVisible(target)) return;
+    bool collapsed = false;
+    for (auto* vc : constructorOrder_) {
+        if (target && vc->isExpanded() && !vc->isAncestorOf(target)) {
+            vc->showEditor(false);
+            collapsed = true;
         }
     }
+    selectCollector(target);
+    if (collapsed) emitDualSlotState();
+}
+
+void BlockUiDialogPanel::selectCollector(SelectionCollectorWidget* target) {
+    if (activeCollector_ && activeCollector_ != target) activeCollector_->setActiveSlot(false);
+    activeCollector_ = target;
+    if (target) target->setActiveSlot(true);
     hint_.clear();
     refreshCue();
+    if (activeCollector_)
+        emit collectorActivatedEx(activeCollector_->slotKey(), activeCollector_->expectedKind_, activeCollector_->filter_);
+}
+
+void BlockUiDialogPanel::advanceFromVector(VectorConstructorWidget* completed) {
+    bool pastCompleted = false;
+    for (auto* col : collectorOrder_) {
+        if (completed->isAncestorOf(col)) {
+            pastCompleted = true;
+            continue;
+        }
+        if (!pastCompleted) continue;
+        if (isCollectorLogicallyVisible(col) && col->selectedRefs().empty()) {
+            activateCollector(col->slotKey());
+            return;
+        }
+        for (auto* vc : constructorOrder_) {
+            if (vc->isAncestorOf(col) && vc->isVisibleTo(this) && !vc->result().valid) {
+                vc->setExpanded(true);
+                emit vc->expandRequested(vc->key_);
+                return;
+            }
+        }
+    }
 }
 
 void BlockUiDialogPanel::advanceToNextUnfilledCollector() {
@@ -892,19 +1186,36 @@ void BlockUiDialogPanel::advanceToNextUnfilledCollector() {
     for (int offset = 1; offset <= count; ++offset) {
         const int next = (index + offset) % count;
         auto* col = collectorOrder_[next];
-        if (next == index || !col->isVisibleTo(this) || !col->selectedRefs().empty()) continue;
+        if (next == index || !isCollectorLogicallyVisible(col) || !col->selectedRefs().empty()) continue;
         activateCollector(col->slotKey());
         return;
     }
     // Preserve automatic forward selection when replacing a pick in an already-filled single-pick sequence.
     if (index >= 0 && index + 1 < count) {
         auto* next = collectorOrder_[index + 1];
-        if (next->isVisibleTo(this) && !next->allowMultiple()) activateCollector(next->slotKey());
+        if (isCollectorLogicallyVisible(next) && !next->allowMultiple()) activateCollector(next->slotKey());
     }
 }
 
+bool BlockUiDialogPanel::isCollectorLogicallyVisible(const SelectionCollectorWidget* col) const {
+    for (const QWidget* w = col; w && w != this; w = w->parentWidget())
+        if (w->isHidden()) return false;
+    return col != nullptr;
+}
+
+std::vector<TopoRef> BlockUiDialogPanel::refsByRole(SlotRole role) const {
+    std::vector<TopoRef> refs;
+    for (const auto* col : collectorOrder_) {
+        if (col->role_ == role && isCollectorLogicallyVisible(col))
+            refs.insert(refs.end(), col->refs_.begin(), col->refs_.end());
+    }
+    return refs;
+}
+
 void BlockUiDialogPanel::emitDualSlotState() {
-    emit collectorSlotsUpdated(slotRefsByIndex(0), slotRefsByIndex(1));
+    if (batchUpdateDepth_ > 0) return;
+    emit collectorSlotsUpdated(refsByRole(SlotRole::Primary), refsByRole(SlotRole::Secondary));
+    emit constructSlotsUpdated(refsByRole(SlotRole::Construct));
 }
 
 void BlockUiDialogPanel::refreshHeaderIcon() {
@@ -922,6 +1233,9 @@ void BlockUiDialogPanel::setStatusBanner(const QString& message, bool isError) {
         text = text.trimmed();
     }
     const bool alert = !text.isEmpty() && (isError || warning);
+    if (alert == !statusBanner_->isHidden() && statusBanner_->text() == (alert ? text : QString()) &&
+        statusBanner_->property("warning").toBool() == (warning && !isError) && hint_ == (alert ? QString() : text))
+        return;
     hint_ = alert ? QString() : text;
     statusBanner_->setText(alert ? text : QString());
     statusBanner_->setProperty("warning",warning && !isError);
@@ -936,6 +1250,8 @@ void BlockUiDialogPanel::setExpressionContext(const ExpressionTable* exprs) {
     for (const auto& [key,field] : lineEdits_) {
         if (auto* edit = qobject_cast<ExpressionSpinEdit*>(field)) edit->setExpressionContext(exprs);
     }
+    for (auto* vc : constructors_)
+        for (auto* edit : vc->findChildren<ExpressionSpinEdit*>()) edit->setExpressionContext(exprs);
 }
 
 DataTableBox* BlockUiDialogPanel::addDataTable(QVBoxLayout* group, const QString& key, const QStringList& headers,
@@ -946,13 +1262,22 @@ DataTableBox* BlockUiDialogPanel::addDataTable(QVBoxLayout* group, const QString
     table->setThemeMode(mode_);
     table->setColumns(headers,alignments);
     table->setRows(rows);
-    layout->addWidget(table);
     tables_[key] = table;
-    if (!footnote.isEmpty()) {
-        auto* note = new QLabel(footnote,this);
+    if (footnote.isEmpty()) {
+        layout->addWidget(table);
+        fieldRows_[key] = table;
+    } else {
+        auto* holder = new QWidget(this);
+        auto* stack = new QVBoxLayout(holder);
+        stack->setContentsMargins(0,0,0,0);
+        stack->setSpacing(ds::space::sm);
+        stack->addWidget(table);
+        auto* note = new QLabel(footnote,holder);
         note->setObjectName(QStringLiteral("NxTableFootnote"));
         note->setWordWrap(true);
-        layout->addWidget(note);
+        stack->addWidget(note);
+        layout->addWidget(holder);
+        fieldRows_[key] = holder;
     }
     return table;
 }
@@ -985,7 +1310,7 @@ QList<QPushButton*> BlockUiDialogPanel::addActionChips(QVBoxLayout* group,
 void BlockUiDialogPanel::setCollectorOptional(const QString& key, bool optional) {
     const auto it = collectors_.find(key);
     if (it == collectors_.end()) return;
-    auto* col = it->second;
+    auto* col = it.value();
     col->optional_ = optional || col->promptLabel_.contains(QStringLiteral("可选"))
         || col->promptLabel_.contains(QStringLiteral("optional"), Qt::CaseInsensitive);
     col->updateVisuals();
@@ -998,7 +1323,7 @@ StepCueState BlockUiDialogPanel::currentStepCue() const {
     const SelectionCollectorWidget* firstMissing = nullptr;
     int firstIndex = 0, activeIndex = 0;
     for (const auto* col : collectorOrder_) {
-        if (!col->isVisibleTo(this)) continue;
+        if (!isCollectorLogicallyVisible(col)) continue;
         ++cue.stepCount;
         if (col == activeCollector_) activeIndex = cue.stepCount;
         if (!firstMissing && !col->optional_ && col->selectedRefs().empty()) {
@@ -1010,13 +1335,20 @@ StepCueState BlockUiDialogPanel::currentStepCue() const {
     cue.ready = !firstMissing;
     if (cue.ready) {
         cue.stepIndex = cue.stepCount;
-        cue.instruction = QStringLiteral("确认参数");
-        cue.nextHint = QStringLiteral("应用 = 保留对话框 · [MB2] [Enter] 确定 · [Esc] 取消");
+        cue.instruction = readyInstruction_.isEmpty() ? QStringLiteral("确认参数") : readyInstruction_;
+        cue.nextHint = readyHint_.isEmpty() ? QStringLiteral("应用 = 保留对话框 · [MB2] [Enter] 确定 · [Esc] 取消") : readyHint_;
+        if (extraReadyGate_) {
+            if (auto reason = extraReadyGate_()) {
+                cue.ready = false;
+                cue.instruction = *reason;
+                cue.nextHint = QStringLiteral("完成输入后继续");
+            }
+        }
     } else {
         const auto* current = activeIndex ? activeCollector_ : firstMissing;
         cue.stepIndex = activeIndex ? activeIndex : firstIndex;
         cue.optional = current->optional_;
-        cue.instruction = QStringLiteral("选择 ") + current->promptLabel_;
+        cue.instruction = QStringLiteral("选择 ") + current->cuePrefix_ + current->promptLabel_;
         if (cue.optional && !cue.instruction.contains(QStringLiteral("可选")))
             cue.instruction += QStringLiteral("（可选）");
         cue.nextHint = current->allowMultiple() ? QStringLiteral("可多选，Ctrl+单击 取消")
@@ -1028,26 +1360,26 @@ StepCueState BlockUiDialogPanel::currentStepCue() const {
 }
 
 void BlockUiDialogPanel::refreshCue() {
+    if (batchUpdateDepth_ > 0) return;
     const auto cue = currentStepCue();
     stepBanner_->setState(cue);
     emit stepCueChanged(cue);
 }
 
 void BlockUiDialogPanel::updateVisibleCollector() {
-    if (activeCollector_ && !activeCollector_->isVisibleTo(this)) {
+    if (batchUpdateDepth_ > 0) return;
+    if (!isCollectorLogicallyVisible(activeCollector_)) {
+        SelectionCollectorWidget* firstVisible = nullptr;
         for (auto* col : collectorOrder_) {
-            if (col->isVisibleTo(this) && col->selectedRefs().empty()) {
-                activateCollector(col->slotKey());
+            if (!isCollectorLogicallyVisible(col)) continue;
+            if (!firstVisible) firstVisible = col;
+            if (col->selectedRefs().empty()) {
+                selectCollector(col);
                 return;
             }
         }
-        activateCollector({});
+        selectCollector(firstVisible);
         return;
-    }
-    if (!activeCollector_) {
-        for (auto* col : collectorOrder_) {
-            if (col->isVisibleTo(this)) { activateCollector(col->slotKey()); return; }
-        }
     }
     refreshCue();
 }
@@ -1059,6 +1391,7 @@ bool BlockUiDialogPanel::advanceOrConfirm() {
         advanceToNextUnfilledCollector();
         if (activeCollector_ != previous) return true;
     }
+    if (extraReadyGate_ && extraReadyGate_().has_value()) return true;
     emit okRequested();
     return false;
 }
@@ -1070,6 +1403,7 @@ bool BlockUiDialogPanel::handleEnter(QKeyEvent* event) {
     QWidget* focus = QApplication::focusWidget();
     if (qobject_cast<QTextEdit*>(focus) || qobject_cast<QPlainTextEdit*>(focus)) return false;
     if (auto* combo = qobject_cast<QComboBox*>(focus); combo && combo->view()->isVisible()) return false;
+    if (focus && focus->property("vectorComponent").toBool()) return false;
     if (auto* edit = qobject_cast<ExpressionSpinEdit*>(focus)) edit->normalizeNumber();
     event->accept();
     advanceOrConfirm();
@@ -1086,11 +1420,13 @@ bool BlockUiDialogPanel::eventFilter(QObject* watched, QEvent* event) {
         auto* widget = qobject_cast<QWidget*>(watched);
         if (widget && isAncestorOf(widget) && handleEnter(static_cast<QKeyEvent*>(event))) return true;
     }
-    if (event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent) {
+    if (!changingVisibility_ && (event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent)) {
         auto* widget = qobject_cast<QWidget*>(watched);
         if (widget && isAncestorOf(widget) && std::any_of(collectorOrder_.begin(), collectorOrder_.end(),
-                [widget](const auto* col) { return col == widget || widget->isAncestorOf(col); }))
+                [widget](const auto* col) { return col == widget || widget->isAncestorOf(col); })) {
             updateVisibleCollector();
+            emitDualSlotState();
+        }
     }
     return QFrame::eventFilter(watched,event);
 }
@@ -1103,6 +1439,7 @@ void BlockUiDialogPanel::setThemeMode(ThemeMode mode) {
     QString style = QStringLiteral(R"(
         QLabel, QCheckBox { color: %8; }
         QFrame#NxBlockUiPanel, QWidget#NxScrollContent { background: %1; }
+        QFrame#NxCommandModeStripHost { background: %1; border: none; border-bottom: 1px solid %7; }
         QFrame#NxDialogHeaderBar { background: %2; border: none; }
         QLabel#NxHeaderTitle { color: %3; font-size: 10pt; font-weight: 600; background: transparent; }
         QLabel#NxEditBadge { background: %4; color: %3; font-size: 8pt; padding: 2px 7px; border-radius: 9px; }
@@ -1156,6 +1493,9 @@ void BlockUiDialogPanel::setThemeMode(ThemeMode mode) {
         button->setIcon(VectorIcons::icon(button->isChecked() ? CadIconId::UiChevronDown : CadIconId::UiChevronRight,p.dark));
     for (auto* col : collectorOrder_) { col->mode_ = mode; col->updateVisuals(); }
     for (const auto& [key,table] : tables_) table->setThemeMode(mode);
+    for (auto* card : readoutCards_) card->setThemeMode(mode);
+    for (auto* vc : constructors_) vc->setThemeMode(mode);
+    if (auto* selector = qobject_cast<MeasureModeSelector*>(modeStrip_)) selector->setThemeMode(mode);
 }
 
 } // namespace ugnx::ui

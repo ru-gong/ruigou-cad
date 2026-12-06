@@ -78,6 +78,8 @@ add_library(ugnx_ui STATIC
     include/ugnx/ui/vector_icons.h
     include/ugnx/ui/command_registry.h
     include/ugnx/ui/block_ui_panel.h
+    include/ugnx/ui/measure_controller.h
+    include/ugnx/ui/measure_widgets.h
     include/ugnx/ui/viewport_3d.h
     include/ugnx/ui/drafting_canvas.h
     include/ugnx/ui/main_window.h
@@ -88,6 +90,8 @@ add_library(ugnx_ui STATIC
     include/ugnx/ui/command_finder.h
     src/ui/theme_icons_commands.cpp
     src/ui/block_ui_panel.cpp
+    src/ui/measure_controller.cpp
+    src/ui/measure_widgets.cpp
     src/ui/viewport_3d.cpp
     src/ui/drafting_canvas.cpp
     src/ui/main_window.cpp
@@ -143,3 +147,7 @@ target_link_libraries(ugnx_ux_tests PRIVATE
     "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib"
 )
 add_test(NAME ugnx_ux_tests COMMAND ugnx_ux_tests)
+
+add_executable(ugnx_v42_tests tests/v42_perf_and_measure_test.cpp)
+target_link_libraries(ugnx_v42_tests PRIVATE ugnx_ui Qt6::Test "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib")
+add_test(NAME ugnx_v42_tests COMMAND ugnx_v42_tests)

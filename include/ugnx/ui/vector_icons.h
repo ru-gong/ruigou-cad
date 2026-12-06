@@ -195,6 +195,8 @@ enum class CadIconId {
     UiStatusOk, UiStatusWarning, UiStatusError, UiStatusRollback, UiStatusSuppressed,
     UiZoomIn, UiZoomOut, UiActualSize, UiFitSheet, UiOrthoLock, UiGridSnap,
     UiDocPart, UiDocAssembly, UiDocDrawing, UiDatums, UiSketchCurves, UiInfo, UiStepDone,
+    VcInferred, VcTwoPoints, VcPointFace, VcFaceNormal, VcEdgeAxis, VcCoordAxis, VcComponents,
+    VcReverse, UiPin, UiCopy,
 };
 
 // Pure HiDPI QPainterPath Vector Icon Renderer (razor-sharp at 100%, 150%, 200% DPR, zero external SVG runtime dep)

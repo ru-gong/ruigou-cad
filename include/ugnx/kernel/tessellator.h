@@ -23,11 +23,27 @@ struct EdgePolyline {
     std::vector<Vec3> points;
 };
 
+struct RenderMeshAccel;
+
+struct FaceTriRange {
+    std::uint32_t firstIndex = 0;
+    std::uint32_t indexCount = 0;
+    BoundingBox3D bounds;
+    double meshAreaMm2 = 0.0;
+    Vec3 meshCentroid{0.0, 0.0, 0.0};
+};
+
 struct RenderMesh {
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices; // 3 per triangle
     std::vector<EdgePolyline> edges;
     BoundingBox3D bounds;
+    std::uint64_t meshRevisionId = 0;
+    std::vector<FaceTriRange> faceRanges; // Indexed by 1-based B-Rep face index
+    std::shared_ptr<const RenderMeshAccel> accel;
+
+    void bumpRevision() noexcept;
+    static std::uint64_t nextRevisionId() noexcept;
 
     [[nodiscard]] std::size_t triangleCount() const noexcept { return indices.size() / 3; }
     [[nodiscard]] bool empty() const noexcept { return indices.empty() && edges.empty(); }
@@ -37,6 +53,7 @@ struct TessellationOptions {
     double linearDeflectionMm = 0.08;
     double angularDeflectionRad = 0.20; // ~11.5 deg smooth normals
     bool relativeToSize = false;
+    bool autoAdaptiveForLargeBodies = true;
 };
 
 struct Ray3D {
@@ -64,10 +81,14 @@ struct PickHit {
     Vec3 hitNormal{0.0, 0.0, 1.0};
     std::string displayLabel; // For Quick Pick list, e.g. "拉伸(2) - 圆柱面 #4"
     SafeTag componentInstanceTag = kNullTag;
+    Vec2 hitUV{0.0, 0.0};
+    bool hasHitUV = false;
 };
 
 class Tessellator {
 public:
+    static TessellationOptions recommendedOptions(const BrepBody& body);
+    static void rebuildSpatialIndex(RenderMesh& mesh);
     static RenderMesh tessellate(const BrepBody& body, const TessellationOptions& opts = {});
 
     // BVH-accelerated 3D ray picking supporting Face, Edge, Vertex & overlapping Quick Pick candidates

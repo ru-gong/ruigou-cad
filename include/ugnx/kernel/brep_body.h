@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ugnx/core/types.h"
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,6 +71,9 @@ struct TopoRef {
     bool hasExactPickPoint = false;
     Vec3 normalizedBBoxUVW{0.5, 0.5, 0.5}; // [0..1] relative to parent body bbox (survives 3x-5x scale changes!)
     int adjacentCount = 0;                 // Boundary edge count (Face) or adjacent face count (Edge)
+    std::uint64_t sourceShapeRevision = 0; // BrepBody revision at pick time
+    Vec2 pickUV{0.0, 0.0};
+    bool hasPickUV = false;
 };
 
 struct FaceInspectionInfo {
@@ -96,6 +101,36 @@ struct EdgeInspectionInfo {
     bool closed = false;
 };
 
+struct FaceQuickInfo {
+    int faceIndex = 1;
+    AnalyticSurfaceKind kind = AnalyticSurfaceKind::Other;
+    Vec3 samplePoint{0.0, 0.0, 0.0};
+    Vec3 outwardNormal{0.0, 0.0, 1.0};
+    CoordinateSystem localFrame;
+    double radius = 0.0;
+    double semiAngleRad = 0.0;
+    double uMid = 0.0;
+    double vMid = 0.0;
+    int uDegree = 0;
+    int vDegree = 0;
+    int uPoles = 0;
+    int vPoles = 0;
+};
+
+struct FaceLocalSample {
+    bool valid = false;
+    Vec3 pointOnFace{0.0, 0.0, 0.0};
+    Vec2 uv{0.0, 0.0};
+    Vec3 outwardNormal{0.0, 0.0, 1.0};
+    Vec3 uTangent{1.0, 0.0, 0.0};
+    Vec3 vTangent{0.0, 1.0, 0.0};
+    bool hasCurvature = false;
+    double minCurvatureRadiusMm = 0.0; // Smaller |R|, positive for convex, zero for flat
+    double maxCurvatureRadiusMm = 0.0; // Larger |R| (zero denotes infinite radius)
+    double meanCurvatureInvMm = 0.0;
+    double gaussianCurvatureInvMm2 = 0.0;
+};
+
 // Industrial B-Rep body backed by OpenCASCADE 8.0 TopoDS_Shape
 class BrepBody {
 public:
@@ -113,6 +148,7 @@ public:
 
     [[nodiscard]] const TopoDS_Shape& shape() const;
     void setShape(const TopoDS_Shape& shape);
+    [[nodiscard]] std::uint64_t shapeRevisionId() const noexcept;
 
     [[nodiscard]] int solidCount() const;
     [[nodiscard]] int shellCount() const;
@@ -125,7 +161,13 @@ public:
     [[nodiscard]] const TopoDS_Vertex& vertexAt(int oneBasedIndex) const;
 
     [[nodiscard]] FaceInspectionInfo inspectFace(int oneBasedIndex) const;
+    [[nodiscard]] FaceQuickInfo inspectFaceFast(int oneBasedIndex) const;
+    [[nodiscard]] FaceInspectionInfo inspectFaceExact(int oneBasedIndex) const;
+    [[nodiscard]] FaceLocalSample sampleFaceAtPoint(int oneBasedIndex, const Vec3& localPoint,
+                                                    std::optional<Vec2> uvHint = std::nullopt) const;
     [[nodiscard]] EdgeInspectionInfo inspectEdge(int oneBasedIndex) const;
+    [[nodiscard]] Vec3 curveTangentAtPoint(int oneBasedEdgeIndex, const Vec3& localPoint) const;
+    [[nodiscard]] int adjacentFaceCountForEdge(int oneBasedEdgeIndex) const;
     [[nodiscard]] Vec3 vertexPoint(int oneBasedIndex) const;
 
     // Selection Intent Chains (NX Tangent Edges / Face Boundary Edges / Tangent Faces)
@@ -153,8 +195,10 @@ public:
     static Result<BrepBody> fromBrepString(const std::string& brepData);
 
 private:
+    friend class Tessellator;
+    FaceInspectionInfo inspectFaceProperties(int oneBasedIndex, bool exact) const;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace ugnx
