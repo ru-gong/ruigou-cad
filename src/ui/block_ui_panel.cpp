@@ -1,10 +1,20 @@
 #include "ugnx/ui/block_ui_panel.h"
+#include "ugnx/ui/command_registry.h"
+#include "ugnx/ui/ui_design_tokens.h"
 
+#include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QGridLayout>
 #include <QHBoxLayout>
-#include <QMouseEvent>
-#include <QPalette>
+#include <QMenu>
+#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStylePainter>
+#include <QTextEdit>
 #include <QToolButton>
 #include <QVariant>
 
@@ -14,6 +24,58 @@
 namespace ugnx::ui {
 
 namespace {
+
+constexpr int kLabelColW = 92;
+constexpr int kFxColW = 20;
+constexpr int kUnitColW = 28;
+
+void layoutFieldRow(QLabel* label, QWidget* fx, QWidget* field, const QString& unit) {
+    auto* holder = field->parentWidget();
+    auto* row = new QHBoxLayout(holder);
+    row->setContentsMargins(0, 1, 0, 1);
+    row->setSpacing(ds::space::xs);
+    label->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    label->setFixedWidth(kLabelColW);
+    label->setBuddy(field);
+    row->addWidget(label);
+
+    // A widget slot receives the same layout spacing even when there is no fx button.
+    if (!fx) fx = new QWidget(holder);
+    fx->setFixedWidth(kFxColW);
+    auto policy = fx->sizePolicy();
+    policy.setRetainSizeWhenHidden(true);
+    fx->setSizePolicy(policy);
+    row->addWidget(fx);
+
+    field->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    row->addWidget(field, 1);
+    auto* unitLabel = new ElidedLabel(unit, holder);
+    unitLabel->setObjectName(QStringLiteral("NxUnitLabel"));
+    unitLabel->setFixedWidth(kUnitColW);
+    unitLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    row->addWidget(unitLabel);
+}
+
+class FieldScrollArea final : public QScrollArea {
+public:
+    using QScrollArea::QScrollArea;
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        // The viewport also resizes when the vertical scrollbar appears or disappears.
+        if (widget()) widget()->setMaximumWidth(viewport()->width());
+        QScrollArea::resizeEvent(event);
+    }
+};
+
+class FieldComboBox final : public QComboBox {
+public:
+    using QComboBox::QComboBox;
+    void showPopup() override {
+        // Some dialogs populate the model after building the row.
+        view()->setMinimumWidth(view()->sizeHintForColumn(0) + 24);
+        QComboBox::showPopup();
+    }
+};
 
 bool sameTopoRef(const TopoRef& a, const TopoRef& b) {
     if (a.bodyFeatureTag != b.bodyFeatureTag ||
@@ -29,20 +91,80 @@ bool sameTopoRef(const TopoRef& a, const TopoRef& b) {
     return true;
 }
 
-QString subshapeGlyph(SubshapeKind kind) {
+CadIconId subshapeIcon(SubshapeKind kind) {
     switch (kind) {
-    case SubshapeKind::Solid:
-    case SubshapeKind::Shell:
-        return QStringLiteral("⬡ ");
-    case SubshapeKind::Face:
-        return QStringLiteral("▣ ");
-    case SubshapeKind::Edge:
-        return QStringLiteral("╱ ");
-    case SubshapeKind::Vertex:
-        return QStringLiteral("• ");
+    case SubshapeKind::Face: return CadIconId::ViewShadedEdges;
+    case SubshapeKind::Edge: return CadIconId::SketchLine;
+    case SubshapeKind::Vertex: return CadIconId::SketchPoint;
+    default: return CadIconId::Block;
     }
-    return QStringLiteral("▣ ");
 }
+
+QPixmap headerGlyph(CadIconId id, const QWidget* widget, const ds::UiPalette& pal) {
+    QPixmap glyph = VectorIcons::pixmap(id, 16, widget->devicePixelRatioF(), pal.dark);
+    QPainter tint(&glyph);
+    tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    tint.fillRect(glyph.rect(), pal.textOnAccent);
+    tint.end();
+    return glyph;
+}
+
+class ScrollFades final : public QWidget {
+public:
+    explicit ScrollFades(QScrollArea* area) : QWidget(area->viewport()), bar_(area->verticalScrollBar()) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        setFocusPolicy(Qt::NoFocus);
+        parentWidget()->installEventFilter(this);
+        setGeometry(parentWidget()->rect());
+        connect(bar_, &QScrollBar::rangeChanged, this, [this] { raise(); update(); });
+        connect(bar_, &QScrollBar::valueChanged, this, [this] { update(); });
+        show();
+        raise();
+    }
+    void setThemeMode(ThemeMode mode) { mode_ = mode; update(); }
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Resize) setGeometry(parentWidget()->rect());
+        return QWidget::eventFilter(watched,event);
+    }
+    void paintEvent(QPaintEvent*) override {
+        const QColor panel = ds::palette(mode_).panel;
+        QColor clear = panel;
+        clear.setAlpha(0);
+        QPainter p(this);
+        const auto fade = [&](int y, const QColor& top, const QColor& bottom) {
+            QLinearGradient gradient(0,y,0,y+12);
+            gradient.setColorAt(0,top);
+            gradient.setColorAt(1,bottom);
+            p.fillRect(0,y,width(),12,gradient);
+        };
+        if (bar_->value() > bar_->minimum()) fade(0,panel,clear);
+        if (bar_->value() < bar_->maximum()) fade(height()-12,clear,panel);
+    }
+private:
+    QScrollBar* bar_;
+    ThemeMode mode_ = ThemeMode::HorizonLight;
+};
+
+class ActionChip final : public QPushButton {
+public:
+    ActionChip(const QString& label, QWidget* parent) : QPushButton(label,parent) {
+        setProperty("chip", true);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setFixedHeight(24);
+        setToolTip(label);
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QStyleOptionButton opt;
+        initStyleOption(&opt);
+        const QRect r = style()->subElementRect(QStyle::SE_PushButtonContents,&opt,this);
+        opt.text = fontMetrics().elidedText(text(),Qt::ElideRight,std::max(0,r.width()-4));
+        QStylePainter p(this);
+        p.drawControl(QStyle::CE_PushButton,opt);
+    }
+};
 
 } // namespace
 
@@ -63,33 +185,37 @@ SelectionCollectorWidget::SelectionCollectorWidget(
       allowMultiple_(allowMultiple) {
     setObjectName(QStringLiteral("NxSelectionCollector"));
     setCursor(Qt::PointingHandCursor);
-    setMinimumHeight(36);
+    setFixedHeight(32);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    optional_ = promptLabel.contains(QStringLiteral("可选")) || promptLabel.contains(QStringLiteral("optional"), Qt::CaseInsensitive);
 
     auto* row = new QHBoxLayout(this);
-    row->setContentsMargins(10, 5, 8, 5);
-    row->setSpacing(6);
-
-    titleLbl_ = new QLabel(this);
-    titleLbl_->setWordWrap(true);
-    titleLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    row->addWidget(titleLbl_, 1);
-
+    row->setContentsMargins(6,2,8,2);
+    row->setSpacing(ds::space::xs);
+    stripe_ = new QFrame(this);
+    stripe_->setFixedSize(3,16);
+    row->addWidget(stripe_);
+    glyph_ = new QLabel(this);
+    glyph_->setFixedSize(16,16);
+    row->addWidget(glyph_);
+    titleLbl_ = new ElidedLabel(promptLabel,this);
+    row->addWidget(titleLbl_,1);
     countBadge_ = new QLabel(this);
     countBadge_->setAlignment(Qt::AlignCenter);
-    countBadge_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    countBadge_->setFixedHeight(18);
     row->addWidget(countBadge_);
+    for (auto* child : {static_cast<QWidget*>(stripe_), static_cast<QWidget*>(glyph_),
+                        static_cast<QWidget*>(titleLbl_), static_cast<QWidget*>(countBadge_)})
+        child->setAttribute(Qt::WA_TransparentForMouseEvents);
 
-    clearBtn_ = new QPushButton(QStringLiteral("×"), this);
-    clearBtn_->setFixedSize(20, 20);
+    clearBtn_ = new QPushButton(this);
+    clearBtn_->setObjectName(QStringLiteral("NxClearCollector"));
+    clearBtn_->setFixedSize(20,20);
+    clearBtn_->setIconSize(QSize(12,12));
     clearBtn_->setToolTip(QStringLiteral("清空此选择器已选图元"));
-    clearBtn_->setCursor(Qt::ArrowCursor);
-    clearBtn_->setStyleSheet(QStringLiteral(
-        "QPushButton { border: none; border-radius: 10px; padding: 0px; min-height: 18px; "
-        "font-weight: bold; font-size: 10pt; background: transparent; color: #64748B; }"
-        "QPushButton:hover { background: rgba(220, 38, 38, 0.16); color: #DC2626; }"));
+    clearBtn_->setAccessibleName(clearBtn_->toolTip());
     connect(clearBtn_, &QPushButton::clicked, this, &SelectionCollectorWidget::clearRefs);
     row->addWidget(clearBtn_);
-
     updateVisuals();
 }
 
@@ -193,56 +319,33 @@ void SelectionCollectorWidget::mousePressEvent(QMouseEvent* event) {
 }
 
 void SelectionCollectorWidget::updateVisuals() {
-    const bool dark = palette().window().color().lightness() < 120;
-    const std::size_t count = refs_.size();
-    const bool isPrimaryOrangeSlot = (slotColorIndex_ == 0);
-
-    const QString accentColor = isPrimaryOrangeSlot
-        ? QStringLiteral("#E87400")
-        : QStringLiteral("#0284C7");
-
-    titleLbl_->setText(subshapeGlyph(expectedKind_) + promptLabel_);
-    countBadge_->setText(QStringLiteral("已选 (%1)").arg(count));
-    clearBtn_->setVisible(count > 0);
-
-    if (active_) {
-        const QString bg = isPrimaryOrangeSlot
-            ? (dark ? QStringLiteral("#3B2816") : QStringLiteral("#FFF4E8"))
-            : (dark ? QStringLiteral("#132E3E") : QStringLiteral("#E0F2FE"));
-        const QString fg = isPrimaryOrangeSlot
-            ? (dark ? QStringLiteral("#FFEAD5") : QStringLiteral("#7C2D12"))
-            : (dark ? QStringLiteral("#E0F2FE") : QStringLiteral("#0C4A6E"));
-
-        setStyleSheet(QStringLiteral(
-            "QFrame#NxSelectionCollector { background-color: %1; border: 2px solid %2; border-radius: 16px; }")
-            .arg(bg, accentColor));
-        titleLbl_->setStyleSheet(QStringLiteral(
-            "QLabel { color: %1; font-weight: 600; background: transparent; border: none; }").arg(fg));
-        countBadge_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: %1; color: #FFFFFF; font-weight: 700; font-size: 8.5pt; "
-            "border-radius: 9px; padding: 2px 8px; border: none; }").arg(accentColor));
-    } else {
-        const QString bg = dark ? QStringLiteral("#1F262E") : QStringLiteral("#F8FAFC");
-        const QString bd = count > 0
-            ? accentColor
-            : (dark ? QStringLiteral("#3F4C5C") : QStringLiteral("#CBD5E1"));
-        const QString fg = dark ? QStringLiteral("#DCE6F2") : QStringLiteral("#1E293B");
-        const QString badgeBg = count > 0
-            ? accentColor
-            : (dark ? QStringLiteral("#334155") : QStringLiteral("#E2E8F0"));
-        const QString badgeFg = count > 0
-            ? QStringLiteral("#FFFFFF")
-            : (dark ? QStringLiteral("#94A3B8") : QStringLiteral("#475569"));
-
-        setStyleSheet(QStringLiteral(
-            "QFrame#NxSelectionCollector { background-color: %1; border: 1px solid %2; border-radius: 16px; }")
-            .arg(bg, bd));
-        titleLbl_->setStyleSheet(QStringLiteral(
-            "QLabel { color: %1; font-weight: 500; background: transparent; border: none; }").arg(fg));
-        countBadge_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: %1; color: %2; font-weight: 600; font-size: 8.5pt; "
-            "border-radius: 9px; padding: 2px 8px; border: none; }").arg(badgeBg, badgeFg));
-    }
+    const auto p = ds::palette(mode_);
+    const bool filled = !refs_.empty();
+    const QColor slot = slotColorIndex_ % 2 ? p.slot2 : p.slot1;
+    const QColor tint = slotColorIndex_ % 2 ? p.slot2Bg : p.slot1Bg;
+    const QColor border = active_ || filled ? slot : p.borderSubtle;
+    setStyleSheet(QStringLiteral(
+        "QFrame#NxSelectionCollector { background: %1; border: %2px %3 %4; border-radius: 16px; }"
+        "QLabel { background: transparent; border: none; color: %5; }"
+        "QPushButton#NxClearCollector { background: transparent; border: none; border-radius: 10px; padding: 0; min-height: 0; }"
+        "QPushButton#NxClearCollector:hover { background: %6; }")
+        .arg((active_ ? tint : p.card).name()).arg(active_ ? 2 : 1)
+        .arg(slotColorIndex_ >= 2 ? QStringLiteral("dashed") : QStringLiteral("solid"),border.name(),
+             p.textPrimary.name(),p.errorBg.name()));
+    stripe_->setStyleSheet(QStringLiteral("background: %1; border: none; border-radius: 1px;")
+                               .arg(active_ ? slot.name() : QStringLiteral("transparent")));
+    titleLbl_->setFont(ds::uiFont(ds::type::body, active_ ? QFont::DemiBold : QFont::Normal));
+    const QString count = filled ? QStringLiteral("已选 %1").arg(refs_.size())
+        : !active_ ? QStringLiteral("未选") : optional_ ? QStringLiteral("可选") : QStringLiteral("待选择");
+    countBadge_->setText(count);
+    countBadge_->setStyleSheet(QStringLiteral(
+        "background: %1; color: %2; border: 1px solid %3; border-radius: 9px; padding: 0 6px; font-weight: 600; font-size: 8pt;")
+        .arg((filled ? slot : active_ ? tint : p.inputDisabled).name(),
+             (filled ? p.textOnAccent : p.textSecondary).name(),border.name()));
+    glyph_->setPixmap(VectorIcons::pixmap(subshapeIcon(expectedKind_), 16, devicePixelRatioF(), p.dark));
+    clearBtn_->setIcon(VectorIcons::icon(CadIconId::UiClose,p.dark));
+    clearBtn_->setVisible(filled);
+    setAccessibleName(promptLabel_ + QLatin1Char(' ') + count);
 }
 
 // ============================================================================
@@ -258,60 +361,56 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // 1. Siemens NX Petrol-Blue Top Command Header Bar (#006487)
     auto* headerBar = new QFrame(this);
     headerBar->setObjectName(QStringLiteral("NxDialogHeaderBar"));
-    headerBar->setStyleSheet(QStringLiteral(
-        "QFrame#NxDialogHeaderBar { background-color: #006487; border-bottom: 1px solid #004B66; }"));
+    headerBar->setFixedHeight(ds::size::dialogHeaderH);
     auto* headerLayout = new QHBoxLayout(headerBar);
-    headerLayout->setContentsMargins(12, 7, 8, 7);
-    headerLayout->setSpacing(6);
-
-    auto* nxBadge = new QLabel(QStringLiteral("◆"), headerBar);
-    nxBadge->setStyleSheet(QStringLiteral("color: #FFB04A; font-size: 10pt; background: transparent;"));
-    headerLayout->addWidget(nxBadge);
-
-    headerTitle_ = new QLabel(QStringLiteral("NX 特征操作对话框"), headerBar);
-    headerTitle_->setStyleSheet(QStringLiteral(
-        "color: #FFFFFF; font-weight: 700; font-size: 9.5pt; background: transparent;"));
-    headerLayout->addWidget(headerTitle_, 1);
-
-    auto* resetHeaderBtn = new QPushButton(QStringLiteral("↻"), headerBar);
-    resetHeaderBtn->setFixedSize(24, 24);
-    resetHeaderBtn->setToolTip(QStringLiteral("重置参数到默认值 (Reset)"));
-    resetHeaderBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; color: #D8EEF7; border: none; border-radius: 3px; "
-        "font-size: 11pt; font-weight: bold; padding: 0px; min-height: 20px; }"
-        "QPushButton:hover { background: rgba(255,255,255,0.18); color: #FFFFFF; }"));
-    headerLayout->addWidget(resetHeaderBtn);
-
-    auto* closeBtn = new QPushButton(QStringLiteral("×"), headerBar);
-    closeBtn->setFixedSize(24, 24);
-    closeBtn->setToolTip(QStringLiteral("关闭特征对话框 (Esc)"));
-    closeBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: transparent; color: #FFFFFF; border: none; border-radius: 3px; "
-        "font-size: 12pt; font-weight: bold; padding: 0px; min-height: 20px; }"
-        "QPushButton:hover { background: #DC2626; color: #FFFFFF; }"));
-    connect(closeBtn, &QPushButton::clicked, this, &BlockUiDialogPanel::cancelRequested);
-    headerLayout->addWidget(closeBtn);
-
+    headerLayout->setContentsMargins(12,2,8,2);
+    headerLayout->setSpacing(ds::space::sm);
+    headerIcon_ = new QLabel(headerBar);
+    headerIcon_->setFixedSize(16,16);
+    headerLayout->addWidget(headerIcon_);
+    headerTitle_ = new ElidedLabel(QStringLiteral("NX 特征操作对话框"),headerBar);
+    headerTitle_->setObjectName(QStringLiteral("NxHeaderTitle"));
+    headerTitle_->setFont(ds::uiFont(ds::type::subtitle,QFont::DemiBold));
+    headerLayout->addWidget(headerTitle_,1);
+    editBadge_ = new QLabel(headerBar);
+    editBadge_->setObjectName(QStringLiteral("NxEditBadge"));
+    editBadge_->hide();
+    headerLayout->addWidget(editBadge_);
+    auto headerButton = [&](const QString& name, const QString& tip) {
+        auto* button = new QToolButton(headerBar);
+        button->setObjectName(name);
+        button->setFixedSize(24,24);
+        button->setToolTip(tip);
+        button->setAccessibleName(tip);
+        headerLayout->addWidget(button);
+        return button;
+    };
+    auto* resetHeaderBtn = headerButton(QStringLiteral("NxHeaderReset"), QStringLiteral("重置参数到默认值"));
+    auto* closeBtn = headerButton(QStringLiteral("NxHeaderClose"), QStringLiteral("关闭 (Esc)"));
+    connect(closeBtn,&QToolButton::clicked,this,&BlockUiDialogPanel::cancelRequested);
     rootLayout->addWidget(headerBar);
-
-    // 2. Validation / Prompt Banner
+    stepBanner_ = new StepCueBanner(this);
+    rootLayout->addWidget(stepBanner_);
     statusBanner_ = new QLabel(this);
+    statusBanner_->setObjectName(QStringLiteral("NxStatusBanner"));
     statusBanner_->setWordWrap(true);
-    statusBanner_->setContentsMargins(10, 5, 10, 5);
+    statusBanner_->setTextFormat(Qt::PlainText);
+    statusBanner_->setContentsMargins(10,4,10,4);
     statusBanner_->hide();
     rootLayout->addWidget(statusBanner_);
 
-    // 3. Scrollable Collapsible Accordion Groups Area
-    auto* scrollArea = new QScrollArea(this);
+    auto* scrollArea = new FieldScrollArea(this);
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
     scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     auto* scrollContent = new QWidget(scrollArea);
+    scrollContent->setMinimumWidth(0);
+    scrollContent->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     auto* scrollOuterLayout = new QVBoxLayout(scrollContent);
+    scrollOuterLayout->setSizeConstraints(QLayout::SetNoConstraint, QLayout::SetMinimumSize);
     scrollOuterLayout->setContentsMargins(8, 8, 8, 8);
     scrollOuterLayout->setSpacing(8);
 
@@ -321,41 +420,45 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
     scrollOuterLayout->addLayout(groupsContainerLayout_);
     scrollOuterLayout->addStretch(1);
 
+    scrollContent->setObjectName(QStringLiteral("NxScrollContent"));
     scrollArea->setWidget(scrollContent);
+    auto* fades = new ScrollFades(scrollArea);
+    fades->setObjectName(QStringLiteral("NxScrollFades"));
     rootLayout->addWidget(scrollArea, 1);
 
-    // 4. Bottom NX Dialog Action Footer (确定 OK / 应用 Apply / 取消 Cancel / 重置 Reset)
     auto* footerFrame = new QFrame(this);
     footerFrame->setObjectName(QStringLiteral("NxDialogFooter"));
-    footerFrame->setStyleSheet(QStringLiteral(
-        "QFrame#NxDialogFooter { border-top: 1px solid rgba(148, 163, 184, 0.45); }"));
     auto* footerLayout = new QHBoxLayout(footerFrame);
-    footerLayout->setContentsMargins(8, 8, 8, 8);
-    footerLayout->setSpacing(6);
-
-    auto* okBtn = new QPushButton(QStringLiteral("确定 (OK)"), footerFrame);
-    okBtn->setCursor(Qt::PointingHandCursor);
-    okBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background-color: #006487; color: #FFFFFF; font-weight: 700; "
-        "border: 1px solid #004E6B; border-radius: 3px; padding: 5px 10px; }"
-        "QPushButton:hover { background-color: #007EA8; }"
-        "QPushButton:pressed { background-color: #004E6B; }"));
-    connect(okBtn, &QPushButton::clicked, this, &BlockUiDialogPanel::okRequested);
-
-    auto* applyBtn = new QPushButton(QStringLiteral("应用"), footerFrame);
-    applyBtn->setToolTip(QStringLiteral("提交特征并保持对话框开启以继续创建 (Apply)"));
-    connect(applyBtn, &QPushButton::clicked, this, &BlockUiDialogPanel::applyRequested);
-
-    auto* cancelBtn = new QPushButton(QStringLiteral("取消"), footerFrame);
-    connect(cancelBtn, &QPushButton::clicked, this, &BlockUiDialogPanel::cancelRequested);
-
-    auto* resetBtn = new QPushButton(QStringLiteral("重置"), footerFrame);
-
-    footerLayout->addWidget(okBtn, 2);
-    footerLayout->addWidget(applyBtn, 1);
-    footerLayout->addWidget(cancelBtn, 1);
-    footerLayout->addWidget(resetBtn, 1);
+    footerLayout->setContentsMargins(8,8,8,8);
+    footerLayout->setSpacing(ds::space::sm);
+    auto footerButton = [&](const QString& label, int stretch) {
+        auto* button = new QPushButton(label,footerFrame);
+        button->setFixedHeight(28);
+        button->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        button->setCursor(Qt::PointingHandCursor);
+        footerLayout->addWidget(button,stretch);
+        return button;
+    };
+    auto* okBtn = footerButton(QStringLiteral("确定"),2);
+    okBtn->setProperty("primary",true);
+    okBtn->setToolTip(QStringLiteral("MB2 / Enter"));
+    connect(okBtn,&QPushButton::clicked,this,&BlockUiDialogPanel::okRequested);
+    auto* applyBtn = footerButton(QStringLiteral("应用"),1);
+    applyBtn->setToolTip(QStringLiteral("提交特征并保持对话框开启以继续创建"));
+    connect(applyBtn,&QPushButton::clicked,this,&BlockUiDialogPanel::applyRequested);
+    auto* cancelBtn = footerButton(QStringLiteral("取消"),1);
+    connect(cancelBtn,&QPushButton::clicked,this,&BlockUiDialogPanel::cancelRequested);
+    auto* resetBtn = footerButton(QStringLiteral("重置"),1);
     rootLayout->addWidget(footerFrame);
+
+    auto* escape = new QAction(this);
+    escape->setShortcut(QKeySequence(Qt::Key_Escape));
+    escape->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(escape);
+    connect(escape,&QAction::triggered,this,[this] {
+        if (isCommandActive() && !QApplication::activePopupWidget()) emit cancelRequested();
+    });
+    setFocusPolicy(Qt::StrongFocus);
 
     auto performReset = [this]() {
         for (auto* col : collectorOrder_) {
@@ -367,11 +470,13 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
             if (!ed) continue;
             QSignalBlocker blk(ed);
             ed->setText(ed->property("ugnx_default").toString());
+            if (auto* spin = qobject_cast<ExpressionSpinEdit*>(ed)) spin->refreshEvaluation();
         }
         for (auto& [k, cb] : combos_) {
             if (!cb) continue;
             QSignalBlocker blk(cb);
             cb->setCurrentIndex(cb->property("ugnx_default").toInt());
+            cb->setToolTip(cb->currentText());
         }
         for (auto& [k, ck] : checks_) {
             if (!ck) continue;
@@ -381,11 +486,14 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
         if (!collectorOrder_.empty() && collectorOrder_.front()) {
             activateCollector(collectorOrder_.front()->slotKey());
         }
+        setStatusBanner({});
+        updateVisibleCollector();
         emitDualSlotState();
         emit parametersChanged();
     };
     connect(resetBtn, &QPushButton::clicked, this, performReset);
-    connect(resetHeaderBtn, &QPushButton::clicked, this, performReset);
+    connect(resetHeaderBtn, &QToolButton::clicked, this, performReset);
+    setThemeMode(palette().window().color().lightness() < 120 ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
 }
 
 void BlockUiDialogPanel::beginCommand(
@@ -395,18 +503,20 @@ void BlockUiDialogPanel::beginCommand(
     clearPanel();
     activeCommandId_ = commandId;
     editingFeatureTag_ = editingFeatureTag;
+    qApp->installEventFilter(this);
 
-    if (editingFeatureTag != kNullTag) {
-        headerTitle_->setText(QStringLiteral("%1  [编辑特征 #%2]").arg(titleText).arg(editingFeatureTag));
-    } else {
-        headerTitle_->setText(titleText);
-    }
-
-    setStatusBanner(QStringLiteral("实时预览已就绪：选择几何对象或输入公式即可更新三维预览"), false);
+    static const QRegularExpression suffix(QStringLiteral(R"(\s*(?:\[[^\[\]]*\]\s*)+$)"));
+    QString title = titleText;
+    headerTitle_->setFullText(title.remove(suffix).trimmed());
+    editBadge_->setText(QStringLiteral("编辑 #%1").arg(editingFeatureTag));
+    editBadge_->setVisible(editingFeatureTag != kNullTag);
+    refreshHeaderIcon();
     show();
+    refreshCue();
 }
 
 void BlockUiDialogPanel::clearPanel() {
+    qApp->removeEventFilter(this);
     activeCommandId_.clear();
     editingFeatureTag_ = kNullTag;
     activeCollector_ = nullptr;
@@ -417,6 +527,9 @@ void BlockUiDialogPanel::clearPanel() {
     combos_.clear();
     checks_.clear();
     infoBoxes_.clear();
+    tables_.clear();
+    exprs_ = nullptr;
+    hint_.clear();
 
     if (groupsContainerLayout_) {
         while (QLayoutItem* item = groupsContainerLayout_->takeAt(0)) {
@@ -427,59 +540,43 @@ void BlockUiDialogPanel::clearPanel() {
         }
     }
 
-    if (headerTitle_) {
-        headerTitle_->setText(QStringLiteral("NX 特征操作对话框"));
-    }
-    if (statusBanner_) {
-        statusBanner_->clear();
-        statusBanner_->hide();
-    }
-
+    headerTitle_->setFullText(QStringLiteral("NX 特征操作对话框"));
+    editBadge_->hide();
+    statusBanner_->clear();
+    statusBanner_->hide();
+    refreshHeaderIcon();
+    refreshCue();
     emitDualSlotState();
 }
 
 QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle) {
-    const bool dark = palette().window().color().lightness() < 120;
-    const QString cardBg = dark ? QStringLiteral("#2A323C") : QStringLiteral("#FFFFFF");
-    const QString cardBd = dark ? QStringLiteral("#3B4756") : QStringLiteral("#CFD8E3");
-    const QString hdrBg  = dark ? QStringLiteral("#222932") : QStringLiteral("#F1F5F9");
-    const QString hdrFg  = dark ? QStringLiteral("#E2E8F0") : QStringLiteral("#1E293B");
-
     auto* card = new QFrame(this);
     card->setObjectName(QStringLiteral("NxBlockGroupCard"));
-    card->setStyleSheet(QStringLiteral(
-        "QFrame#NxBlockGroupCard { background-color: %1; border: 1px solid %2; border-radius: 4px; }")
-        .arg(cardBg, cardBd));
-
     auto* cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(0, 0, 0, 0);
+    cardLayout->setContentsMargins(0,0,0,0);
     cardLayout->setSpacing(0);
+    auto* toggle = new QPushButton(groupTitle,card);
+    toggle->setObjectName(QStringLiteral("NxBlockGroupToggle"));
+    toggle->setCheckable(true);
+    toggle->setChecked(true);
+    toggle->setCursor(Qt::PointingHandCursor);
+    toggle->setIconSize(QSize(16,16));
+    toggle->setIcon(VectorIcons::icon(CadIconId::UiChevronDown,mode_ == ThemeMode::HorizonDark));
+    cardLayout->addWidget(toggle);
 
-    auto* toggleBtn = new QPushButton(QStringLiteral("▾  ") + groupTitle, card);
-    toggleBtn->setCheckable(true);
-    toggleBtn->setChecked(true);
-    toggleBtn->setCursor(Qt::PointingHandCursor);
-    toggleBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { text-align: left; font-weight: 700; font-size: 9pt; color: %1; "
-        "background-color: %2; border: none; border-bottom: 1px solid %3; "
-        "border-top-left-radius: 3px; border-top-right-radius: 3px; padding: 6px 10px; }"
-        "QPushButton:hover { color: #006487; }")
-        .arg(hdrFg, hdrBg, cardBd));
-    cardLayout->addWidget(toggleBtn);
-
-    auto* contentWidget = new QWidget(card);
-    auto* contentLayout = new QVBoxLayout(contentWidget);
-    contentLayout->setContentsMargins(10, 8, 10, 10);
-    contentLayout->setSpacing(7);
-    cardLayout->addWidget(contentWidget);
-
-    connect(toggleBtn, &QPushButton::toggled, card, [toggleBtn, contentWidget, groupTitle](bool expanded) {
-        contentWidget->setVisible(expanded);
-        toggleBtn->setText((expanded ? QStringLiteral("▾  ") : QStringLiteral("▸  ")) + groupTitle);
+    auto* content = new QWidget(card);
+    auto* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(10,8,10,10);
+    layout->setSpacing(ds::space::sm);
+    cardLayout->addWidget(content);
+    connect(toggle,&QPushButton::toggled,card,[this,toggle,content](bool expanded) {
+        content->setVisible(expanded);
+        toggle->setIcon(VectorIcons::icon(expanded ? CadIconId::UiChevronDown : CadIconId::UiChevronRight,
+                                          mode_ == ThemeMode::HorizonDark));
     });
-
     groupsContainerLayout_->addWidget(card);
-    return contentLayout;
+    card->show();
+    return layout;
 }
 
 SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
@@ -489,6 +586,8 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
     SubshapeKind kind,
     bool allowMultiple) {
     auto* col = new SelectionCollectorWidget(key, label, kind, allowMultiple, this);
+    col->mode_ = mode_;
+    col->updateVisuals();
     col->setSlotColorIndex(static_cast<int>(collectorOrder_.size()));
 
     if (group) {
@@ -497,6 +596,7 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
         groupsContainerLayout_->addWidget(col);
     }
 
+    col->show();
     collectorOrder_.push_back(col);
     collectors_[key] = col;
 
@@ -505,12 +605,16 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(
         advanceToNextUnfilledCollector();
     });
     connect(col, &SelectionCollectorWidget::selectionModified, this, [this]() {
+        hint_.clear();
+        refreshCue();
         emitDualSlotState();
         emit parametersChanged();
     });
 
     if (activeCollector_ == nullptr) {
         activateCollector(key);
+    } else {
+        refreshCue();
     }
     return col;
 }
@@ -521,46 +625,85 @@ QLineEdit* BlockUiDialogPanel::addExpressionField(
     const QString& label,
     const QString& defaultFormula,
     const QString& unitSuffix) {
+    return addField(group,key,label,defaultFormula,unitSuffix,false);
+}
+
+QLineEdit* BlockUiDialogPanel::addTextField(QVBoxLayout* group, const QString& key, const QString& label,
+                                            const QString& defaultText, const QString& placeholder) {
+    auto* edit = addField(group,key,label,defaultText,{},true);
+    edit->setPlaceholderText(placeholder);
+    return edit;
+}
+
+QLineEdit* BlockUiDialogPanel::addField(QVBoxLayout* group, const QString& key, const QString& label,
+                                         const QString& initial, const QString& unit, bool textOnly) {
     auto* rowWidget = new QWidget(this);
-    auto* row = new QHBoxLayout(rowWidget);
-    row->setContentsMargins(0, 1, 0, 1);
-    row->setSpacing(5);
+    auto* edit = new ExpressionSpinEdit(rowWidget);
+    edit->setProperty("ugnx_default",initial);
+    edit->setUnitSuffix(unit);
+    edit->setExpressionContext(exprs_);
+    static const QRegularExpression countLabel(QStringLiteral("数量|个数|次数|齿数|阶数"));
+    static const QRegularExpression range(QStringLiteral(R"(\((-?\d+(?:\.\d+)?)\s*[–\-~]\s*(-?\d+(?:\.\d+)?)\))"));
+    if (textOnly) edit->setMode(ExpressionSpinEdit::Mode::Text);
+    else if (countLabel.match(label).hasMatch()) edit->setMode(ExpressionSpinEdit::Mode::Integer);
+    const auto match = range.match(label);
+    if (match.hasMatch()) edit->setRange(match.captured(1).toDouble(),match.captured(2).toDouble());
+    edit->setText(initial);
+    edit->setAccessibleName(label);
 
-    auto* lbl = new QLabel(label, rowWidget);
-    lbl->setMinimumWidth(84);
-    row->addWidget(lbl);
-
-    auto* fxBadge = new QLabel(QStringLiteral("fx"), rowWidget);
-    fxBadge->setAlignment(Qt::AlignCenter);
-    fxBadge->setFixedSize(20, 18);
-    fxBadge->setToolTip(QStringLiteral("支持输入数值或关联表达式变量公式 (如 length / 2 + 5)"));
-    fxBadge->setStyleSheet(QStringLiteral(
-        "QLabel { background-color: #E0F2FE; color: #006487; border: 1px solid #7DD3FC; "
-        "border-radius: 3px; font-family: Georgia, serif; font-style: italic; font-weight: bold; font-size: 8pt; }"));
-    row->addWidget(fxBadge);
-
-    auto* edit = new QLineEdit(defaultFormula, rowWidget);
-    edit->setProperty("ugnx_default", defaultFormula);
-    edit->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    row->addWidget(edit, 1);
-
-    if (!unitSuffix.isEmpty()) {
-        auto* unitLbl = new QLabel(unitSuffix, rowWidget);
-        unitLbl->setMinimumWidth(26);
-        unitLbl->setStyleSheet(QStringLiteral("color: #64748B; font-size: 8.5pt;"));
-        row->addWidget(unitLbl);
+    QLabel* fieldLabel;
+    if (textOnly) fieldLabel = new ElidedLabel(label,rowWidget);
+    else fieldLabel = new ScrubLabel(label,edit,rowWidget);
+    QToolButton* fx = nullptr;
+    if (!textOnly) {
+        fx = new QToolButton(rowWidget);
+        fx->setObjectName(QStringLiteral("NxExpressionMenu"));
+        fx->setText(QStringLiteral("fx"));
+        fx->setFixedHeight(20);
+        fx->setPopupMode(QToolButton::InstantPopup);
+        fx->setToolTip(QStringLiteral("表达式变量与常用数值"));
+        auto* menu = new QMenu(fx);
+        fx->setMenu(menu);
+        auto* variables = menu->addMenu(QStringLiteral("插入表达式变量"));
+        auto* values = menu->addMenu(QStringLiteral("常用值"));
+        menu->addSeparator();
+        auto* copy = menu->addAction(QStringLiteral("复制数值"));
+        connect(copy,&QAction::triggered,edit,[edit] {
+            if (const auto value = edit->evaluatedValue())
+                QApplication::clipboard()->setText(QString::number(*value,'g',15));
+        });
+        menu->addAction(QStringLiteral("恢复默认值"), edit, [edit] {
+            edit->setText(edit->property("ugnx_default").toString());
+        });
+        connect(menu,&QMenu::aboutToShow,edit,[this,edit,variables,values,copy] {
+            variables->clear();
+            if (exprs_) {
+                for (const auto& entry : exprs_->allEntries()) {
+                    const QString name = QString::fromStdString(entry.name);
+                    variables->addAction(name,edit,[edit,name] { edit->insert(name); });
+                }
+            }
+            variables->setEnabled(!variables->isEmpty());
+            values->clear();
+            for (const auto value : edit->quickValues()) {
+                const QString number = QString::number(value,'g',15);
+                values->addAction(number,edit,[edit,number] { edit->setText(number); });
+            }
+            values->setEnabled(!values->isEmpty());
+            copy->setEnabled(edit->evaluatedValue().has_value());
+        });
+        const auto updateMode = [edit,fx,fieldLabel] {
+            const bool numeric = edit->effectiveMode() != ExpressionSpinEdit::Mode::Text;
+            fx->setVisible(numeric);
+            fieldLabel->setCursor(numeric ? Qt::SizeHorCursor : Qt::ArrowCursor);
+        };
+        connect(edit,&ExpressionSpinEdit::evaluationChanged,fx,updateMode);
+        updateMode();
     }
-
-    if (group) {
-        group->addWidget(rowWidget);
-    } else {
-        groupsContainerLayout_->addWidget(rowWidget);
-    }
-
+    layoutFieldRow(fieldLabel, fx, edit, unit);
+    (group ? group : groupsContainerLayout_)->addWidget(rowWidget);
     lineEdits_[key] = edit;
-    connect(edit, &QLineEdit::textChanged, this, [this](const QString&) {
-        emit parametersChanged();
-    });
+    connect(edit,&QLineEdit::textChanged,this,&BlockUiDialogPanel::parametersChanged);
     return edit;
 }
 
@@ -571,26 +714,20 @@ QComboBox* BlockUiDialogPanel::addEnumCombo(
     const QStringList& items,
     int defaultIndex) {
     auto* rowWidget = new QWidget(this);
-    auto* row = new QHBoxLayout(rowWidget);
-    row->setContentsMargins(0, 1, 0, 1);
-    row->setSpacing(6);
-
-    auto* lbl = new QLabel(label, rowWidget);
-    lbl->setMinimumWidth(84);
-    row->addWidget(lbl);
-
-    auto* combo = new QComboBox(rowWidget);
+    auto* lbl = new ElidedLabel(label, rowWidget);
+    auto* combo = new FieldComboBox(rowWidget);
+    combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    combo->setMinimumContentsLength(6);
     combo->addItems(items);
     const int safeIdx = items.isEmpty() ? 0 : std::clamp(defaultIndex, 0, static_cast<int>(items.size()) - 1);
     combo->setCurrentIndex(safeIdx);
     combo->setProperty("ugnx_default", safeIdx);
-    row->addWidget(combo, 1);
-
-    if (group) {
-        group->addWidget(rowWidget);
-    } else {
-        groupsContainerLayout_->addWidget(rowWidget);
-    }
+    combo->setAccessibleName(label);
+    combo->setToolTip(combo->currentText());
+    connect(combo, &QComboBox::currentTextChanged, combo, &QWidget::setToolTip);
+    combo->view()->setMinimumWidth(combo->view()->sizeHintForColumn(0) + 24);
+    layoutFieldRow(lbl, nullptr, combo, {});
+    (group ? group : groupsContainerLayout_)->addWidget(rowWidget);
 
     combos_[key] = combo;
     connect(combo, &QComboBox::currentIndexChanged, this, [this](int) {
@@ -605,6 +742,9 @@ QCheckBox* BlockUiDialogPanel::addToggle(
     const QString& label,
     bool defaultChecked) {
     auto* chk = new QCheckBox(label, this);
+    // Standalone toggles start at the label column so long captions can use the full row.
+    chk->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    chk->setToolTip(label);
     chk->setChecked(defaultChecked);
     chk->setProperty("ugnx_default", defaultChecked);
 
@@ -625,26 +765,13 @@ QLabel* BlockUiDialogPanel::addReadOnlyInfoBox(
     QVBoxLayout* group,
     const QString& key,
     const QString& initialHtmlOrText) {
-    const bool dark = palette().window().color().lightness() < 120;
-    const QString boxBg = dark ? QStringLiteral("#1E252D") : QStringLiteral("#F8FAFC");
-    const QString boxBd = dark ? QStringLiteral("#3B4756") : QStringLiteral("#CBD5E1");
-    const QString boxFg = dark ? QStringLiteral("#E2E8F0") : QStringLiteral("#1E293B");
-
     auto* lbl = new QLabel(initialHtmlOrText, this);
+    lbl->setObjectName(QStringLiteral("NxInfoBox"));
     lbl->setWordWrap(true);
     lbl->setTextFormat(Qt::RichText);
     lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    lbl->setContentsMargins(8, 6, 8, 6);
-    lbl->setStyleSheet(QStringLiteral(
-        "QLabel { background-color: %1; color: %2; border: 1px solid %3; border-radius: 4px; font-size: 8.8pt; }")
-        .arg(boxBg, boxFg, boxBd));
-
-    if (group) {
-        group->addWidget(lbl);
-    } else {
-        groupsContainerLayout_->addWidget(lbl);
-    }
-
+    lbl->setContentsMargins(8,6,8,6);
+    (group ? group : groupsContainerLayout_)->addWidget(lbl);
     infoBoxes_[key] = lbl;
     return lbl;
 }
@@ -663,12 +790,6 @@ QPushButton* BlockUiDialogPanel::addActionButton(
     auto* btn = new QPushButton(label, this);
     btn->setCursor(Qt::PointingHandCursor);
     btn->setMinimumHeight(28);
-    btn->setStyleSheet(QStringLiteral(
-        "QPushButton { background-color: #F1F5F9; color: #0F172A; border: 1px solid #94A3B8; "
-        "border-radius: 3px; padding: 4px 10px; font-weight: 600; font-size: 8.8pt; }"
-        "QPushButton:hover { background-color: #E0F2FE; border-color: #0284C7; color: #006487; }"
-        "QPushButton:pressed { background-color: #BAE6FD; }"));
-
     if (group) {
         group->addWidget(btn);
     } else {
@@ -758,43 +879,27 @@ void BlockUiDialogPanel::activateCollector(const QString& key) {
             activeCollector_ = col;
         }
     }
+    hint_.clear();
+    refreshCue();
 }
 
 void BlockUiDialogPanel::advanceToNextUnfilledCollector() {
-    if (collectorOrder_.size() < 2) {
+    const int count = static_cast<int>(collectorOrder_.size());
+    const auto current = std::find(collectorOrder_.begin(), collectorOrder_.end(), activeCollector_);
+    const int index = current == collectorOrder_.end() ? -1 : static_cast<int>(current - collectorOrder_.begin());
+
+    // Follow the visible collector order, wrapping once when an earlier slot was cleared.
+    for (int offset = 1; offset <= count; ++offset) {
+        const int next = (index + offset) % count;
+        auto* col = collectorOrder_[next];
+        if (next == index || !col->isVisibleTo(this) || !col->selectedRefs().empty()) continue;
+        activateCollector(col->slotKey());
         return;
     }
-
-    int curIdx = -1;
-    for (int i = 0; i < static_cast<int>(collectorOrder_.size()); ++i) {
-        if (collectorOrder_[static_cast<std::size_t>(i)] == activeCollector_) {
-            curIdx = i;
-            break;
-        }
-    }
-
-    const int n = static_cast<int>(collectorOrder_.size());
-    const int start = (curIdx >= 0) ? (curIdx + 1) : 0;
-
-    // 1. Prefer the next collector that is currently empty (wrapping once)
-    for (int offset = 0; offset < n; ++offset) {
-        const int idx = (start + offset) % n;
-        if (idx == curIdx) {
-            continue;
-        }
-        auto* candidate = collectorOrder_[static_cast<std::size_t>(idx)];
-        if (candidate && candidate->selectedRefs().empty()) {
-            activateCollector(candidate->slotKey());
-            return;
-        }
-    }
-
-    // 2. If all slots already have entities and user re-picked an earlier slot, step forward without wrapping
-    if (curIdx >= 0 && curIdx + 1 < n) {
-        auto* nextSlot = collectorOrder_[static_cast<std::size_t>(curIdx + 1)];
-        if (nextSlot && !nextSlot->allowMultiple()) {
-            activateCollector(nextSlot->slotKey());
-        }
+    // Preserve automatic forward selection when replacing a pick in an already-filled single-pick sequence.
+    if (index >= 0 && index + 1 < count) {
+        auto* next = collectorOrder_[index + 1];
+        if (next->isVisibleTo(this) && !next->allowMultiple()) activateCollector(next->slotKey());
     }
 }
 
@@ -802,28 +907,255 @@ void BlockUiDialogPanel::emitDualSlotState() {
     emit collectorSlotsUpdated(slotRefsByIndex(0), slotRefsByIndex(1));
 }
 
-void BlockUiDialogPanel::setStatusBanner(const QString& message, bool isError) {
-    if (!statusBanner_) {
-        return;
-    }
-    if (message.trimmed().isEmpty()) {
-        statusBanner_->clear();
-        statusBanner_->hide();
-        return;
-    }
+void BlockUiDialogPanel::refreshHeaderIcon() {
+    const auto p = ds::palette(mode_);
+    const auto* command = CommandRegistry::findById(activeCommandId_);
+    headerIcon_->setPixmap(headerGlyph(command ? command->icon : CadIconId::UiInfo, this, p));
+}
 
-    if (isError) {
-        statusBanner_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: #FEF2F2; color: #B91C1C; "
-            "border-bottom: 1px solid #FCA5A5; font-size: 8.5pt; font-weight: 600; }"));
-        statusBanner_->setText(QStringLiteral("⚠ ") + message);
-    } else {
-        statusBanner_->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: #EFF6FA; color: #005878; "
-            "border-bottom: 1px solid #BAE6FD; font-size: 8.5pt; }"));
-        statusBanner_->setText(QStringLiteral("ℹ ") + message);
+void BlockUiDialogPanel::setStatusBanner(const QString& message, bool isError) {
+    QString text = message.trimmed();
+    const bool warning = text.startsWith(QChar(0x26A0));
+    if (warning) {
+        text.remove(0,1);
+        if (text.startsWith(QChar(0xFE0F))) text.remove(0,1);
+        text = text.trimmed();
     }
-    statusBanner_->show();
+    const bool alert = !text.isEmpty() && (isError || warning);
+    hint_ = alert ? QString() : text;
+    statusBanner_->setText(alert ? text : QString());
+    statusBanner_->setProperty("warning",warning && !isError);
+    statusBanner_->style()->unpolish(statusBanner_);
+    statusBanner_->style()->polish(statusBanner_);
+    statusBanner_->setVisible(alert);
+    refreshCue();
+}
+
+void BlockUiDialogPanel::setExpressionContext(const ExpressionTable* exprs) {
+    exprs_ = exprs;
+    for (const auto& [key,field] : lineEdits_) {
+        if (auto* edit = qobject_cast<ExpressionSpinEdit*>(field)) edit->setExpressionContext(exprs);
+    }
+}
+
+DataTableBox* BlockUiDialogPanel::addDataTable(QVBoxLayout* group, const QString& key, const QStringList& headers,
+                                              const QList<QStringList>& rows, const QList<Qt::Alignment>& alignments,
+                                              const QString& footnote) {
+    auto* layout = group ? group : groupsContainerLayout_;
+    auto* table = new DataTableBox(this);
+    table->setThemeMode(mode_);
+    table->setColumns(headers,alignments);
+    table->setRows(rows);
+    layout->addWidget(table);
+    tables_[key] = table;
+    if (!footnote.isEmpty()) {
+        auto* note = new QLabel(footnote,this);
+        note->setObjectName(QStringLiteral("NxTableFootnote"));
+        note->setWordWrap(true);
+        layout->addWidget(note);
+    }
+    return table;
+}
+
+void BlockUiDialogPanel::setDataTableRows(const QString& key, const QList<QStringList>& rows) {
+    const auto it = tables_.find(key);
+    if (it != tables_.end()) it->second->setRows(rows);
+}
+
+QList<QPushButton*> BlockUiDialogPanel::addActionChips(QVBoxLayout* group,
+                                                       const QList<QPair<QString,std::function<void()>>>& chips, int columns) {
+    QList<QPushButton*> buttons;
+    if (chips.isEmpty()) return buttons;
+    columns = std::max(1, columns);
+    auto* holder = new QWidget(this);
+    auto* grid = new QGridLayout(holder);
+    grid->setContentsMargins(0,0,0,0);
+    grid->setSpacing(ds::space::sm);
+    for (int col = 0; col < columns; ++col) grid->setColumnStretch(col, 1);
+    for (int i = 0; i < chips.size(); ++i) {
+        auto* chip = new ActionChip(chips[i].first,holder);
+        connect(chip,&QPushButton::clicked,this,[fn = chips[i].second] { if (fn) fn(); });
+        grid->addWidget(chip,i/columns,i%columns);
+        buttons.append(chip);
+    }
+    (group ? group : groupsContainerLayout_)->addWidget(holder);
+    return buttons;
+}
+
+void BlockUiDialogPanel::setCollectorOptional(const QString& key, bool optional) {
+    const auto it = collectors_.find(key);
+    if (it == collectors_.end()) return;
+    auto* col = it->second;
+    col->optional_ = optional || col->promptLabel_.contains(QStringLiteral("可选"))
+        || col->promptLabel_.contains(QStringLiteral("optional"), Qt::CaseInsensitive);
+    col->updateVisuals();
+    refreshCue();
+}
+
+StepCueState BlockUiDialogPanel::currentStepCue() const {
+    StepCueState cue;
+    if (!isCommandActive()) return cue;
+    const SelectionCollectorWidget* firstMissing = nullptr;
+    int firstIndex = 0, activeIndex = 0;
+    for (const auto* col : collectorOrder_) {
+        if (!col->isVisibleTo(this)) continue;
+        ++cue.stepCount;
+        if (col == activeCollector_) activeIndex = cue.stepCount;
+        if (!firstMissing && !col->optional_ && col->selectedRefs().empty()) {
+            firstMissing = col;
+            firstIndex = cue.stepCount;
+        }
+    }
+    ++cue.stepCount;
+    cue.ready = !firstMissing;
+    if (cue.ready) {
+        cue.stepIndex = cue.stepCount;
+        cue.instruction = QStringLiteral("确认参数");
+        cue.nextHint = QStringLiteral("应用 = 保留对话框 · [MB2] [Enter] 确定 · [Esc] 取消");
+    } else {
+        const auto* current = activeIndex ? activeCollector_ : firstMissing;
+        cue.stepIndex = activeIndex ? activeIndex : firstIndex;
+        cue.optional = current->optional_;
+        cue.instruction = QStringLiteral("选择 ") + current->promptLabel_;
+        if (cue.optional && !cue.instruction.contains(QStringLiteral("可选")))
+            cue.instruction += QStringLiteral("（可选）");
+        cue.nextHint = current->allowMultiple() ? QStringLiteral("可多选，Ctrl+单击 取消")
+            : QStringLiteral("单选后自动进入下一步");
+        if (!hint_.isEmpty()) cue.nextHint += QStringLiteral(" · ") + hint_;
+        cue.nextHint += QStringLiteral(" · [MB2] [Enter] 下一步 · [Esc] 取消");
+    }
+    return cue;
+}
+
+void BlockUiDialogPanel::refreshCue() {
+    const auto cue = currentStepCue();
+    stepBanner_->setState(cue);
+    emit stepCueChanged(cue);
+}
+
+void BlockUiDialogPanel::updateVisibleCollector() {
+    if (activeCollector_ && !activeCollector_->isVisibleTo(this)) {
+        for (auto* col : collectorOrder_) {
+            if (col->isVisibleTo(this) && col->selectedRefs().empty()) {
+                activateCollector(col->slotKey());
+                return;
+            }
+        }
+        activateCollector({});
+        return;
+    }
+    if (!activeCollector_) {
+        for (auto* col : collectorOrder_) {
+            if (col->isVisibleTo(this)) { activateCollector(col->slotKey()); return; }
+        }
+    }
+    refreshCue();
+}
+
+bool BlockUiDialogPanel::advanceOrConfirm() {
+    if (!isCommandActive()) return false;
+    if (!currentStepCue().ready && (!activeCollector_ || !activeCollector_->selectedRefs().empty() || activeCollector_->optional_)) {
+        const auto* previous = activeCollector_;
+        advanceToNextUnfilledCollector();
+        if (activeCollector_ != previous) return true;
+    }
+    emit okRequested();
+    return false;
+}
+
+bool BlockUiDialogPanel::handleEnter(QKeyEvent* event) {
+    if (!isCommandActive() || (event->modifiers() & ~Qt::KeyboardModifiers(Qt::KeypadModifier))
+        || (event->key() != Qt::Key_Return && event->key() != Qt::Key_Enter)
+        || QApplication::activePopupWidget()) return false;
+    QWidget* focus = QApplication::focusWidget();
+    if (qobject_cast<QTextEdit*>(focus) || qobject_cast<QPlainTextEdit*>(focus)) return false;
+    if (auto* combo = qobject_cast<QComboBox*>(focus); combo && combo->view()->isVisible()) return false;
+    if (auto* edit = qobject_cast<ExpressionSpinEdit*>(focus)) edit->normalizeNumber();
+    event->accept();
+    advanceOrConfirm();
+    return true;
+}
+
+void BlockUiDialogPanel::keyPressEvent(QKeyEvent* event) {
+    if (!handleEnter(event)) QFrame::keyPressEvent(event);
+}
+
+bool BlockUiDialogPanel::eventFilter(QObject* watched, QEvent* event) {
+    // Line edits and buttons can accept Return before it bubbles up to the panel.
+    if (event->type() == QEvent::KeyPress && watched != this && watched == QApplication::focusWidget()) {
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (widget && isAncestorOf(widget) && handleEnter(static_cast<QKeyEvent*>(event))) return true;
+    }
+    if (event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent) {
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (widget && isAncestorOf(widget) && std::any_of(collectorOrder_.begin(), collectorOrder_.end(),
+                [widget](const auto* col) { return col == widget || widget->isAncestorOf(col); }))
+            updateVisibleCollector();
+    }
+    return QFrame::eventFilter(watched,event);
+}
+
+void BlockUiDialogPanel::setThemeMode(ThemeMode mode) {
+    mode_ = mode;
+    const auto p = ds::palette(mode);
+    QColor overlay = p.textOnAccent;
+    overlay.setAlphaF(0.18f);
+    QString style = QStringLiteral(R"(
+        QLabel, QCheckBox { color: %8; }
+        QFrame#NxBlockUiPanel, QWidget#NxScrollContent { background: %1; }
+        QFrame#NxDialogHeaderBar { background: %2; border: none; }
+        QLabel#NxHeaderTitle { color: %3; font-size: 10pt; font-weight: 600; background: transparent; }
+        QLabel#NxEditBadge { background: %4; color: %3; font-size: 8pt; padding: 2px 7px; border-radius: 9px; }
+        QFrame#NxDialogHeaderBar QToolButton { background: transparent; border: none; padding: 0; border-radius: 3px; }
+        QFrame#NxDialogHeaderBar QToolButton:hover { background: %4; }
+        QToolButton#NxHeaderClose:hover { background: %5; }
+        QFrame#NxBlockGroupCard { background: %6; border: 1px solid %7; border-radius: 6px; }
+        QPushButton#NxBlockGroupToggle { text-align: left; color: %8; background: %1; border: none;
+            border-bottom: 1px solid %7; padding: 3px 8px; font-size: 9pt; font-weight: 600; }
+        QPushButton#NxBlockGroupToggle:hover { background: %9; }
+        QLabel#NxInfoBox { background: %6; color: %8; border: 1px solid %7; border-radius: 3px; font-size: 9pt; }
+        QFrame#NxDialogFooter { background: %1; border-top: 1px solid %7; }
+        QFrame#NxDialogFooter QPushButton { padding: 0 4px; min-height: 0; }
+    )").arg(p.panel.name(),(p.dark ? p.accentPressed : p.accent).name(),p.textOnAccent.name(),ds::css(overlay),
+            p.error.name(),p.card.name(),p.borderSubtle.name(),p.textPrimary.name(),p.hover.name());
+    style += QStringLiteral(R"(
+        QToolButton#NxExpressionMenu { background: %1; color: %2; border: 1px solid %3;
+            border-radius: 3px; padding: 0; font-size: 8pt; font-style: italic; font-weight: 600; }
+        QToolButton#NxExpressionMenu::menu-indicator { image: none; }
+        QLabel#NxUnitLabel, QLabel#NxTableFootnote { color: %4; font-size: 8pt; }
+        QLabel#NxStatusBanner { color: %5; background: %6; border-bottom: 1px solid %5; }
+        QLabel#NxStatusBanner[warning="true"] { color: %7; background: %8; border-bottom-color: %7; }
+        QPushButton { color: %9; background: %10; border: 1px solid %3; border-radius: 3px; padding: 2px 6px; }
+        QPushButton:hover { background: %11; border-color: %2; }
+        QPushButton:pressed { background: %12; }
+        QPushButton[primary="true"] { background: %13; color: %14; border-color: %13; font-weight: 600; }
+        QPushButton[primary="true"]:hover { background: %15; }
+        QPushButton[primary="true"]:pressed { background: %16; }
+        QPushButton[chip="true"] { border-radius: 12px; padding: 0 6px; }
+        QPushButton[chip="true"]:hover { background: %1; color: %2; }
+        QLineEdit, QComboBox { color: %9; background: %17; border: 1px solid %3; border-radius: 3px; }
+        QLineEdit:focus, QComboBox:focus { border: 1px solid %18; }
+        QLineEdit[invalid="true"] { border-color: %5; background: %6; }
+    )").arg(p.accentSubtle.name(),p.accentText.name(),p.borderSubtle.name(),p.textTertiary.name(),p.error.name(),
+            p.errorBg.name(),p.warning.name(),p.warningBg.name(),p.textPrimary.name(),p.card.name(),p.hover.name(),
+            p.pressed.name(),p.accent.name(),p.textOnAccent.name(),p.accentHover.name(),p.accentPressed.name(),
+            p.input.name(),p.focusRing.name());
+    QPalette colors = palette();
+    colors.setColor(QPalette::Window, p.panel);
+    colors.setColor(QPalette::Text, p.textPrimary);
+    colors.setColor(QPalette::PlaceholderText, p.textTertiary);
+    setPalette(colors);
+    setStyleSheet(style);
+    stepBanner_->setThemeMode(mode);
+    refreshHeaderIcon();
+    findChild<QToolButton*>(QStringLiteral("NxHeaderReset"))->setIcon(QIcon(headerGlyph(CadIconId::UiRotateCcw,this,p)));
+    findChild<QToolButton*>(QStringLiteral("NxHeaderClose"))->setIcon(QIcon(headerGlyph(CadIconId::UiClose,this,p)));
+    auto* fades = findChild<QWidget*>(QStringLiteral("NxScrollFades"));
+    static_cast<ScrollFades*>(fades)->setThemeMode(mode);
+    for (auto* button : findChildren<QPushButton*>(QStringLiteral("NxBlockGroupToggle")))
+        button->setIcon(VectorIcons::icon(button->isChecked() ? CadIconId::UiChevronDown : CadIconId::UiChevronRight,p.dark));
+    for (auto* col : collectorOrder_) { col->mode_ = mode; col->updateVisuals(); }
+    for (const auto& [key,table] : tables_) table->setThemeMode(mode);
 }
 
 } // namespace ugnx::ui

@@ -21,7 +21,13 @@
 #include <QTreeWidget>
 #include <memory>
 
+class QScrollArea;
+
 namespace ugnx::ui {
+
+class RibbonBar;
+class CommandFinderPopup;
+class ShortcutCheatSheet;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -75,7 +81,20 @@ private slots:
 private:
     void setupTopChromeAndRibbon();
     void setupClassicMenuBar();
+    void updateMenuBarForWidth();
+    void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void setupDocumentTabBar();
+    void refreshDocTabDecorations();
+    QString documentPath(int index) const;
+    void renameDocumentTab(int index);
+    void markTabDirty(int index);
+    bool dispatchCommand(const QString& commandId);
+    void applyShellTheme();
+    void toggleBodyVisibility(SafeTag tag);
+    void setStatusPrompt(const QString& text);
+    void updateSketchConstraintPanel(const std::vector<std::pair<int, bool>>& picked);
     int appendTab(WorkspaceDocumentTab tab);
     int appendDrawingSheet(DrawingSheet sheet);
     void leaveDocument();
@@ -136,6 +155,7 @@ private:
     std::vector<std::shared_ptr<PartDocument>> openParts_;
     std::vector<std::shared_ptr<AssemblyDocument>> openAssemblies_;
     std::vector<WorkspaceDocumentTab> docTabs_;
+    std::vector<bool> tabDirty_;
     int activeDocTabIndex_ = 0;
     std::string currentWorkspacePath_;
     QString lastRepeatableCommandId_;
@@ -149,22 +169,31 @@ private:
 
     // UI Chrome
     QWidget* topChromeWidget_ = nullptr;
-    QTabWidget* ribbonTabs_ = nullptr;
+    RibbonBar* ribbonTabs_ = nullptr;
     QLineEdit* commandFinderEdit_ = nullptr;
+    QList<QToolButton*> secondaryQuickButtons_;
+    CommandFinderPopup* finder_ = nullptr;
+    ShortcutCheatSheet* cheatSheet_ = nullptr;
     QWidget* mdiBarWidget_ = nullptr;
     QTabBar* docTabBar_ = nullptr;
+    QScrollArea* gatewayScroll_ = nullptr;
+    QToolButton* allRecentFilesButton_ = nullptr;
     QListWidget* recentFiles_ = nullptr;
+    QWidget* recentEmpty_ = nullptr;
     QWidget* recoveryBanner_ = nullptr;
     QComboBox* filterCombo_ = nullptr;
     QComboBox* faceRuleCombo_ = nullptr;
     QComboBox* chainCombo_ = nullptr;
     QComboBox* styleCombo_ = nullptr;
     QCheckBox* sectionCheck_ = nullptr;
+    QList<QWidget*> modelSelectionControls_;
+    QList<QWidget*> sketchSelectionControls_;
     QWidget* selectionBar_ = nullptr;
     QStackedWidget* centralStack_ = nullptr; // 0 = Gateway Welcome, 1 = 3D Workspace, 2 = 2D Drafting Canvas
 
     // Left Resource Bar
-    QTabWidget* resourceTabs_ = nullptr;
+    NavigatorItemDelegate* navDelegate_ = nullptr;
+    ResourceTabWidget* resourceTabs_ = nullptr;
     QTreeWidget* partNavTree_ = nullptr;
     QSlider* rollbackSlider_ = nullptr;
     QLabel* rollbackLabel_ = nullptr;
@@ -181,7 +210,8 @@ private:
     DraftingCanvas* draftingCanvas_ = nullptr;
 
     // Status Bar
-    QLabel* promptStatusLabel_ = nullptr;
+    QLabel* promptStatusIcon_ = nullptr;
+    ElidedLabel* promptStatusLabel_ = nullptr;
     QLabel* dofOrInfoStatusLabel_ = nullptr;
     QLabel* coordsStatusLabel_ = nullptr;
 
@@ -191,6 +221,7 @@ private:
     SafeTag sheetPanelFeatureTag_ = kNullTag;
     std::optional<SheetMetalPartModel> sheetPanelBaseline_;
     int previewUndoMark_ = 0;
+    bool previewFailed_ = false;
 };
 
 } // namespace ugnx::ui

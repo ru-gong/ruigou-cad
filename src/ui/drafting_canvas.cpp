@@ -1,6 +1,8 @@
 #include "ugnx/ui/drafting_canvas.h"
 
 #include "ugnx/core/standards_db.h"
+#include "ugnx/ui/ui_design_tokens.h"
+#include "ugnx/ui/vector_icons.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -23,8 +25,11 @@
 #include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPolygonF>
+#include <QSettings>
 #include <QSpinBox>
 #include <QStringList>
+#include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -39,6 +44,78 @@ namespace ugnx::ui {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kActualSizePxPerMm = 3.78;
+constexpr double kZoomStep = 1.25;
+
+QString toolName(DraftingInteractiveMode mode) {
+    using Mode = DraftingInteractiveMode;
+    switch (mode) {
+    case Mode::SelectAndMoveView: return QStringLiteral("选择");
+    case Mode::PlaceBaseView: return QStringLiteral("基本视图");
+    case Mode::PlaceProjectedView: return QStringLiteral("投影视图");
+    case Mode::PlaceSectionViewAA: return QStringLiteral("全剖视图 A-A");
+    case Mode::PlaceHalfSectionView: return QStringLiteral("半剖视图");
+    case Mode::PlaceBreakOutSectionView: return QStringLiteral("局部剖视图");
+    case Mode::PlaceBrokenView: return QStringLiteral("断开视图");
+    case Mode::PlaceDetailView: return QStringLiteral("局部放大图");
+    case Mode::AddSmartDimension: return QStringLiteral("智能尺寸");
+    case Mode::AddDiameterDimension: return QStringLiteral("直径尺寸");
+    case Mode::AddRadiusDimension: return QStringLiteral("半径尺寸");
+    case Mode::AddAngularDimension: return QStringLiteral("角度尺寸");
+    case Mode::AddChamferDimension: return QStringLiteral("倒角尺寸");
+    case Mode::AddOrdinateDimension: return QStringLiteral("坐标尺寸");
+    case Mode::AddHoleThreadCallout: return QStringLiteral("孔与螺纹标注");
+    case Mode::AddGdtFrame: return QStringLiteral("形位公差");
+    case Mode::AddDatumTriangle: return QStringLiteral("基准符号");
+    case Mode::AddSurfaceRoughness: return QStringLiteral("表面粗糙度");
+    case Mode::AddWeldSymbol: return QStringLiteral("焊接符号");
+    case Mode::AddLeaderNote: return QStringLiteral("引线注释");
+    case Mode::AddBalloon: return QStringLiteral("零件序号");
+    case Mode::AddSymmetryCenterline: return QStringLiteral("对称中心线");
+    case Mode::AddBoltCircleCenterline: return QStringLiteral("螺栓圆中心线");
+    }
+    return {};
+}
+
+QString paperFormat(const DrawingSheet& sheet) {
+    QString standard;
+    switch (sheet.standard) {
+    case DrawingStandard::GB_T: standard = QStringLiteral("GB/T 14689"); break;
+    case DrawingStandard::ISO: standard = QStringLiteral("ISO"); break;
+    case DrawingStandard::ASME: standard = QStringLiteral("ASME"); break;
+    }
+    QString size;
+    switch (sheet.size) {
+    case DrawingSheetSize::A4_Landscape:
+    case DrawingSheetSize::A4_Portrait: size = QStringLiteral("A4"); break;
+    case DrawingSheetSize::A3_Landscape: size = QStringLiteral("A3"); break;
+    case DrawingSheetSize::A2_Landscape: size = QStringLiteral("A2"); break;
+    case DrawingSheetSize::A1_Landscape: size = QStringLiteral("A1"); break;
+    case DrawingSheetSize::A0_Landscape: size = QStringLiteral("A0"); break;
+    }
+    const Vec2 mm = sheet.paperDimensionsMm();
+    return QStringLiteral("%1 %2 %3×%4").arg(standard, size).arg(mm.x).arg(mm.y);
+}
+
+QRectF viewBoundsMm(const DraftingView& view, double pad) {
+    const auto& bounds = view.localBounds2D;
+    const Vec2 pos = view.sheetPositionMm;
+    const QRectF local = bounds.valid()
+        ? QRectF(QPointF(bounds.minPt.x, bounds.minPt.y), QPointF(bounds.maxPt.x, bounds.maxPt.y))
+        : QRectF(-18, -18, 36, 36);
+    return local.translated(pos.x, pos.y).adjusted(-pad, -pad, pad, pad);
+}
+
+bool canvasShortcut(const QKeyEvent& event) {
+    const auto modifiers = event.modifiers() & ~Qt::KeypadModifier;
+    if (modifiers != Qt::NoModifier && !(event.key() == Qt::Key_Plus && modifiers == Qt::ShiftModifier))
+        return false;
+    switch (event.key()) {
+    case Qt::Key_F: case Qt::Key_1: case Qt::Key_Plus: case Qt::Key_Equal:
+    case Qt::Key_Minus: case Qt::Key_Escape: return true;
+    default: return false;
+    }
+}
 
 std::string formatDimNumber(double val) {
     if (std::abs(val - std::round(val)) < 1e-3) {
@@ -422,6 +499,66 @@ void parentViewBasis3D(
         break;
     }
     outUp3D = outEyeNormal3D.cross(outRight3D).normalized();
+}
+
+using Orientation = StandardViewOrientation;
+
+Vec3 projectionNormal(Orientation orientation) {
+    switch (orientation) {
+    case Orientation::Front: return {0, -1, 0};
+    case Orientation::Back: return {0, 1, 0};
+    case Orientation::Left: return {-1, 0, 0};
+    case Orientation::Right: return {1, 0, 0};
+    case Orientation::Top: return {0, 0, 1};
+    case Orientation::Bottom: return {0, 0, -1};
+    default: return {};
+    }
+}
+
+enum class ProjectionAxis { None, Horizontal, Vertical };
+
+ProjectionAxis projectionAxis(const DraftingView& parent, const DraftingView& child) {
+    Vec3 right, up, normal;
+    parentViewBasis3D(parent, right, up, normal);
+    const Vec3 eye = projectionNormal(child.orientation);
+    if (std::abs(eye.dot(right)) > 0.999) return ProjectionAxis::Horizontal;
+    if (std::abs(eye.dot(up)) > 0.999) return ProjectionAxis::Vertical;
+    return ProjectionAxis::None;
+}
+
+Orientation projectedOrientation(const DraftingView& parent, Vec2 offset) {
+    Vec3 right, up, normal;
+    parentViewBasis3D(parent, right, up, normal);
+    const bool horizontal = std::abs(offset.x) > std::abs(offset.y);
+    Vec3 direction = horizontal ? right : up;
+    if ((horizontal ? offset.x : offset.y) >= 0.0) direction = -direction; // First-angle projection
+    Orientation best = Orientation::Front;
+    for (auto orientation : {Orientation::Front, Orientation::Back, Orientation::Top,
+                             Orientation::Bottom, Orientation::Left, Orientation::Right}) {
+        if (direction.dot(projectionNormal(orientation)) > direction.dot(projectionNormal(best)))
+            best = orientation;
+    }
+    return best;
+}
+
+const DraftingView* viewById(const DrawingSheet& sheet, SafeTag id) {
+    const auto found = std::find_if(sheet.views.begin(), sheet.views.end(), [id](const auto& v) { return v.viewId == id; });
+    return found == sheet.views.end() ? nullptr : &*found;
+}
+
+const DraftingView* projectionParent(const DrawingSheet& sheet, SafeTag selectedParent) {
+    if (selectedParent != kNullTag) return viewById(sheet, selectedParent);
+    return sheet.views.empty() ? nullptr : &sheet.views.front();
+}
+
+// The ghost and the committed projection use the same paper-space constraints.
+Orientation positionProjection(const DraftingView& parent, Vec2 cursor, bool lock, Vec2& position) {
+    const Vec2 delta = cursor - parent.sheetPositionMm;
+    const double dx = std::abs(delta.x), dy = std::abs(delta.y);
+    if (dx > 35 && dy > 35 && std::abs(dx - dy) < 0.45 * std::max(dx, dy)) return Orientation::Isometric;
+    if (dy >= dx && (lock || dx <= 1.5)) position.x = parent.sheetPositionMm.x;
+    if (dx > dy && (lock || dy <= 1.5)) position.y = parent.sheetPositionMm.y;
+    return projectedOrientation(parent, delta);
 }
 
 Vec2 orthoSnapCutEndpoint(const Vec2& startMm, const Vec2& rawEndMm, bool disableOrtho) noexcept {
@@ -885,30 +1022,179 @@ bool openSurfaceRoughnessDialog(QWidget* parent, DraftingSymbol2D& symInOut) {
     return true;
 }
 
+class DraftingToolbar : public QFrame {
+public:
+    explicit DraftingToolbar(DraftingCanvas* canvas) : QFrame(canvas), row_(new QHBoxLayout(this)) {
+        setAttribute(Qt::WA_NoMousePropagation);
+        setCursor(Qt::ArrowCursor);
+        row_->setSpacing(ds::space::xxs);
+        row_->setContentsMargins(ds::space::xs, ds::space::xs, ds::space::xs, ds::space::xs);
+        row_->setSizeConstraint(QLayout::SetFixedSize);
+    }
+
+    void setThemeMode(ThemeMode mode) {
+        pal_ = ds::palette(mode);
+        setStyleSheet(QStringLiteral(
+            "QToolButton { background: transparent; color: %1; border: 1px solid transparent;"
+            " border-radius: 3px; padding: 0 3px; }"
+            "QToolButton:hover { background: %2; } QToolButton:pressed { background: %3; }"
+            "QToolButton:checked { background: %4; color: %5; border-color: %6; }"
+            "QToolButton:disabled { color: %7; } QFrame#DraftingDivider { background: %6; }"
+            "QMenu { background: %8; color: %1; border: 1px solid %6; }"
+            "QMenu::item:selected { background: %2; color: %5; }")
+            .arg(ds::css(pal_.hudText), ds::css(pal_.hover), ds::css(pal_.pressed), ds::css(pal_.checked),
+                 ds::css(pal_.accentText), ds::css(pal_.borderStrong), ds::css(pal_.textDisabled), ds::css(pal_.card)));
+        for (const auto& [button, id] : icons_) button->setIcon(VectorIcons::icon(id, pal_.dark));
+        update();
+    }
+
+protected:
+    QToolButton* addButton(const QString& label, const QString& tip, std::optional<CadIconId> icon = {}) {
+        auto* button = new QToolButton(this);
+        button->setText(label);
+        button->setToolTip(tip);
+        button->setAccessibleName(label.isEmpty() ? tip : label);
+        button->setFont(ds::uiFont(ds::type::caption, QFont::DemiBold));
+        button->setFocusPolicy(Qt::NoFocus);
+        connect(button, &QToolButton::pressed, parentWidget(), [canvas = parentWidget()] { canvas->setFocus(Qt::MouseFocusReason); });
+        button->setFixedHeight(ds::size::controlH);
+        if (icon) {
+            icons_.emplace_back(button, *icon);
+            button->setIconSize(QSize(ds::size::hudIcon, ds::size::hudIcon));
+            button->setToolButtonStyle(label.isEmpty() ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+            if (label.isEmpty()) button->setFixedWidth(ds::size::controlH);
+        }
+        row_->addWidget(button);
+        return button;
+    }
+
+    void addDivider() {
+        auto* divider = new QFrame(this);
+        divider->setObjectName(QStringLiteral("DraftingDivider"));
+        divider->setFixedSize(1, ds::size::hudIcon);
+        row_->addWidget(divider);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        ds::drawHudPanel(painter, QRectF(rect()).adjusted(0, 0, 0, -2), pal_);
+    }
+
+private:
+    QHBoxLayout* row_;
+    ds::UiPalette pal_;
+    std::vector<std::pair<QToolButton*, CadIconId>> icons_;
+};
+
 } // namespace
 
-// ============================================================================
-// DraftingCanvas Implementation
-// ============================================================================
+class DraftingCanvas::DraftingNavPanel final : public DraftingToolbar {
+public:
+    explicit DraftingNavPanel(DraftingCanvas* canvas) : DraftingToolbar(canvas) {
+        setObjectName(QStringLiteral("DraftingNavPanel"));
+        auto* out = addButton({}, QStringLiteral("缩小 (-)"), CadIconId::UiZoomOut);
+        percent_ = addButton({}, QStringLiteral("缩放预设"));
+        percent_->setFont(ds::numericFont(ds::type::caption, QFont::DemiBold));
+        auto* in = addButton({}, QStringLiteral("放大 (+)"), CadIconId::UiZoomIn);
+        addDivider();
+        auto* actual = addButton({}, QStringLiteral("实际大小 1:1 (1)"), CadIconId::UiActualSize);
+        actual->setObjectName(QStringLiteral("DraftingActualSizeButton"));
+        auto* fit = addButton(QStringLiteral("适合图幅"), QStringLiteral("适合图幅 (F)"), CadIconId::UiFitSheet);
+        addDivider();
+        ortho_ = addButton(QStringLiteral("正交对齐"), QStringLiteral("沿父视图的投影轴移动"), CadIconId::UiOrthoLock);
+        grid_ = addButton(QStringLiteral("网格吸附"), QStringLiteral("吸附到 5 mm 图纸网格"), CadIconId::UiGridSnap);
+        ortho_->setCheckable(true);
+        grid_->setCheckable(true);
+        connect(out, &QToolButton::clicked, canvas, [canvas] { canvas->zoomBy(1 / kZoomStep, canvas->rect().center()); });
+        connect(in, &QToolButton::clicked, canvas, [canvas] { canvas->zoomBy(kZoomStep, canvas->rect().center()); });
+        connect(actual, &QToolButton::clicked, canvas, &DraftingCanvas::zoomToActualSize);
+        connect(fit, &QToolButton::clicked, canvas, &DraftingCanvas::zoomToFitSheet);
+        connect(ortho_, &QToolButton::clicked, canvas, &DraftingCanvas::setOrthoAlignLock);
+        connect(grid_, &QToolButton::clicked, canvas, &DraftingCanvas::setGridSnap);
+
+        auto* menu = new QMenu(this);
+        for (int percent : {25, 50, 75, 100, 150, 200, 400}) {
+            auto* action = menu->addAction(QStringLiteral("%1%").arg(percent));
+            action->setData(percent);
+            connect(action, &QAction::triggered, canvas, [canvas, percent] {
+                canvas->zoomBy(percent * kActualSizePxPerMm / (100 * canvas->pxPerMm_), canvas->rect().center());
+            });
+        }
+        menu->addSeparator();
+        menu->addAction(QStringLiteral("适合图幅"), canvas, &DraftingCanvas::zoomToFitSheet);
+        connect(percent_, &QToolButton::clicked, menu, [this, menu] {
+            menu->popup(percent_->mapToGlobal(QPoint(0, -menu->sizeHint().height())));
+        });
+    }
+
+    void sync(const DraftingCanvas& canvas) {
+        percent_->setText(QStringLiteral("%1% ▾").arg(canvas.zoomPercent()));
+        ortho_->setChecked(canvas.orthoAlignLock());
+        ortho_->setText(canvas.orthoAlignLock() ? QStringLiteral("正交对齐 ✓") : QStringLiteral("正交对齐"));
+        grid_->setChecked(canvas.gridSnap());
+        layout()->activate();
+    }
+
+private:
+    QToolButton *percent_, *ortho_, *grid_;
+};
+
+class DraftingCanvas::DraftingActionBar final : public DraftingToolbar {
+public:
+    explicit DraftingActionBar(DraftingCanvas* canvas) : DraftingToolbar(canvas) {
+        setObjectName(QStringLiteral("DraftingActionBar"));
+        const auto addViewAction = [&](QString label, DraftingInteractiveMode mode) {
+            auto* button = addButton(label, toolName(mode));
+            viewActions_.push_back(button);
+            connect(button, &QToolButton::clicked, canvas, [canvas, mode] {
+                const int index = canvas->selectedViewIndex_;
+                if (!canvas->sheet_ || index < 0 || index >= int(canvas->sheet_->views.size())) return;
+                const SafeTag parent = canvas->sheet_->views[index].viewId;
+                canvas->setInteractiveMode(mode);
+                canvas->pendingParentViewId_ = parent;
+            });
+        };
+        addViewAction(QStringLiteral("投影视图"), DraftingInteractiveMode::PlaceProjectedView);
+        addViewAction(QStringLiteral("剖视 A-A"), DraftingInteractiveMode::PlaceSectionViewAA);
+        addViewAction(QStringLiteral("局部放大"), DraftingInteractiveMode::PlaceDetailView);
+        edit_ = addButton(QStringLiteral("编辑…"), QStringLiteral("编辑所选标注"));
+        remove_ = addButton(QStringLiteral("删除"), QStringLiteral("删除所选项目 (Delete)"));
+        connect(edit_, &QToolButton::clicked, canvas, &DraftingCanvas::editSelectedAnnotation);
+        connect(remove_, &QToolButton::clicked, canvas, &DraftingCanvas::deleteSelectedAnnotationOrView);
+        hide();
+    }
+
+    void setItem(bool view, bool canDelete) {
+        for (auto* button : viewActions_) button->setVisible(view);
+        edit_->setVisible(!view);
+        remove_->setEnabled(canDelete);
+        layout()->activate();
+    }
+
+private:
+    std::vector<QToolButton*> viewActions_;
+    QToolButton *edit_, *remove_;
+};
 
 DraftingCanvas::DraftingCanvas(QWidget* parent)
     : QWidget(parent) {
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(480, 320);
+    navPanel_ = new DraftingNavPanel(this);
+    actionBar_ = new DraftingActionBar(this);
+    navPanel_->installEventFilter(this);
+    actionBar_->installEventFilter(this);
+    wheelIdleTimer_ = new QTimer(this);
+    wheelIdleTimer_->setSingleShot(true);
+    connect(wheelIdleTimer_, &QTimer::timeout, this, &DraftingCanvas::positionActionBar);
+    setThemeMode(themeMode_);
 }
 
 void DraftingCanvas::setSheet(DrawingSheet* sheet) {
     sheet_ = sheet;
-    selectedDimensionIndex_ = selectedSymbolIndex_ = selectedViewIndex_ = -1;
-    draggingDim_ = draggingSym_ = false;
-    ordinateOriginSheetMm_.reset();
-    draggingViewIndex_ = -1;
-    hoverGeometry_.reset();
-    firstDimAnchor_.reset();
-    pendingCutLinePtsSheetMm_.clear();
-    pendingParentViewId_ = kNullTag;
-    pendingBoltHoleCentersLocalMm_.clear();
+    if (mode_ == DraftingInteractiveMode::SelectAndMoveView) resetInteraction();
+    else setInteractiveMode(mode_);
     zoomToFitSheet();
     update();
 }
@@ -921,11 +1207,18 @@ void DraftingCanvas::setSourceDocuments(PartDocument* part, AssemblyDocument* as
 
 void DraftingCanvas::setThemeMode(ThemeMode mode) {
     themeMode_ = mode;
+    navPanel_->setThemeMode(mode);
+    actionBar_->setThemeMode(mode);
+    refreshNavigation();
     update();
 }
 
-void DraftingCanvas::setInteractiveMode(DraftingInteractiveMode mode) {
-    mode_ = mode;
+void DraftingCanvas::resetInteraction() {
+    cueExitRect_ = {};
+    panningPaper_ = false;
+    hoverGeometry_.reset();
+    updateViewHover(-1);
+    actionBar_->hide();
     draggingViewIndex_ = -1;
     selectedDimensionIndex_ = selectedSymbolIndex_ = selectedViewIndex_ = -1;
     draggingDim_ = draggingSym_ = false;
@@ -940,7 +1233,16 @@ void DraftingCanvas::setInteractiveMode(DraftingInteractiveMode mode) {
     } else {
         setCursor(Qt::CrossCursor);
     }
+}
 
+void DraftingCanvas::setInteractiveMode(DraftingInteractiveMode mode) {
+    mode_ = mode;
+    resetInteraction();
+    if (mode_ != DraftingInteractiveMode::SelectAndMoveView && isVisible()) setFocus();
+    postPrompt(initialToolPrompt());
+}
+
+QString DraftingCanvas::initialToolPrompt() const {
     QString prompt;
     switch (mode_) {
     case DraftingInteractiveMode::PlaceHalfSectionView: prompt = tr("在父视图上选取剖切线两端，再单击放置半剖视图"); break;
@@ -995,14 +1297,14 @@ void DraftingCanvas::setInteractiveMode(DraftingInteractiveMode mode) {
         prompt = QStringLiteral("添加孔阵分度圆中心线：点选 3 个圆孔（或点选 ≥3 孔后右键/双击）自动拟合分度圆与径向十字线");
         break;
     }
-    emit statusMessage(prompt);
-    update();
+    return prompt;
 }
 
 void DraftingCanvas::setPendingBaseOrientation(StandardViewOrientation orient, double scale) {
     pendingOrient_ = orient;
     pendingScale_ = std::max(0.05, scale);
-    update();
+    if (mode_ == DraftingInteractiveMode::PlaceBaseView) postPrompt(initialToolPrompt());
+    else update();
 }
 
 void DraftingCanvas::zoomToFitSheet() {
@@ -1013,11 +1315,15 @@ void DraftingCanvas::zoomToFitSheet() {
 
     const double scaleX = (wPx - padPx * 2.0) / std::max(1.0, paperMm.x);
     const double scaleY = (hPx - padPx * 2.0) / std::max(1.0, paperMm.y);
-    pxPerMm_ = std::clamp(std::min(scaleX, scaleY), 0.35, 45.0);
+    const double paddedScale = std::clamp(std::min(scaleX, scaleY), 0.1 * kActualSizePxPerMm, 8.0 * kActualSizePxPerMm);
+    pxPerMm_ = std::min({paddedScale, wPx / paperMm.x, hPx / paperMm.y});
 
     paperOriginPx_ = QPointF(
         (wPx - paperMm.x * pxPerMm_) * 0.5,
         (hPx - paperMm.y * pxPerMm_) * 0.5);
+    updateViewHover(-1);
+    hoverGeometry_.reset();
+    refreshNavigation();
     update();
 }
 
@@ -1043,12 +1349,7 @@ int DraftingCanvas::hitTestView(const Vec2& paperMm) const {
     }
     for (int i = static_cast<int>(sheet_->views.size()) - 1; i >= 0; --i) {
         const DraftingView& v = sheet_->views[static_cast<std::size_t>(i)];
-        const double pad = 8.0;
-        const double x0 = v.sheetPositionMm.x + (v.localBounds2D.valid() ? v.localBounds2D.minPt.x : -18.0) - pad;
-        const double x1 = v.sheetPositionMm.x + (v.localBounds2D.valid() ? v.localBounds2D.maxPt.x : 18.0) + pad;
-        const double y0 = v.sheetPositionMm.y + (v.localBounds2D.valid() ? v.localBounds2D.minPt.y : -18.0) - pad;
-        const double y1 = v.sheetPositionMm.y + (v.localBounds2D.valid() ? v.localBounds2D.maxPt.y : 18.0) + pad;
-        if (paperMm.x >= x0 && paperMm.x <= x1 && paperMm.y >= y0 && paperMm.y <= y1) {
+        if (viewBoundsMm(v, 8).contains(paperMm.x, paperMm.y)) {
             return i;
         }
     }
@@ -1087,6 +1388,7 @@ void DraftingCanvas::selectAt(Vec2 p) {
         }
     }
     if (selectedDimensionIndex_<0 && selectedSymbolIndex_<0) selectedViewIndex_=hitTestView(p);
+    positionActionBar();
     update();
 }
 
@@ -1115,6 +1417,17 @@ bool DraftingCanvas::deleteSelectedAnnotationOrView() {
 }
 
 void DraftingCanvas::keyPressEvent(QKeyEvent* event) {
+    if (canvasShortcut(*event)) {
+        switch (event->key()) {
+        case Qt::Key_F: zoomToFitSheet(); break;
+        case Qt::Key_1: zoomToActualSize(); break;
+        case Qt::Key_Minus: zoomBy(1 / kZoomStep, rect().center()); break;
+        case Qt::Key_Plus: case Qt::Key_Equal: zoomBy(kZoomStep, rect().center()); break;
+        case Qt::Key_Escape: exitTool(); break;
+        }
+        event->accept();
+        return;
+    }
     if ((event->key()==Qt::Key_Delete || event->key()==Qt::Key_Backspace) && deleteSelectedAnnotationOrView()) {
         event->accept();
         return;
@@ -1123,6 +1436,7 @@ void DraftingCanvas::keyPressEvent(QKeyEvent* event) {
 }
 
 bool DraftingCanvas::editSelectedAnnotation() {
+    if (!sheet_) return false;
     bool accepted = false;
     if (selectedDimensionIndex_>=0 && selectedDimensionIndex_<int(sheet_->dimensions.size())) {
         accepted = openIsoDimensionEditorDialog(this,sheet_->dimensions[selectedDimensionIndex_]);
@@ -1229,7 +1543,7 @@ bool DraftingCanvas::showSelectionMenu(Vec2 p, const QPoint& screenPoint) {
         next.breakOutCenterLocalMm=next.breakOutCenterLocalMm*ratio;
         next.breakOutRadiusMm*=ratio;
         if (projectView(next,it==sheet_->views.end() ? nullptr : &*it)!=ErrorCode::Ok) {
-            emit statusMessage(tr("无法从当前模型重新计算此视图"));
+            postPrompt(tr("无法从当前模型重新计算此视图"));
             return true;
         }
         auto rescale=[&](Vec2 p){ return view->sheetPositionMm+(p-view->sheetPositionMm)*ratio; };
@@ -1257,6 +1571,7 @@ bool DraftingCanvas::showSelectionMenu(Vec2 p, const QPoint& screenPoint) {
         }
     }
     emit sheetModified();
+    positionActionBar();
     update();
     return true;
 }
@@ -1391,6 +1706,13 @@ void DraftingCanvas::renderSheetToPainter(
     if (!forExport) {
         painter.setPen(QPen(QColor(110, 118, 128), 1.0));
         painter.drawRect(targetPaperRectPx);
+        if (gridSnap_ && zoomPercent() >= 80) {
+            QColor dot = ds::palette(themeMode_).borderSubtle;
+            dot.setAlpha(60);
+            painter.setPen(QPen(dot, 1.5, Qt::SolidLine, Qt::RoundCap));
+            for (int y = 10; y < H; y += 10)
+                for (int x = 10; x < W; x += 10) painter.drawPoint(toPt(x, y));
+        }
     }
 
     // 2. Authentic GB/T 14689 Sheet Border (25 mm left binding margin, 10/5 mm outer margins + zone grid)
@@ -1650,21 +1972,6 @@ void DraftingCanvas::renderSheetToPainter(
 
     for (std::size_t vIdx = 0; vIdx < sheet_->views.size(); ++vIdx) {
         const DraftingView& view = sheet_->views[vIdx];
-
-        // Subtle interactive view frame when hovered or dragged on screen
-        if (!forExport && (static_cast<int>(vIdx) == selectedViewIndex_ ||
-                           (mode_ == DraftingInteractiveMode::SelectAndMoveView &&
-                            hitTestView(currentCursorPaperMm_) == static_cast<int>(vIdx)))) {
-            const double pad = 5.0;
-            const double bx = view.sheetPositionMm.x + view.localBounds2D.minPt.x - pad;
-            const double by = view.sheetPositionMm.y + view.localBounds2D.minPt.y - pad;
-            const double bw = view.localBounds2D.size().x + 2.0 * pad;
-            const double bh = view.localBounds2D.size().y + 2.0 * pad;
-            QPen boxPen(static_cast<int>(vIdx) == selectedViewIndex_ ? QColor("#E87400") : QColor(0, 100, 135, 160), 1.2, Qt::DashLine);
-            painter.setPen(boxPen);
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRect(toRect(bx, by, bw, bh));
-        }
 
         for (ProjectedLine2D::LayerRole role : kLayerOrder) {
             QPen pen;
@@ -2109,20 +2416,16 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    // 1. Dark Studio Desk Backdrop
+    const auto pal = ds::palette(themeMode_);
     QLinearGradient deskGrad(0.0, 0.0, 0.0, static_cast<double>(height()));
-    if (themeMode_ == ThemeMode::HorizonDark) {
-        deskGrad.setColorAt(0.0, QColor(28, 32, 38));
-        deskGrad.setColorAt(1.0, QColor(19, 22, 27));
-    } else {
-        deskGrad.setColorAt(0.0, QColor(74, 82, 92));
-        deskGrad.setColorAt(1.0, QColor(56, 63, 72));
-    }
+    deskGrad.setColorAt(0.0, pal.deskTop);
+    deskGrad.setColorAt(1.0, pal.deskBottom);
     painter.fillRect(rect(), deskGrad);
 
     if (!sheet_) {
-        painter.setPen(QColor(210, 218, 226));
+        painter.setPen(pal.textSecondary);
         painter.drawText(rect(), Qt::AlignCenter, QStringLiteral("尚未加载工程图纸页 (点击「新建图纸」或「标准三视图」开始制图)"));
+        drawStepCue(painter);
         return;
     }
 
@@ -2146,25 +2449,68 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
     // 4. Interactive Orthogonal Alignment Guides while dragging views
     if (draggingViewIndex_ >= 0 && draggingViewIndex_ < static_cast<int>(sheet_->views.size())) {
         const DraftingView& dragged = sheet_->views[static_cast<std::size_t>(draggingViewIndex_)];
-        QPen guidePen(QColor(0, 165, 190, 150), 1.0, Qt::DashLine);
-        painter.setPen(guidePen);
+        painter.setPen(QPen(pal.accent, 1.0, Qt::DashLine));
         for (const DraftingView& other : sheet_->views) {
             if (other.viewId == dragged.viewId) continue;
-            if (other.viewId == dragged.parentViewId || other.parentViewId == dragged.viewId) {
-                if (std::abs(other.sheetPositionMm.x - dragged.sheetPositionMm.x) < 0.25) {
-                    painter.drawLine(paperMmToWidget(other.sheetPositionMm), paperMmToWidget(dragged.sheetPositionMm));
-                }
-                if (std::abs(other.sheetPositionMm.y - dragged.sheetPositionMm.y) < 0.25) {
-                    painter.drawLine(paperMmToWidget(other.sheetPositionMm), paperMmToWidget(dragged.sheetPositionMm));
-                }
+            const bool isParent = other.viewId == dragged.parentViewId;
+            if (!isParent && other.parentViewId != dragged.viewId) continue;
+            const auto axis = isParent ? projectionAxis(other, dragged) : projectionAxis(dragged, other);
+            const Vec2 delta = other.sheetPositionMm - dragged.sheetPositionMm;
+            if ((axis == ProjectionAxis::Horizontal && std::abs(delta.y) < 1e-6) ||
+                (axis == ProjectionAxis::Vertical && std::abs(delta.x) < 1e-6)) {
+                const QPointF a = paperMmToWidget(other.sheetPositionMm);
+                const QPointF b = paperMmToWidget(dragged.sheetPositionMm);
+                painter.drawLine(a, b);
+                if (isParent) ds::drawHudPill(painter, (a + b) / 2 - QPointF(0, 4), Qt::AlignHCenter | Qt::AlignBottom,
+                    QStringLiteral("与 %1 对齐").arg(QString::fromStdString(other.name)), pal, ds::Tone::Accent);
             }
         }
+    }
+
+    if (hoveredViewIndex_ >= 0 && hoveredViewIndex_ < int(sheet_->views.size())) {
+        const auto& view = sheet_->views[hoveredViewIndex_];
+        const QRectF box = viewRectPx(view);
+        if (selectedViewIndex_ != hoveredViewIndex_) {
+            painter.setPen(QPen(pal.accent, 1, Qt::DashLine));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(box);
+        }
+        const QString tag = QStringLiteral("%1 · %2").arg(QString::fromStdString(view.name),
+                                                          QString::fromStdString(formatScaleText(view.scale)));
+        const QFontMetricsF tagMetrics(ds::uiFont(ds::type::caption + 0.5, QFont::DemiBold));
+        const qreal tagWidth = std::min<qreal>(width() - 8, tagMetrics.horizontalAdvance(tag) + 24);
+        QRectF tagRect(std::clamp(box.left(), 4.0, width() - tagWidth - 4),
+                       std::clamp(box.top() - 26, 4.0, height() - 28.0), tagWidth, 24);
+        if (actionBar_->isVisible() && tagRect.intersects(actionBar_->geometry()))
+            tagRect.moveTop(std::clamp(box.top() + 2, 4.0, height() - 28.0));
+        ds::drawHudPill(painter, tagRect.topLeft(), Qt::AlignLeft | Qt::AlignTop, tag, pal, ds::Tone::Neutral, tagWidth);
+        if (showHoverHint_) {
+            const QString hint = QStringLiteral("拖动移动 · 双击编辑 · 右键更多");
+            const QPointF mouse = paperMmToWidget(currentCursorPaperMm_);
+            const qreal w = QFontMetricsF(ds::uiFont(ds::type::caption + 0.5, QFont::DemiBold)).horizontalAdvance(hint) + 24;
+            const QPointF anchor(std::clamp(mouse.x() + 14, 4.0, std::max(4.0, width() - w - 4)),
+                                 std::clamp(mouse.y() + 16, 4.0, height() - 28.0));
+            ds::drawHudPill(painter, anchor, Qt::AlignLeft | Qt::AlignTop, hint, pal);
+        }
+    }
+    if (selectedViewIndex_ >= 0 && selectedViewIndex_ < int(sheet_->views.size())) {
+        const QRectF box = viewRectPx(sheet_->views[selectedViewIndex_]);
+        painter.setPen(QPen(pal.accent, 1));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(box);
+        for (const auto corner : {box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()})
+            painter.fillRect(QRectF(corner - QPointF(2.5, 2.5), QSizeF(5, 5)), pal.accent);
     }
 
     // 5. Interactive Placement & Multi-Step Previews (Base / Projected / Section A-A / Detail B / Centerlines)
     if (mode_ == DraftingInteractiveMode::PlaceBaseView ||
         mode_ == DraftingInteractiveMode::PlaceProjectedView) {
-        const QPointF curPx = paperMmToWidget(currentCursorPaperMm_);
+        Vec2 placement = snapToGrid(currentCursorPaperMm_);
+        if (mode_ == DraftingInteractiveMode::PlaceProjectedView) {
+            if (const auto* parent = projectionParent(*sheet_, pendingParentViewId_))
+                positionProjection(*parent, currentCursorPaperMm_, orthoAlignLock_, placement);
+        }
+        const QPointF curPx = paperMmToWidget(placement);
         const double previewW = 54.0 * pxPerMm_;
         const double previewH = 38.0 * pxPerMm_;
         const QRectF ghostRect(curPx.x() - previewW * 0.5, curPx.y() - previewH * 0.5, previewW, previewH);
@@ -2218,7 +2564,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
                 pendingCutLinePtsSheetMm_[1],
                 true,
                 currentCursorPaperMm_);
-            const QPointF curPx = paperMmToWidget(currentCursorPaperMm_);
+            const QPointF curPx = paperMmToWidget(snapToGrid(currentCursorPaperMm_));
             const double previewW = 56.0 * pxPerMm_;
             const double previewH = 40.0 * pxPerMm_;
             const QRectF ghostRect(curPx.x() - previewW * 0.5, curPx.y() - previewH * 0.5, previewW, previewH);
@@ -2247,7 +2593,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
                 QStringLiteral("B (R=%1 mm)").arg(capRMm, 0, 'f', 1));
 
             if (farPlace) {
-                const QPointF curPx = paperMmToWidget(currentCursorPaperMm_);
+                const QPointF curPx = paperMmToWidget(snapToGrid(currentCursorPaperMm_));
                 const double magRPx = capRMm * 2.0 * pxPerMm_;
                 painter.setPen(QPen(QColor(0, 120, 165, 210), 1.5, Qt::DashLine));
                 painter.drawEllipse(curPx, magRPx, magRPx);
@@ -2332,7 +2678,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
                 painter.drawLine(paperMmToWidget(midO - axis * halfLen), paperMmToWidget(midO + axis * halfLen));
             }
         } else {
-            const QPointF curPx = paperMmToWidget(currentCursorPaperMm_);
+            const QPointF curPx = paperMmToWidget(snapToGrid(currentCursorPaperMm_));
             painter.setPen(QPen(QColor(0, 120, 165, 210), 1.5, Qt::DashLine));
             painter.drawLine(p1Px, curPx);
             painter.drawLine(p2Px, curPx);
@@ -2341,28 +2687,36 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
 
     // 7. Bottom-left HUD Status Bar Pill
     {
-        const QString hud = QStringLiteral("GB/T 14689  %1×%2 mm   |   缩放: %3%   |   图纸坐标 X: %4  Y: %5 mm")
-                                .arg(static_cast<int>(paperMm.x))
-                                .arg(static_cast<int>(paperMm.y))
-                                .arg(static_cast<int>(std::round((pxPerMm_ / 3.78) * 100.0)))
+        const QString hud = QStringLiteral("%1 │ 缩放 %2% │ X %3  Y %4 mm │ 工具：%5")
+                                .arg(paperFormat(*sheet_)).arg(zoomPercent())
                                 .arg(currentCursorPaperMm_.x, 0, 'f', 1)
-                                .arg(currentCursorPaperMm_.y, 0, 'f', 1);
-        const QRectF hudRect(12.0, static_cast<double>(height()) - 32.0, 460.0, 22.0);
-        painter.setPen(QPen(QColor(255, 255, 255, 40), 1.0));
-        painter.setBrush(QColor(18, 22, 28, 195));
-        painter.drawRoundedRect(hudRect, 4.0, 4.0);
-        painter.setPen(QColor(225, 232, 240));
-        painter.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 8));
-        painter.drawText(hudRect.adjusted(10.0, 0.0, -8.0, 0.0), Qt::AlignVCenter | Qt::AlignLeft, hud);
+                                .arg(currentCursorPaperMm_.y, 0, 'f', 1).arg(toolName(mode_));
+        painter.setFont(ds::numericFont(ds::type::caption));
+        const auto metrics = QFontMetricsF(painter.font());
+        const QString shown = metrics.elidedText(hud, Qt::ElideRight, width() - 44);
+        const qreal hudWidth = metrics.horizontalAdvance(shown) + 20;
+        const int bottom = 12 + hudWidth + 8 > navPanel_->x() ? navPanel_->y() - 6 : height() - 12;
+        const QRectF hudRect(12, bottom - 24, hudWidth, 24);
+        ds::drawHudPanel(painter, hudRect, pal);
+        painter.setPen(pal.hudText);
+        painter.drawText(hudRect.adjusted(10, 0, -10, 0), Qt::AlignVCenter | Qt::AlignLeft, shown);
     }
+    drawStepCue(painter);
 }
 
 void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     lastMousePos_ = event->position().toPoint();
     currentCursorPaperMm_ = widgetToPaperMm(event->position());
+    updateViewHover(-1);
+    if (event->button() == Qt::LeftButton && mode_ != DraftingInteractiveMode::SelectAndMoveView &&
+        cueExitRect_.contains(event->position())) {
+        exitTool();
+        return;
+    }
 
     if (event->button() == Qt::MiddleButton) {
         panningPaper_ = true;
+        actionBar_->hide();
         setCursor(Qt::ClosedHandCursor);
         return;
     }
@@ -2371,6 +2725,15 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     const double snapTolMm = std::clamp(10.0 / std::max(0.4, pxPerMm_), 2.5, 8.0);
     const auto snapped = sheet_ ? snapViewGeometry(clickMm, snapTolMm) : std::nullopt;
     const bool shiftHeld = (event->modifiers() & Qt::ShiftModifier) != 0;
+
+    auto placeDimension = [&](DraftingDimension2D& dim) {
+        dim.textSheetMm = snapToGrid(dim.textSheetMm);
+        sheet_->dimensions.push_back(std::move(dim));
+        if (mode_ != DraftingInteractiveMode::AddOrdinateDimension)
+            postPrompt(initialToolPrompt());
+        else
+            postPrompt(QStringLiteral("已设置原点。单击标注 X，Shift+单击标注 Y"));
+    };
 
     auto buildLinearDimFromAnchor = [&](const SnapLineHit& a1, const std::optional<SnapLineHit>& secondSnap) -> DraftingDimension2D {
         DraftingDimension2D dim;
@@ -2443,7 +2806,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             pendingBoltHoleCentersLocalMm_.clear();
             pendingParentViewId_ = kNullTag;
             emit sheetModified();
-            emit statusMessage(QStringLiteral("已生成孔阵分度圆中心线与径向十字线"));
+            postPrompt(QStringLiteral("已生成孔阵分度圆中心线与径向十字线"));
             update();
             return;
         }
@@ -2458,9 +2821,9 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 firstDimAnchor_.reset();
                 DraftingDimension2D dim = buildLinearDimFromAnchor(a1, snapped);
                 if (openIsoDimensionEditorDialog(this, dim)) {
-                    sheet_->dimensions.push_back(std::move(dim));
+                    placeDimension(dim);
                     emit sheetModified();
-                }
+                } else postPrompt(initialToolPrompt());
                 update();
                 return;
             }
@@ -2482,7 +2845,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                     dim.textSheetMm = snapped->centerSheetMm + Vec2{0.0, 10.0};
                 }
                 if (openIsoDimensionEditorDialog(this, dim)) {
-                    sheet_->dimensions.push_back(std::move(dim));
+                    placeDimension(dim);
                     emit sheetModified();
                 }
                 update();
@@ -2491,11 +2854,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         }
 
         if (firstDimAnchor_.has_value() || !pendingCutLinePtsSheetMm_.empty() || !pendingBoltHoleCentersLocalMm_.empty()) {
-            firstDimAnchor_.reset();
-            pendingCutLinePtsSheetMm_.clear();
-            pendingBoltHoleCentersLocalMm_.clear();
-            pendingParentViewId_ = kNullTag;
-            update();
+            setInteractiveMode(mode_);
             return;
         }
 
@@ -2505,6 +2864,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         }
 
         panningPaper_ = true;
+        actionBar_->hide();
         setCursor(Qt::ClosedHandCursor);
         return;
     }
@@ -2514,6 +2874,13 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     }
 
     auto findParentViewNearClick = [&](const Vec2& ptMm) -> int {
+        if (pendingParentViewId_ != kNullTag) {
+            for (int i = 0; i < int(sheet_->views.size()); ++i) {
+                const auto& view = sheet_->views[i];
+                if (view.viewId == pendingParentViewId_ && viewBoundsMm(view, 32).contains(ptMm.x, ptMm.y)) return i;
+            }
+            return -1;
+        }
         const int direct = hitTestView(ptMm);
         if (direct >= 0) {
             return direct;
@@ -2522,13 +2889,8 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         double bestDistSq = 1e30;
         for (int i = 0; i < static_cast<int>(sheet_->views.size()); ++i) {
             const DraftingView& v = sheet_->views[static_cast<std::size_t>(i)];
-            const double pad = 32.0;
-            const double x0 = v.sheetPositionMm.x + (v.localBounds2D.valid() ? v.localBounds2D.minPt.x : -18.0) - pad;
-            const double x1 = v.sheetPositionMm.x + (v.localBounds2D.valid() ? v.localBounds2D.maxPt.x : 18.0) + pad;
-            const double y0 = v.sheetPositionMm.y + (v.localBounds2D.valid() ? v.localBounds2D.minPt.y : -18.0) - pad;
-            const double y1 = v.sheetPositionMm.y + (v.localBounds2D.valid() ? v.localBounds2D.maxPt.y : 18.0) + pad;
             const double d2 = (ptMm - v.sheetPositionMm).lengthSq();
-            if (ptMm.x >= x0 && ptMm.x <= x1 && ptMm.y >= y0 && ptMm.y <= y1 && d2 < bestDistSq) {
+            if (viewBoundsMm(v, 32).contains(ptMm.x, ptMm.y) && d2 < bestDistSq) {
                 bestDistSq = d2;
                 bestIdx = i;
             }
@@ -2542,13 +2904,20 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     switch (mode_) {
     case DraftingInteractiveMode::SelectAndMoveView: {
         selectAt(clickMm);
+        actionBar_->hide();
         draggingDim_ = selectedDimensionIndex_ >= 0;
         draggingSym_ = selectedSymbolIndex_ >= 0;
-        if (draggingDim_ || draggingSym_) { setCursor(Qt::SizeAllCursor); break; }
+        if (draggingDim_ || draggingSym_) {
+            const Vec2 origin = draggingDim_ ? sheet_->dimensions[selectedDimensionIndex_].textSheetMm
+                                             : sheet_->symbols[selectedSymbolIndex_].elbowSheetMm;
+            dragOffsetMm_ = origin - clickMm;
+            setCursor(Qt::SizeAllCursor);
+            break;
+        }
         const int hitIdx = selectedViewIndex_;
         if (hitIdx >= 0) {
             draggingViewIndex_ = hitIdx;
-            dragViewOffsetMm_ = sheet_->views[static_cast<std::size_t>(hitIdx)].sheetPositionMm - clickMm;
+            dragOffsetMm_ = sheet_->views[static_cast<std::size_t>(hitIdx)].sheetPositionMm - clickMm;
             setCursor(Qt::SizeAllCursor);
         }
         break;
@@ -2559,7 +2928,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         view.viewId = nextAvailableViewId(*sheet_);
         view.orientation = pendingOrient_;
         view.name = orientationDisplayNameZh(pendingOrient_).toUtf8().toStdString();
-        view.sheetPositionMm = clickMm;
+        view.sheetPositionMm = snapToGrid(clickMm);
         view.scale = pendingScale_;
         if (partDoc_) {
             view.hatchPattern = DraftingEngine::hatchPatternForMaterial(partDoc_->material());
@@ -2569,43 +2938,32 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
 
         sheet_->views.push_back(std::move(view));
         emit sheetModified();
-        emit statusMessage(QStringLiteral("已放置基本视图：%1").arg(orientationDisplayNameZh(pendingOrient_)));
+        postPrompt(QStringLiteral("已放置基本视图：%1").arg(orientationDisplayNameZh(pendingOrient_)));
         setInteractiveMode(DraftingInteractiveMode::SelectAndMoveView);
         break;
     }
 
     case DraftingInteractiveMode::PlaceProjectedView: {
-        if (sheet_->views.empty()) {
-            emit statusMessage(QStringLiteral("请先放置一个主视图后再创建正交投影视图"));
+        const DraftingView* baseView = projectionParent(*sheet_, pendingParentViewId_);
+        if (!baseView) {
+            postPrompt(QStringLiteral("请先放置一个主视图后再创建正交投影视图"));
             break;
         }
-        const DraftingView& baseView = sheet_->views.front();
-        const Vec2 delta = clickMm - baseView.sheetPositionMm;
-
         DraftingView projView;
         projView.viewId = nextAvailableViewId(*sheet_);
-        projView.parentViewId = baseView.viewId;
-        projView.scale = baseView.scale;
-        projView.hatchPattern = baseView.hatchPattern;
-        projView.sheetPositionMm = clickMm;
-
-        // Determine GB First-Angle orientation & lock orthogonal alignment
-        if (std::abs(delta.x) > 35.0 && std::abs(delta.y) > 35.0 &&
-            std::abs(std::abs(delta.x) - std::abs(delta.y)) < 0.45 * std::max(std::abs(delta.x), std::abs(delta.y))) {
-            projView.orientation = StandardViewOrientation::Isometric;
-            projView.parentViewId = kNullTag;
+        projView.parentViewId = baseView->viewId;
+        projView.scale = baseView->scale;
+        projView.hatchPattern = baseView->hatchPattern;
+        projView.sheetPositionMm = snapToGrid(clickMm);
+        projView.orientation = positionProjection(*baseView, clickMm, orthoAlignLock_, projView.sheetPositionMm);
+        if (projView.orientation == Orientation::Isometric) {
+            projView.parentViewId = pendingParentViewId_;
             projView.showHiddenLines = false;
             projView.showAutoCenterlines = false;
-        } else if (std::abs(delta.y) >= std::abs(delta.x)) {
-            projView.orientation = (delta.y < 0.0) ? StandardViewOrientation::Top : StandardViewOrientation::Bottom;
-            projView.sheetPositionMm.x = baseView.sheetPositionMm.x;
-        } else {
-            projView.orientation = (delta.x > 0.0) ? StandardViewOrientation::Left : StandardViewOrientation::Right;
-            projView.sheetPositionMm.y = baseView.sheetPositionMm.y;
         }
         projView.name = orientationDisplayNameZh(projView.orientation).toUtf8().toStdString();
 
-        projectView(projView, &baseView);
+        projectView(projView, baseView);
         sheet_->views.push_back(std::move(projView));
         emit sheetModified();
         setInteractiveMode(DraftingInteractiveMode::SelectAndMoveView);
@@ -2615,14 +2973,14 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     case DraftingInteractiveMode::PlaceHalfSectionView:
     case DraftingInteractiveMode::PlaceSectionViewAA: {
         if (sheet_->views.empty()) {
-            emit statusMessage(QStringLiteral("请先放置主/父视图，再绘制剖切线 A-A"));
+            postPrompt(QStringLiteral("请先放置主/父视图，再绘制剖切线 A-A"));
             break;
         }
 
         if (pendingCutLinePtsSheetMm_.empty()) {
             const int pIdx = findParentViewNearClick(clickMm);
             if (pIdx < 0) {
-                emit statusMessage(QStringLiteral("请在父视图上单击剖切线起点 A"));
+                postPrompt(QStringLiteral("请在父视图上单击剖切线起点 A"));
                 break;
             }
             const DraftingView& pv = sheet_->views[static_cast<std::size_t>(pIdx)];
@@ -2631,7 +2989,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                                      ? snapped->centerSheetMm
                                      : clickMm;
             pendingCutLinePtsSheetMm_.push_back(startPt);
-            emit statusMessage(QStringLiteral("全剖视图 A-A：第 2 步 — 在父视图另一侧单击剖切线终点（自动水平/垂直正交吸附）"));
+            postPrompt(QStringLiteral("全剖视图 A-A：第 2 步 — 在父视图另一侧单击剖切线终点（自动水平/垂直正交吸附）"));
             update();
             break;
         }
@@ -2650,20 +3008,15 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 }
             }
             pendingCutLinePtsSheetMm_.push_back(p1);
-            emit statusMessage(QStringLiteral("全剖视图 A-A：第 3 步 — 移动鼠标选择投影方向并在空白处单击放置剖视图"));
+            postPrompt(QStringLiteral("全剖视图 A-A：第 3 步 — 移动鼠标选择投影方向并在空白处单击放置剖视图"));
             update();
             break;
         }
 
         // Click 3: Compute exact 3D sectionPlane from cutting line on parent view & place SectionAA view
-        int parentIdx = 0;
-        for (int i = 0; i < static_cast<int>(sheet_->views.size()); ++i) {
-            if (sheet_->views[static_cast<std::size_t>(i)].viewId == pendingParentViewId_) {
-                parentIdx = i;
-                break;
-            }
-        }
-        const DraftingView parentCopy = sheet_->views[static_cast<std::size_t>(parentIdx)];
+        const DraftingView* parent = viewById(*sheet_, pendingParentViewId_);
+        if (!parent) { setInteractiveMode(mode_); break; }
+        const DraftingView& parentCopy = *parent;
 
         const std::vector<BrepBody> bodies = collectActiveModelBodies(partDoc_, assyDoc_);
         BoundingBox3D bbox;
@@ -2711,7 +3064,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             secVx = secVy.cross(secNorm).normalized();
         }
 
-        Vec2 placePos = clickMm;
+        Vec2 placePos = snapToGrid(clickMm);
         if (std::abs(u2D.y) < 0.08 && std::abs(placePos.x - parentCopy.sheetPositionMm.x) < 12.0) {
             placePos.x = parentCopy.sheetPositionMm.x;
         } else if (std::abs(u2D.x) < 0.08 && std::abs(placePos.y - parentCopy.sheetPositionMm.y) < 12.0) {
@@ -2744,7 +3097,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         secView.sectionLabel = secLabel;
         secView.parentViewId = parentCopy.viewId;
         secView.scale = parentCopy.scale;
-        secView.sheetPositionMm = placePos;
+        secView.sheetPositionMm = snapToGrid(placePos);
         secView.sectionCutLineSheetMm = {cutA, cutB};
         secView.sectionPlane.origin = secOrigin;
         secView.sectionPlane.xAxis = secVx;
@@ -2757,12 +3110,12 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             secView.hatchPitchMm = 2.2;
         }
 
-        if (projectView(secView,&parentCopy) != ErrorCode::Ok) { emit statusMessage(tr("无法计算剖视图")); break; }
+        if (projectView(secView,&parentCopy) != ErrorCode::Ok) { postPrompt(tr("无法计算剖视图")); break; }
         sheet_->views.push_back(std::move(secView));
         pendingCutLinePtsSheetMm_.clear();
         pendingParentViewId_ = kNullTag;
         emit sheetModified();
-        emit statusMessage(QStringLiteral("已生成精确剖视图 %1-%1（GB/T 4457.4 材料剖面线）")
+        postPrompt(QStringLiteral("已生成精确剖视图 %1-%1（GB/T 4457.4 材料剖面线）")
                                .arg(QString::fromUtf8(secLabel.c_str())));
         setInteractiveMode(DraftingInteractiveMode::SelectAndMoveView);
         break;
@@ -2773,18 +3126,18 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         const bool broken = mode_ == DraftingInteractiveMode::PlaceBrokenView;
         if (!broken && pendingCutLinePtsSheetMm_.empty()) {
             const int index = hitTestView(clickMm);
-            if (index < 0) { emit statusMessage(tr("请在父视图中选择剖切区域的中心")); break; }
+            if (index < 0) { postPrompt(tr("请在父视图中选择剖切区域的中心")); break; }
             pendingParentViewId_ = sheet_->views[index].viewId;
             pendingCutLinePtsSheetMm_.push_back(clickMm);
-            emit statusMessage(tr("单击图纸放置局部剖视图"));
+            postPrompt(tr("单击图纸放置局部剖视图"));
             break;
         }
         BoundingBox3D box;
         for (const auto& body : collectActiveModelBodies(partDoc_,assyDoc_)) box.expand(body.boundingBox());
-        if (!box.valid()) { emit statusMessage(tr("当前模型没有可投影的实体")); break; }
+        if (!box.valid()) { postPrompt(tr("当前模型没有可投影的实体")); break; }
         DraftingView view;
         view.viewId = nextAvailableViewId(*sheet_);
-        view.sheetPositionMm = clickMm;
+        view.sheetPositionMm = snapToGrid(clickMm);
         view.scale = pendingScale_;
         view.orientation = broken ? StandardViewOrientation::BrokenShaftView : StandardViewOrientation::BreakOutSection;
         view.name = orientationDisplayNameZh(view.orientation).toStdString();
@@ -2836,7 +3189,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             view.breakOutRadiusMm=first->value();
             view.breakOutDepthMm=second->value();
         }
-        if (projectView(view)!=ErrorCode::Ok) { emit statusMessage(tr("无法生成视图，请检查断裂范围与图上间隙")); break; }
+        if (projectView(view)!=ErrorCode::Ok) { postPrompt(tr("无法生成视图，请检查断裂范围与图上间隙")); break; }
         sheet_->views.push_back(std::move(view));
         setInteractiveMode(DraftingInteractiveMode::SelectAndMoveView);
         emit sheetModified();
@@ -2844,14 +3197,14 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     }
     case DraftingInteractiveMode::PlaceDetailView: {
         if (sheet_->views.empty()) {
-            emit statusMessage(QStringLiteral("请先创建父视图后再添加局部放大图"));
+            postPrompt(QStringLiteral("请先创建父视图后再添加局部放大图"));
             break;
         }
 
         if (pendingCutLinePtsSheetMm_.empty()) {
             const int pIdx = findParentViewNearClick(clickMm);
             if (pIdx < 0) {
-                emit statusMessage(QStringLiteral("请在父视图上单击拾取局部放大区域圆心"));
+                postPrompt(QStringLiteral("请在父视图上单击拾取局部放大区域圆心"));
                 break;
             }
             const DraftingView& pv = sheet_->views[static_cast<std::size_t>(pIdx)];
@@ -2860,19 +3213,14 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                                        ? snapped->centerSheetMm
                                        : clickMm;
             pendingCutLinePtsSheetMm_.push_back(capCenter);
-            emit statusMessage(QStringLiteral("局部放大视图 B：第 2 步 — 移动鼠标预览截取圆半径，单击确定并生成 2:1 局部放大图"));
+            postPrompt(QStringLiteral("局部放大视图 B：第 2 步 — 移动鼠标预览截取圆半径，单击确定并生成 2:1 局部放大图"));
             update();
             break;
         }
 
-        int parentIdx = 0;
-        for (int i = 0; i < static_cast<int>(sheet_->views.size()); ++i) {
-            if (sheet_->views[static_cast<std::size_t>(i)].viewId == pendingParentViewId_) {
-                parentIdx = i;
-                break;
-            }
-        }
-        const DraftingView parentCopy = sheet_->views[static_cast<std::size_t>(parentIdx)];
+        const DraftingView* parent = viewById(*sheet_, pendingParentViewId_);
+        if (!parent) { setInteractiveMode(mode_); break; }
+        const DraftingView& parentCopy = *parent;
         const Vec2 capCenterSheet = pendingCutLinePtsSheetMm_[0];
         const double d = (clickMm - capCenterSheet).length();
         const bool clickedFarToPlace = (d > 42.0 && hitTestView(clickMm) < 0);
@@ -2911,7 +3259,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         detView.scale = parentCopy.scale * 2.0;
         detView.detailCenterInParentMm = capCenterSheet - parentCopy.sheetPositionMm;
         detView.detailCaptureRadiusMm = capRadiusMm;
-        detView.sheetPositionMm = placePos;
+        detView.sheetPositionMm = snapToGrid(placePos);
 
         const double detScale = detView.scale;
         DraftingEngine::computeViewProjection(detView, {}, &parentCopy);
@@ -2919,7 +3267,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         pendingCutLinePtsSheetMm_.clear();
         pendingParentViewId_ = kNullTag;
         emit sheetModified();
-        emit statusMessage(QStringLiteral("已生成局部放大 %1 (%2)")
+        postPrompt(QStringLiteral("已生成局部放大 %1 (%2)")
                                .arg(QString::fromUtf8(detLabel.c_str()),
                                     QString::fromUtf8(formatScaleText(detScale).c_str())));
         setInteractiveMode(DraftingInteractiveMode::SelectAndMoveView);
@@ -2928,17 +3276,17 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
 
     case DraftingInteractiveMode::AddSymmetryCenterline: {
         if (!snapped.has_value() || snapped->isArcOrCircle) {
-            emit statusMessage(QStringLiteral("请点选视图中的直线轮廓边（橙色高亮线段）"));
+            postPrompt(QStringLiteral("请点选视图中的直线轮廓边（橙色高亮线段）"));
             break;
         }
         if (!firstDimAnchor_.has_value()) {
             firstDimAnchor_ = snapped;
-            emit statusMessage(QStringLiteral("已选第一条直线边：请点选同一视图中的第二条平行/对称直线边"));
+            postPrompt(QStringLiteral("已选第一条直线边：请点选同一视图中的第二条平行/对称直线边"));
             update();
         } else {
             if (snapped->viewId != firstDimAnchor_->viewId ||
                 (snapped->centerSheetMm - firstDimAnchor_->centerSheetMm).length() < 0.2) {
-                emit statusMessage(QStringLiteral("请点选同一视图中的另一条直线边（右键取消重选）"));
+                postPrompt(QStringLiteral("请点选同一视图中的另一条直线边（右键取消重选）"));
                 break;
             }
             for (const DraftingView& v : sheet_->views) {
@@ -2955,7 +3303,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             }
             firstDimAnchor_.reset();
             emit sheetModified();
-            emit statusMessage(QStringLiteral("已生成国标点画对称中心线（双端超出轮廓 3 mm）"));
+            postPrompt(QStringLiteral("已生成国标点画对称中心线（双端超出轮廓 3 mm）"));
             update();
         }
         break;
@@ -2963,7 +3311,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
 
     case DraftingInteractiveMode::AddBoltCircleCenterline: {
         if (!snapped.has_value() || !snapped->isArcOrCircle) {
-            emit statusMessage(QStringLiteral("请点选视图中的圆孔轮廓（橙色高亮圆）以提取孔心"));
+            postPrompt(QStringLiteral("请点选视图中的圆孔轮廓（橙色高亮圆）以提取孔心"));
             break;
         }
         const DraftingView* ownerView = nullptr;
@@ -2983,7 +3331,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         const Vec2 holeLocal = snapped->centerSheetMm - ownerView->sheetPositionMm;
         for (const Vec2& ex : pendingBoltHoleCentersLocalMm_) {
             if ((ex - holeLocal).length() < 0.2) {
-                emit statusMessage(QStringLiteral("该圆孔已选取，请点选分度圆上的其余圆孔"));
+                postPrompt(QStringLiteral("该圆孔已选取，请点选分度圆上的其余圆孔"));
                 return;
             }
         }
@@ -2994,9 +3342,9 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             pendingBoltHoleCentersLocalMm_.clear();
             pendingParentViewId_ = kNullTag;
             emit sheetModified();
-            emit statusMessage(QStringLiteral("已自动拟合孔阵分度圆中心线与径向十字线"));
+            postPrompt(QStringLiteral("已自动拟合孔阵分度圆中心线与径向十字线"));
         } else {
-            emit statusMessage(QStringLiteral("已拾取 %1 个圆孔：点满 3 孔自动生成（或按住 Shift 选更多孔后右键/双击完成）")
+            postPrompt(QStringLiteral("已拾取 %1 个圆孔：点满 3 孔自动生成（或按住 Shift 选更多孔后右键/双击完成）")
                                    .arg(pendingBoltHoleCentersLocalMm_.size()));
         }
         update();
@@ -3006,7 +3354,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     case DraftingInteractiveMode::AddDiameterDimension:
     case DraftingInteractiveMode::AddRadiusDimension: {
         if (!snapped.has_value() || !snapped->isArcOrCircle) {
-            emit statusMessage(QStringLiteral("请将鼠标移至投影圆或圆弧上（高亮橙色时）单击"));
+            postPrompt(QStringLiteral("请将鼠标移至投影圆或圆弧上（高亮橙色时）单击"));
             break;
         }
         const bool isDia = (mode_ == DraftingInteractiveMode::AddDiameterDimension);
@@ -3023,7 +3371,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
             break;
         }
-        sheet_->dimensions.push_back(std::move(dim));
+        placeDimension(dim);
         emit sheetModified();
         update();
         break;
@@ -3032,7 +3380,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
     case DraftingInteractiveMode::AddSmartDimension: {
         if (!firstDimAnchor_.has_value()) {
             if (!snapped.has_value()) {
-                emit statusMessage(QStringLiteral("未捕捉到视图几何边，请靠近投影轮廓线或圆单击"));
+                postPrompt(QStringLiteral("未捕捉到视图几何边，请靠近投影轮廓线或圆单击"));
                 break;
             }
             if (snapped->isArcOrCircle) {
@@ -3048,25 +3396,25 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
                     break;
                 }
-                sheet_->dimensions.push_back(std::move(dim));
+                placeDimension(dim);
                 emit sheetModified();
-                emit statusMessage(QStringLiteral("已添加直径尺寸标注 Φ%1（双击可配置 ISO 286 极限配合）")
+                postPrompt(QStringLiteral("已添加直径尺寸标注 Φ%1（双击可配置 ISO 286 极限配合）")
                                        .arg(QString::fromUtf8(formatDimNumber(snapped->trueModelLengthOrDia).c_str())));
                 update();
                 break;
             }
             firstDimAnchor_ = snapped;
-            emit statusMessage(QStringLiteral("已选中第一条边：单击放置尺寸（Shift+单击 或 右键放置打开 ISO 286 极限配合编辑器）"));
+            postPrompt(QStringLiteral("已选中第一条边：单击放置尺寸（Shift+单击 或 右键放置打开 ISO 286 极限配合编辑器）"));
             update();
         } else {
             const SnapLineHit a1 = *firstDimAnchor_;
             firstDimAnchor_.reset();
             DraftingDimension2D dim = buildLinearDimFromAnchor(a1, snapped);
             if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
-                update();
+                postPrompt(initialToolPrompt());
                 break;
             }
-            sheet_->dimensions.push_back(std::move(dim));
+            placeDimension(dim);
             emit sheetModified();
             update();
         }
@@ -3080,7 +3428,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         const int index=hitTestView(clickMm);
         const SafeTag id = snapped ? snapped->viewId : index>=0 ? sheet_->views[index].viewId : kNullTag;
         const auto it=std::find_if(sheet_->views.begin(),sheet_->views.end(),[&](const auto& v){return v.viewId==id;});
-        if (it==sheet_->views.end()) { emit statusMessage(tr("请选择视图中的几何元素")); break; }
+        if (it==sheet_->views.end()) { postPrompt(tr("请选择视图中的几何元素")); break; }
         DraftingDimension2D dim;
         dim.id=nextAvailableDimId(*sheet_);
         dim.ownerViewId=id;
@@ -3094,7 +3442,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             }
             if (!ordinateOriginSheetMm_ || pendingParentViewId_!=id) {
                 ordinateOriginSheetMm_=point; pendingParentViewId_=id;
-                emit statusMessage(tr("已设置原点。单击标注 X，Shift+单击标注 Y"));
+                postPrompt(tr("已设置原点。单击标注 X，Shift+单击标注 Y"));
                 break;
             }
             dim.kind=shiftHeld ? Dimension2DKind::OrdinateY : Dimension2DKind::OrdinateX;
@@ -3105,7 +3453,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             dim.prefix=shiftHeld ? "Y " : "X ";
             dim.textSheetMm=point+(shiftHeld ? Vec2{11,3} : Vec2{3,11});
         } else if (mode_==DraftingInteractiveMode::AddHoleThreadCallout) {
-            if (!snapped || !snapped->isArcOrCircle) { emit statusMessage(tr("请选择投影孔的圆边")); break; }
+            if (!snapped || !snapped->isArcOrCircle) { postPrompt(tr("请选择投影孔的圆边")); break; }
             dim.kind=Dimension2DKind::HoleThreadCallout;
             dim.p1SheetMm=snapped->p1SheetMm; dim.p2SheetMm=snapped->centerSheetMm;
             dim.modelValue=snapped->trueModelLengthOrDia;
@@ -3129,21 +3477,21 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             }
             dim.textSheetMm=dim.p1SheetMm+Vec2{12,9};
         } else {
-            if (!snapped || !snapped->straightEdge) { emit statusMessage(tr("请选择投影直边")); break; }
+            if (!snapped || !snapped->straightEdge) { postPrompt(tr("请选择投影直边")); break; }
             const Vec2 edge=snapped->p2SheetMm-snapped->p1SheetMm;
             if (mode_==DraftingInteractiveMode::AddChamferDimension) {
                 if (std::abs(std::abs(edge.x)-std::abs(edge.y))>edge.length()*1e-5) {
-                    emit statusMessage(tr("C 倒角尺寸需要 45° 倒角边")); break;
+                    postPrompt(tr("C 倒角尺寸需要 45° 倒角边")); break;
                 }
                 dim.kind=Dimension2DKind::ChamferC;
                 dim.modelValue=snapped->trueModelLengthOrDia/std::sqrt(2.0);
                 dim.p1SheetMm=snapped->centerSheetMm; dim.p2SheetMm=snapped->p2SheetMm;
                 dim.textSheetMm=dim.p1SheetMm+Vec2{10,8}; dim.prefix="C";
             } else {
-                if (!firstDimAnchor_) { firstDimAnchor_=snapped; emit statusMessage(tr("请选择同一视图中的第二条直边")); break; }
+                if (!firstDimAnchor_) { firstDimAnchor_=snapped; postPrompt(tr("请选择同一视图中的第二条直边")); break; }
                 const auto& first=*firstDimAnchor_;
                 const Vec2 u=(first.p2SheetMm-first.p1SheetMm).normalized(), v=edge.normalized();
-                if (first.viewId!=id || std::abs(u.cross(v))<1e-8) { emit statusMessage(tr("两条边必须位于同一视图且不平行")); break; }
+                if (first.viewId!=id || std::abs(u.cross(v))<1e-8) { postPrompt(tr("两条边必须位于同一视图且不平行")); break; }
                 const Vec2 vertex=first.p1SheetMm+u*((snapped->p1SheetMm-first.p1SheetMm).cross(v)/u.cross(v));
                 auto ray=[&](const SnapLineHit& hit) {
                     Vec2 d=hit.pickedSheetMm-vertex;
@@ -3159,7 +3507,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 firstDimAnchor_.reset();
             }
         }
-        sheet_->dimensions.push_back(std::move(dim));
+        placeDimension(dim);
         emit sheetModified();
         update();
         break;
@@ -3180,7 +3528,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             if (vIdx >= 0) {
                 sym.ownerViewId = sheet_->views[static_cast<std::size_t>(vIdx)].viewId;
             }
-            sym.attachSheetMm = clickMm;
+            sym.attachSheetMm = snapToGrid(clickMm);
         }
         sym.elbowSheetMm = sym.attachSheetMm + Vec2{14.0, 12.0};
 
@@ -3247,6 +3595,8 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             sym.elbowSheetMm = sym.attachSheetMm + Vec2{16.0, 14.0};
         }
 
+        if (sym.kind != DraftingSymbolKind::SurfaceRoughness)
+            sym.elbowSheetMm = snapToGrid(sym.elbowSheetMm);
         sheet_->symbols.push_back(std::move(sym));
         emit sheetModified();
         update();
@@ -3256,21 +3606,21 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
 }
 
 void DraftingCanvas::mouseMoveEvent(QMouseEvent* event) {
-    const Vec2 previousPaper = currentCursorPaperMm_;
     const QPoint curPt = event->position().toPoint();
-    const QPoint deltaPx = curPt - lastMousePos_;
+    const QPoint deltaPx = curPt - lastMousePos_.value_or(curPt);
     lastMousePos_ = curPt;
     currentCursorPaperMm_ = widgetToPaperMm(event->position());
 
     if (sheet_ && (draggingDim_ || draggingSym_)) {
-        const Vec2 step = currentCursorPaperMm_ - previousPaper;
+        const Vec2 target = snapToGrid(currentCursorPaperMm_ + dragOffsetMm_);
         if (draggingDim_ && selectedDimensionIndex_ >= 0 && selectedDimensionIndex_ < int(sheet_->dimensions.size())) {
             auto& dim = sheet_->dimensions[selectedDimensionIndex_];
-            dim.textSheetMm = dim.textSheetMm + step;
+            dim.textSheetMm = target;
         }
         if (draggingSym_ && selectedSymbolIndex_ >= 0 && selectedSymbolIndex_ < int(sheet_->symbols.size())) {
             auto& sym = sheet_->symbols[selectedSymbolIndex_];
-            sym.elbowSheetMm = sym.elbowSheetMm + step;
+            const Vec2 step = target - sym.elbowSheetMm;
+            sym.elbowSheetMm = target;
             if (event->modifiers() & Qt::ShiftModifier) sym.attachSheetMm = sym.attachSheetMm + step;
         }
         emit sheetModified();
@@ -3279,6 +3629,7 @@ void DraftingCanvas::mouseMoveEvent(QMouseEvent* event) {
     }
     if (panningPaper_) {
         paperOriginPx_ += QPointF(deltaPx.x(), deltaPx.y());
+        currentCursorPaperMm_ = widgetToPaperMm(event->position());
         update();
         return;
     }
@@ -3287,18 +3638,19 @@ void DraftingCanvas::mouseMoveEvent(QMouseEvent* event) {
         draggingViewIndex_ < static_cast<int>(sheet_->views.size())) {
         DraftingView& movedView = sheet_->views[static_cast<std::size_t>(draggingViewIndex_)];
         const Vec2 oldPos = movedView.sheetPositionMm;
-        Vec2 targetPos = currentCursorPaperMm_ + dragViewOffsetMm_;
+        const Vec2 rawTarget = currentCursorPaperMm_ + dragOffsetMm_;
+        Vec2 targetPos = snapToGrid(rawTarget);
 
         // Orthogonal locking when dragging a projected child view relative to its parent Base View
-        const bool align = movedView.lockOrthographicAlignment && !(event->modifiers() & Qt::ShiftModifier);
-        if (align && movedView.parentViewId != kNullTag) {
+        const bool bypass = event->modifiers().testFlag(Qt::ShiftModifier);
+        const bool align = orthoAlignLock_ && movedView.lockOrthographicAlignment && !bypass;
+        if (!bypass && movedView.parentViewId != kNullTag) {
             for (const DraftingView& pv : sheet_->views) {
                 if (pv.viewId == movedView.parentViewId) {
-                    if (movedView.orientation == StandardViewOrientation::Top ||
-                        movedView.orientation == StandardViewOrientation::Bottom) {
+                    const auto axis = projectionAxis(pv, movedView);
+                    if (axis == ProjectionAxis::Vertical && (align || std::abs(rawTarget.x - pv.sheetPositionMm.x) <= 1.5)) {
                         targetPos.x = pv.sheetPositionMm.x;
-                    } else if (movedView.orientation == StandardViewOrientation::Left ||
-                               movedView.orientation == StandardViewOrientation::Right) {
+                    } else if (axis == ProjectionAxis::Horizontal && (align || std::abs(rawTarget.y - pv.sheetPositionMm.y) <= 1.5)) {
                         targetPos.y = pv.sheetPositionMm.y;
                     }
                     break;
@@ -3320,11 +3672,10 @@ void DraftingCanvas::mouseMoveEvent(QMouseEvent* event) {
                 }
                 if (!align || !child.lockOrthographicAlignment) continue;
                 const Vec2 childOld = child.sheetPositionMm;
-                if (child.orientation == StandardViewOrientation::Top ||
-                    child.orientation == StandardViewOrientation::Bottom) {
+                const auto axis = projectionAxis(movedView, child);
+                if (axis == ProjectionAxis::Vertical) {
                     child.sheetPositionMm.x += stepDelta.x;
-                } else if (child.orientation == StandardViewOrientation::Left ||
-                           child.orientation == StandardViewOrientation::Right) {
+                } else if (axis == ProjectionAxis::Horizontal) {
                     child.sheetPositionMm.y += stepDelta.y;
                 }
                 translateViewOwnedAnnotations(*sheet_, child.viewId, child.sheetPositionMm - childOld);
@@ -3341,6 +3692,7 @@ void DraftingCanvas::mouseMoveEvent(QMouseEvent* event) {
         hoverGeometry_ = snapViewGeometry(currentCursorPaperMm_, snapTolMm);
     } else {
         hoverGeometry_.reset();
+        updateViewHover(hitTestView(currentCursorPaperMm_));
     }
     update();
 }
@@ -3355,8 +3707,9 @@ void DraftingCanvas::mouseReleaseEvent(QMouseEvent* event) {
         draggingDim_ = draggingSym_ = false;
         draggingViewIndex_ = -1;
         setCursor(Qt::ArrowCursor);
-        update();
     }
+    positionActionBar();
+    update();
 }
 
 void DraftingCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
@@ -3370,7 +3723,7 @@ void DraftingCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
         pendingBoltHoleCentersLocalMm_.clear();
         pendingParentViewId_ = kNullTag;
         emit sheetModified();
-        emit statusMessage(QStringLiteral("已生成孔阵分度圆中心线与径向十字线"));
+        postPrompt(QStringLiteral("已生成孔阵分度圆中心线与径向十字线"));
         update();
         return;
     }
@@ -3384,7 +3737,10 @@ void DraftingCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
         return;
     }
     selectAt(clickMm);
-    editSelectedAnnotation();
+    if (selectedViewIndex_ >= 0 && mode_ == DraftingInteractiveMode::SelectAndMoveView)
+        showSelectionMenu(clickMm, event->globalPosition().toPoint());
+    else
+        editSelectedAnnotation();
 }
 
 void DraftingCanvas::openTitleBlockEditorDialog() {
@@ -3440,31 +3796,199 @@ void DraftingCanvas::openTitleBlockEditorDialog() {
             sheet_->titleBlock.technicalRequirements.push_back(line.trimmed().toUtf8().toStdString());
         }
         emit sheetModified();
-        emit statusMessage(QStringLiteral("已更新工程图标题栏与技术要求"));
+        postPrompt(QStringLiteral("已更新工程图标题栏与技术要求"));
         update();
     }
 }
 
 void DraftingCanvas::wheelEvent(QWheelEvent* event) {
-    const double angleY = static_cast<double>(event->angleDelta().y());
-    if (std::abs(angleY) < 1e-3) {
+    const int delta = event->angleDelta().y() ? event->angleDelta().y() : event->pixelDelta().y();
+    if (delta != 0) {
+        wheelIdleTimer_->start(ds::motion::popupMs);
+        lastMousePos_ = event->position().toPoint();
+        zoomBy(std::pow(1.0014, delta), event->position());
+    }
+    if (event->phase() == Qt::ScrollEnd) {
+        wheelIdleTimer_->stop();
+        positionActionBar();
+    }
+    event->accept();
+}
+
+void DraftingCanvas::zoomToActualSize() {
+    zoomBy(kActualSizePxPerMm / pxPerMm_, rect().center());
+}
+
+void DraftingCanvas::zoomBy(double factor, const QPointF& anchorWidgetPx) {
+    if (!std::isfinite(factor) || factor <= 0.0) return;
+    const double scale = std::clamp(pxPerMm_ * factor, 0.1 * kActualSizePxPerMm, 8.0 * kActualSizePxPerMm);
+    paperOriginPx_ = anchorWidgetPx + (paperOriginPx_ - anchorWidgetPx) * (scale / pxPerMm_);
+    pxPerMm_ = scale;
+    updateViewHover(-1);
+    hoverGeometry_.reset();
+    refreshNavigation();
+    update();
+}
+
+int DraftingCanvas::zoomPercent() const {
+    return qRound(pxPerMm_ / kActualSizePxPerMm * 100.0);
+}
+
+void DraftingCanvas::setOrthoAlignLock(bool on) {
+    orthoAlignLock_ = on;
+    refreshNavigation();
+    update();
+}
+
+bool DraftingCanvas::orthoAlignLock() const noexcept {
+    return orthoAlignLock_;
+}
+
+void DraftingCanvas::setGridSnap(bool on) {
+    gridSnap_ = on;
+    refreshNavigation();
+    update();
+}
+
+bool DraftingCanvas::gridSnap() const noexcept {
+    return gridSnap_;
+}
+
+QString DraftingCanvas::currentPrompt() const {
+    return lastPrompt_;
+}
+
+void DraftingCanvas::postPrompt(const QString& msg) {
+    lastPrompt_ = mode_ == DraftingInteractiveMode::SelectAndMoveView ? QString() : msg;
+    update();
+    emit statusMessage(msg);
+}
+
+void DraftingCanvas::exitTool() {
+    const auto previous = mode_;
+    mode_ = DraftingInteractiveMode::SelectAndMoveView;
+    resetInteraction();
+    if (previous != mode_) postPrompt(QStringLiteral("已退出 %1").arg(toolName(previous)));
+    else update();
+}
+
+bool DraftingCanvas::event(QEvent* event) {
+    if (event->type() == QEvent::ShortcutOverride && canvasShortcut(*static_cast<QKeyEvent*>(event))) {
+        event->accept();
+        return true;
+    }
+    return QWidget::event(event);
+}
+
+bool DraftingCanvas::eventFilter(QObject* watched, QEvent* event) {
+    if ((watched == navPanel_ || watched == actionBar_) && event->type() == QEvent::Enter) {
+        updateViewHover(-1);
+        hoverGeometry_.reset();
+        update();
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+Vec2 DraftingCanvas::snapToGrid(Vec2 point) const {
+    if (!gridSnap_) return point;
+    return {5 * std::round(point.x / 5), 5 * std::round(point.y / 5)};
+}
+
+QRectF DraftingCanvas::viewRectPx(const DraftingView& view) const {
+    const QRectF mm = viewBoundsMm(view, 5);
+    return QRectF(paperMmToWidget({mm.left(), mm.bottom()}), paperMmToWidget({mm.right(), mm.top()}));
+}
+
+void DraftingCanvas::updateViewHover(int index) {
+    if (hoveredViewIndex_ == index) return;
+    hoveredViewIndex_ = index;
+    showHoverHint_ = false;
+    if (index < 0) return;
+    QSettings settings(QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"));
+    const QString key = QStringLiteral("drafting/hoverHintCount");
+    const int count = settings.value(key, 0).toInt();
+    if (count < 3) {
+        showHoverHint_ = true;
+        settings.setValue(key, count + 1);
+    }
+}
+
+void DraftingCanvas::refreshNavigation() {
+    if (lastMousePos_) currentCursorPaperMm_ = widgetToPaperMm(*lastMousePos_);
+    navPanel_->sync(*this);
+    navPanel_->move(width() - navPanel_->width() - ds::space::lg, height() - navPanel_->height() - ds::space::lg);
+    positionActionBar();
+}
+
+void DraftingCanvas::positionActionBar() {
+    if (!sheet_ || mode_ != DraftingInteractiveMode::SelectAndMoveView || panningPaper_ ||
+        draggingViewIndex_ >= 0 || draggingDim_ || draggingSym_ || wheelIdleTimer_->isActive()) {
+        actionBar_->hide();
         return;
     }
+    const bool view = selectedViewIndex_ >= 0 && selectedViewIndex_ < int(sheet_->views.size());
+    QRectF box;
+    if (view) {
+        box = viewRectPx(sheet_->views[selectedViewIndex_]);
+    } else {
+        Vec2 anchor;
+        if (selectedDimensionIndex_ >= 0 && selectedDimensionIndex_ < int(sheet_->dimensions.size()))
+            anchor = sheet_->dimensions[selectedDimensionIndex_].textSheetMm;
+        else if (selectedSymbolIndex_ >= 0 && selectedSymbolIndex_ < int(sheet_->symbols.size()))
+            anchor = sheet_->symbols[selectedSymbolIndex_].elbowSheetMm;
+        else {
+            actionBar_->hide();
+            return;
+        }
+        box = QRectF(paperMmToWidget(anchor), QSizeF(0, 0)).adjusted(-8 * pxPerMm_, -5 * pxPerMm_, 8 * pxPerMm_, 5 * pxPerMm_);
+    }
+    if (!box.intersects(rect())) {
+        actionBar_->hide();
+        return;
+    }
+    actionBar_->setItem(view, !view || sheet_->views.size() > 1);
+    const int w = actionBar_->width(), h = actionBar_->height(), gap = ds::space::xs;
+    int y = qFloor(box.top()) - h - gap;
+    if (y < gap) y = qCeil(box.bottom()) + gap;
+    const int x = std::clamp(qRound(box.center().x() - w / 2.0), gap, std::max(gap, width() - w - gap));
+    actionBar_->move(x, std::clamp(y, gap, std::max(gap, navPanel_->y() - h - gap)));
+    actionBar_->show();
+}
 
-    const QPointF cursorPx = event->position();
-    const Vec2 anchorPaperMm = widgetToPaperMm(cursorPx);
+void DraftingCanvas::drawStepCue(QPainter& painter) {
+    if (mode_ == DraftingInteractiveMode::SelectAndMoveView || lastPrompt_.isEmpty()) return;
+    const auto pal = ds::palette(themeMode_);
+    const QString text = QStringLiteral("%1 · %2").arg(toolName(mode_), lastPrompt_);
+    const QString key = QStringLiteral("Esc"), exit = QStringLiteral("退出");
+    const QFont keyFont = ds::uiFont(ds::type::caption, QFont::DemiBold);
+    const QFontMetricsF keys(keyFont);
+    const QFontMetricsF pill(ds::uiFont(ds::type::caption + 0.5, QFont::DemiBold));
+    const qreal exitWidth = keys.horizontalAdvance(key) + 10 + keys.horizontalAdvance(exit) + 3 * ds::space::xs;
+    const qreal maxWidth = width() - exitWidth - 2 * ds::space::lg - ds::space::xs;
+    const qreal pillWidth = pill.horizontalAdvance(pill.elidedText(text, Qt::ElideRight, maxWidth - 36)) + 36;
+    const qreal x = (width() - pillWidth - ds::space::xs - exitWidth) / 2;
+    const QRectF cue = ds::drawHudPill(painter, QPointF(x, ds::space::lg), Qt::AlignLeft | Qt::AlignTop,
+                                       text, pal, ds::Tone::Accent, maxWidth);
+    cueExitRect_ = QRectF(cue.right() + ds::space::xs, cue.top(), exitWidth, cue.height());
+    ds::drawHudPanel(painter, cueExitRect_, pal);
+    const QPointF keyPos = cueExitRect_.topLeft() + QPointF(ds::space::xs, (cue.height() - ds::size::keycapH) / 2);
+    const qreal keyWidth = ds::drawKeycap(painter, keyPos, key, pal);
+    painter.setFont(keyFont);
+    painter.setPen(pal.hudText);
+    painter.drawText(cueExitRect_.adjusted(keyWidth + 2 * ds::space::xs, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, exit);
+}
 
-    const double zoomFactor = std::pow(1.0014, angleY);
-    pxPerMm_ = std::clamp(pxPerMm_ * zoomFactor, 0.25, 65.0);
+void DraftingCanvas::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    refreshNavigation();
+}
 
-    const double H = sheet_ ? sheet_->paperDimensionsMm().y : 297.0;
-    paperOriginPx_ = QPointF(
-        cursorPx.x() - anchorPaperMm.x * pxPerMm_,
-        cursorPx.y() - (H - anchorPaperMm.y) * pxPerMm_);
-
-    currentCursorPaperMm_ = widgetToPaperMm(cursorPx);
-    event->accept();
+void DraftingCanvas::leaveEvent(QEvent* event) {
+    updateViewHover(-1);
+    hoverGeometry_.reset();
+    if (!panningPaper_ && draggingViewIndex_ < 0 && !draggingDim_ && !draggingSym_) lastMousePos_.reset();
     update();
+    QWidget::leaveEvent(event);
 }
 
 } // namespace ugnx::ui

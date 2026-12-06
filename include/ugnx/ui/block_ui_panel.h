@@ -3,11 +3,14 @@
 #include "ugnx/core/expression.h"
 #include "ugnx/core/types.h"
 #include "ugnx/kernel/brep_body.h"
+#include "ugnx/ui/ui_widgets.h"
 #include <QComboBox>
 #include <QCheckBox>
 #include <QFrame>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
+#include <QPair>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -51,7 +54,12 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
 
 private:
+    friend class BlockUiDialogPanel;
     void updateVisuals();
+    ThemeMode mode_ = ThemeMode::HorizonLight;
+    bool optional_ = false;
+    QLabel* glyph_ = nullptr;
+    QFrame* stripe_ = nullptr;
     QString slotKey_;
     QString promptLabel_;
     SubshapeKind expectedKind_;
@@ -59,7 +67,7 @@ private:
     bool active_ = false;
     int slotColorIndex_ = 0;
     std::vector<TopoRef> refs_;
-    QLabel* titleLbl_ = nullptr;
+    ElidedLabel* titleLbl_ = nullptr;
     QLabel* countBadge_ = nullptr;
     QPushButton* clearBtn_ = nullptr;
 };
@@ -134,18 +142,50 @@ public:
 
     void setStatusBanner(const QString& message, bool isError = false);
 
+    // ---- V4.1 UX contract (implemented by WP1) ----
+    void setExpressionContext(const ExpressionTable* exprs);
+    QLineEdit* addTextField(QVBoxLayout* group, const QString& key, const QString& label,
+                            const QString& defaultText, const QString& placeholder = {});
+    DataTableBox* addDataTable(QVBoxLayout* group, const QString& key, const QStringList& headers,
+                               const QList<QStringList>& rows, const QList<Qt::Alignment>& alignments = {},
+                               const QString& footnote = {});
+    void setDataTableRows(const QString& key, const QList<QStringList>& rows);
+    QList<QPushButton*> addActionChips(QVBoxLayout* group,
+                                       const QList<QPair<QString, std::function<void()>>>& chips,
+                                       int columns = 2);
+    void setCollectorOptional(const QString& key, bool optional);
+    [[nodiscard]] StepCueState currentStepCue() const;
+    bool advanceOrConfirm();               // MB2/Enter semantics: true = advanced to next slot, false = emitted okRequested
+    void setThemeMode(ThemeMode mode);
+
 signals:
     void parametersChanged(); // Fires live for SIMPL 3D translucent preview + 3D Manipulator sync!
     void collectorSlotsUpdated(const std::vector<TopoRef>& slot1OrangeRefs, const std::vector<TopoRef>& slot2CyanRefs);
     void okRequested();
     void applyRequested();
     void cancelRequested();
+    void stepCueChanged(const StepCueState& cue);
 
 private:
+    void keyPressEvent(QKeyEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    bool handleEnter(QKeyEvent* event);
+    void refreshCue();
+    void refreshHeaderIcon();
+    void updateVisibleCollector();
+    QLineEdit* addField(QVBoxLayout* group, const QString& key, const QString& label,
+                        const QString& initial, const QString& unit, bool textOnly);
+    ThemeMode mode_ = ThemeMode::HorizonLight;
+    const ExpressionTable* exprs_ = nullptr;
+    QString hint_;
+    StepCueBanner* stepBanner_ = nullptr;
+    QLabel* headerIcon_ = nullptr;
+    QLabel* editBadge_ = nullptr;
+    std::map<QString, DataTableBox*> tables_;
     void emitDualSlotState();
     QString activeCommandId_;
     SafeTag editingFeatureTag_ = kNullTag;
-    QLabel* headerTitle_ = nullptr;
+    ElidedLabel* headerTitle_ = nullptr;
     QLabel* statusBanner_ = nullptr;
     QVBoxLayout* groupsContainerLayout_ = nullptr;
     SelectionCollectorWidget* activeCollector_ = nullptr;

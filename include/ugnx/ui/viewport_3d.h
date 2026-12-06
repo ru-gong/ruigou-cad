@@ -7,12 +7,17 @@
 #include "ugnx/kernel/curve_surface_ops.h"
 #include "ugnx/sketch/sketch_solver.h"
 #include "ugnx/ui/horizon_theme.h"
+#include "ugnx/ui/ui_design_tokens.h"
+#include <QKeyEvent>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QOpenGLFunctions_3_3_Core>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLWidget>
 #include <QPoint>
+#include <QString>
 #include <QTimer>
+#include <QWheelEvent>
 #include <map>
 #include <memory>
 #include <optional>
@@ -100,6 +105,10 @@ struct ManipulatorHandle3D {
     QString parameterKey; // Syncs directly with BlockUiDialogPanel field!
     QString unitSuffix = "mm";
 };
+
+class HeadsUpViewToolbar;
+class SelectionChip;
+class InContextBanner;
 
 class Viewport3D : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
     Q_OBJECT
@@ -213,6 +222,21 @@ public:
     [[nodiscard]] const std::vector<std::pair<SafeTag, int>>& selectedSketchRegions() const noexcept { return selectedSketchRegions_; }
     void clearSelectedSketchRegions();
 
+    // ---- V4.1 HUD contract (implemented by WP2) ----
+    void setHudToolbarVisible(bool visible);
+    [[nodiscard]] bool isHudToolbarVisible() const noexcept;
+    void setCursorPrompt(const QString& prompt);          // dialog step cue mirrored near cursor; "" hides
+    void setCursorBadgeEnabled(bool enabled) noexcept;
+    [[nodiscard]] QString selectionSummaryText() const;   // "2 个面 · 1 条边"; "" when nothing selected
+    [[nodiscard]] QString hoverSummaryText() const;       // "圆柱面 Ø47.00 mm · 拉伸(2)"; "" when no hover
+    void setDatumDisplayVisible(bool visible);
+    [[nodiscard]] bool isDatumDisplayVisible() const noexcept;
+    void setSketchDisplayVisible(bool visible);
+    [[nodiscard]] bool isSketchDisplayVisible() const noexcept;
+    void rollView90(bool clockwise);
+    [[nodiscard]] static Vec3 viewCubeRegionDirection(const QString& face, double u, double v);
+    [[nodiscard]] static bool viewCubeLabelVisible(double facing) noexcept { return facing >= 0.30; }
+
 signals:
     void nurbsPoleMoved(int uIndex, int vIndex, const Vec3& newWorldPos, const NurbsControlGrid& updatedGrid);
     void middleButtonClicked();
@@ -232,8 +256,15 @@ signals:
     void assemblyComponentDoubleClicked(SafeTag instanceTag);
     void cursorWorldCoordinatesChanged(const Vec3& pos);
     void statusPromptRequested(const QString& prompt);
+    void selectionClearRequested();   // user clicked ✕ on the selection chip
+    void escapeIdle();                // Esc with no viewport-transient operation to cancel
 
 protected:
+    bool event(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void enterEvent(QEnterEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void initializeGL() override;
     void resizeGL(int w, int h) override;
     void paintGL() override;
@@ -246,6 +277,16 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    friend class UX_WP2;
+    void repositionHud();
+    void syncSelectionChip();
+    void syncContextBanner();
+    void clearHover();
+    void resetCursorBadge();
+    void armCursorBadge();
+    void updateModelHover(const QPoint& pos);
+    bool canShowCursorBadge() const;
+    void drawCursorBadge(QPainter& painter, const QRectF& snapLabel);
     Ray3D screenToWorldRay(const QPoint& logicalPos) const;
     QPointF worldToScreen(const Vec3& worldPt, bool* inFrontOut = nullptr) const;
     Vec2 screenToSketchUV(const QPoint& logicalPos) const;
@@ -272,6 +313,7 @@ private:
     QColor regionColor(RegionKey region) const;
     std::optional<SketchDimension> smartLineDimension(const QPoint& cursor) const;
     int sketchDimensionAt(const QPoint& pos) const;
+    bool updateCubeHover(const QPoint& pos);
     bool handleViewCubeClick(const QPoint& pos);
     bool hitTestManipulator(const QPoint& pos) const;
     enum class TriadTarget { Assembly, Part, Wcs };
@@ -295,6 +337,7 @@ private:
     AssemblyDocument* contextAssyDoc_ = nullptr;
     SafeTag contextWorkCompTag_ = kNullTag;
     ThemeMode themeMode_ = ThemeMode::HorizonLight;
+    ds::UiPalette hudPalette_ = ds::palette(themeMode_);
     RenderStyleMode renderStyle_ = RenderStyleMode::ShadedWithEdges;
     SelectionFilterKind selectionFilter_ = SelectionFilterKind::NoFilter;
     EdgeChainIntent edgeChainIntent_ = EdgeChainIntent::SingleEdge;
@@ -314,6 +357,7 @@ private:
 
     // Mouse interaction & Rubber-band Box Selection state
     QPoint lastMousePos_;
+    Qt::MouseButtons cancelledButtons_;
     QPoint pressMousePos_;
     bool orbiting_ = false;
     bool panning_ = false;
@@ -412,6 +456,21 @@ private:
     bool glReady_ = false;
     QSize captureSize_;
     bool transparentCapture_ = false;
+
+    bool hudToolbarVisible_ = true;
+    bool cursorBadgeEnabled_ = true;
+    bool datumDisplayVisible_ = true;
+    bool sketchDisplayVisible_ = true;
+    QString cursorPrompt_;
+    QString cursorHoverSummary_;
+    HeadsUpViewToolbar* hudToolbar_ = nullptr;
+    SelectionChip* selectionChip_ = nullptr;
+    InContextBanner* contextBanner_ = nullptr;
+    QTimer cursorBadgeTimer_;
+    bool cursorBadgeReady_ = false;
+    bool capturingImage_ = false;
+    std::optional<QPoint> cubeHoverPos_;
+    std::map<int, QRectF> sketchDimensionRects_;
 };
 
 } // namespace ugnx::ui

@@ -4,8 +4,19 @@
 #include "ugnx/drafting/drawing_sheet.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/ui/horizon_theme.h"
+#include <QEvent>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPointF>
+#include <QResizeEvent>
+#include <QString>
+#include <QWheelEvent>
 #include <QWidget>
 #include <optional>
+
+class QTimer;
 
 namespace ugnx::ui {
 
@@ -55,6 +66,14 @@ public:
     bool deleteSelectedAnnotationOrView();
     void renderSheetToPainter(QPainter& painter, const QRectF& targetPaperRectPx, bool forExport = false) const;
 
+    // ---- V4.1 drafting contract (implemented by WP3) ----
+    void zoomToActualSize();                                   // 100% = 3.78 px/mm (96 dpi), keep cursor/center anchored
+    void zoomBy(double factor, const QPointF& anchorWidgetPx); // clamp 10% .. 800%
+    [[nodiscard]] int zoomPercent() const;                     // round(pxPerMm_/3.78*100)
+    void setOrthoAlignLock(bool on);  [[nodiscard]] bool orthoAlignLock() const noexcept;
+    void setGridSnap(bool on);        [[nodiscard]] bool gridSnap() const noexcept;
+    [[nodiscard]] QString currentPrompt() const;               // last step prompt shown in the top cue pill
+
 signals:
     void sheetModified();
     void statusMessage(const QString& msg);
@@ -67,8 +86,24 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void leaveEvent(QEvent* event) override;
 
 private:
+    class DraftingNavPanel;
+    class DraftingActionBar;
+    bool event(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void resetInteraction();
+    QString initialToolPrompt() const;
+    void refreshNavigation();
+    void positionActionBar();
+    void updateViewHover(int index);
+    void drawStepCue(QPainter& painter);
+    void exitTool();
+    Vec2 snapToGrid(Vec2 point) const;
+    QRectF viewRectPx(const DraftingView& view) const;
+    void postPrompt(const QString& msg);                       // stores lastPrompt_ + emit statusMessage(msg)
     Vec2 widgetToPaperMm(const QPointF& widgetPt) const;
     QPointF paperMmToWidget(const Vec2& paperMm) const;
     int hitTestView(const Vec2& paperMm) const;
@@ -100,9 +135,18 @@ private:
     double pendingScale_ = 1.0;
 
     // Paper viewport pan & zoom (px per paper mm)
+    bool orthoAlignLock_ = true;
+    bool gridSnap_ = false;
+    QString lastPrompt_;
+    DraftingNavPanel* navPanel_ = nullptr;
+    DraftingActionBar* actionBar_ = nullptr;
+    QTimer* wheelIdleTimer_ = nullptr;
+    QRectF cueExitRect_;
+    int hoveredViewIndex_ = -1;
+    bool showHoverHint_ = false;
     double pxPerMm_ = 2.6;
     QPointF paperOriginPx_{60.0, 40.0};
-    QPoint lastMousePos_;
+    std::optional<QPoint> lastMousePos_;
     bool panningPaper_ = false;
     int draggingViewIndex_ = -1;
     int selectedDimensionIndex_ = -1;
@@ -111,7 +155,7 @@ private:
     bool draggingDim_ = false;
     bool draggingSym_ = false;
     std::optional<Vec2> ordinateOriginSheetMm_;
-    Vec2 dragViewOffsetMm_{0.0, 0.0};
+    Vec2 dragOffsetMm_{0.0, 0.0};
     Vec2 currentCursorPaperMm_{150.0, 140.0};
     std::optional<SnapLineHit> hoverGeometry_;
     std::optional<SnapLineHit> firstDimAnchor_;

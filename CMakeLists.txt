@@ -81,11 +81,20 @@ add_library(ugnx_ui STATIC
     include/ugnx/ui/viewport_3d.h
     include/ugnx/ui/drafting_canvas.h
     include/ugnx/ui/main_window.h
+    include/ugnx/ui/ui_design_tokens.h
+    include/ugnx/ui/ui_widgets.h
+    include/ugnx/ui/viewport_hud.h
+    include/ugnx/ui/ribbon_bar.h
+    include/ugnx/ui/command_finder.h
     src/ui/theme_icons_commands.cpp
     src/ui/block_ui_panel.cpp
     src/ui/viewport_3d.cpp
     src/ui/drafting_canvas.cpp
     src/ui/main_window.cpp
+    src/ui/ui_widgets.cpp
+    src/ui/viewport_hud.cpp
+    src/ui/ribbon_bar.cpp
+    src/ui/command_finder.cpp
 )
 
 target_link_libraries(ugnx_ui PUBLIC
@@ -119,3 +128,18 @@ target_link_libraries(ugnx_full_tests PRIVATE
     "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib"
 )
 add_test(NAME ugnx_full_tests COMMAND ugnx_full_tests)
+
+add_executable(ugnx_ux_tests
+    tests/ux/ux_main.cpp
+    tests/ux/ux_wp1_test.cpp
+    tests/ux/ux_wp2_test.cpp
+    tests/ux/ux_wp3_test.cpp
+    tests/ux/ux_wp4_test.cpp
+    tests/ux/ux_wp5_test.cpp
+)
+target_link_libraries(ugnx_ux_tests PRIVATE
+    ugnx_ui
+    Qt6::Test
+    "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib"
+)
+add_test(NAME ugnx_ux_tests COMMAND ugnx_ux_tests)
