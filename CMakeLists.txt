@@ -3,7 +3,7 @@ if(POLICY CMP0219)
     cmake_policy(SET CMP0219 NEW)
 endif()
 
-project(ug_nx_studio VERSION 4.2.0 LANGUAGES CXX)
+project(ug_nx_studio VERSION 4.2.1 LANGUAGES CXX)
 
 enable_language(RC)
 string(TIMESTAMP RG_BUILD_DATE "%Y%m%d" UTC)
