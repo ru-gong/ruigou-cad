@@ -1,6 +1,8 @@
-# Build & dependency artifacts (stored on Z:)
+# Build & dependency artifacts (stored locally or on Z:, never in Git)
 out/
 build/
+build-*/
+cmake-build-*/
 deps/
 *.user
 *.aps
@@ -11,3 +13,5 @@ deps/
 *.VC.opendb
 .vs/
 .vscode/
+.DS_Store
+*.dSYM/
