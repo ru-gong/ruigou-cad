@@ -3229,6 +3229,7 @@ struct HierarchyReader {
     occ::handle<XCAFDoc_ShapeTool> shapes;
     occ::handle<XCAFDoc_ColorTool> colors;
     std::map<std::string, std::shared_ptr<PartDocument>> prototypes;
+    std::set<std::string> emptyPrototypes;
 
     void visit(const TDF_Label& label, SafeTag parent, const TopLoc_Location& parentLocation,
                bool omitRoot, std::optional<ColorRgba> inherited) {
@@ -3237,7 +3238,7 @@ struct HierarchyReader {
         std::optional<ColorRgba> overrideColor;
         if (XCAFDoc_ShapeTool::IsReference(label)) {
             if (!XCAFDoc_ShapeTool::GetReferredShape(label, prototype))
-                throw std::runtime_error("STEP component has no prototype");
+                return;
             local = XCAFDoc_ShapeTool::GetLocation(label);
             overrideColor = readXcafColor(colors, label);
             const auto instance = XCAFDoc_ShapeTool::GetShape(label).Moved(parentLocation);
@@ -3257,43 +3258,69 @@ struct HierarchyReader {
         if (!overrideColor) overrideColor = inherited;
         if (XCAFDoc_ShapeTool::IsAssembly(prototype)) {
             if (!overrideColor) overrideColor = readXcafColor(colors, prototype);
-            if (!omitRoot || !local.IsIdentity()) {
+            const bool createdSubAssy = (!omitRoot || !local.IsIdentity());
+            if (createdSubAssy) {
                 parent = result.assembly->createSubAssemblyNode(name, parent);
-                if (!parent) throw std::runtime_error("Invalid STEP assembly nesting");
+                if (!parent) return;
                 result.assembly->componentsMut().back().transform = rigidPlacement(local);
             }
+            const std::size_t beforeChildren = result.assembly->components().size();
             NCollection_Sequence<TDF_Label> children;
             XCAFDoc_ShapeTool::GetComponents(prototype, children, false);
             for (const auto& child : children) visit(child, parent, world, false, overrideColor);
+            if (createdSubAssy && result.assembly->components().size() == beforeChildren) {
+                result.assembly->removeComponent(parent);
+            }
             return;
         }
 
         TCollection_AsciiString entry;
         TDF_Tool::Entry(prototype, entry);
-        auto& part = prototypes[entry.ToCString()];
+        const std::string protoKey(entry.ToCString());
+        if (emptyPrototypes.contains(protoKey)) return;
+
+        auto& part = prototypes[protoKey];
         if (!part) {
-            part = std::make_shared<PartDocument>(prototypeName.empty() ? name : prototypeName);
+            const TopoDS_Shape protoShape = XCAFDoc_ShapeTool::GetShape(prototype);
             std::vector<ImportedStepItem> items;
-            collectStepBody(colors, prototype, XCAFDoc_ShapeTool::GetShape(prototype),
-                            {}, part->partName(), readXcafColor(colors, prototype), {}, false, items);
-            if (items.empty()) throw std::runtime_error("STEP prototype contains no geometry");
+            if (!protoShape.IsNull()) {
+                collectStepBody(colors, prototype, protoShape,
+                                {}, prototypeName.empty() ? name : prototypeName,
+                                readXcafColor(colors, prototype), {}, false, items);
+            }
+            std::erase_if(items, [](const ImportedStepItem& it) {
+                return it.body.isNull() ||
+                       (it.body.faceCount() == 0 && it.body.edgeCount() == 0 && it.body.vertexCount() == 0);
+            });
+            if (items.empty()) {
+                prototypes.erase(protoKey);
+                emptyPrototypes.insert(protoKey);
+                return;
+            }
+            auto candidate = std::make_shared<PartDocument>(prototypeName.empty() ? name : prototypeName);
             for (auto& item : items) {
                 FeatureRecord feature;
                 feature.kind = FeatureKind::ImportedBody;
                 feature.name = item.name;
                 feature.importedSourceBody = std::move(item.body);
-                auto tag = part->addFeature(std::move(feature), false);
-                auto props = part->layers().objectProps(tag);
+                auto tag = candidate->addFeature(std::move(feature), false);
+                auto props = candidate->layers().objectProps(tag);
                 props.hasCustomColor = item.hasColor;
                 props.color = item.color;
                 props.faceColors = std::move(item.faceColors);
-                part->layers().setObjectProps(tag, props);
+                candidate->layers().setObjectProps(tag, props);
             }
-            if (part->regenerateAll(nullptr) != ErrorCode::Ok) throw std::runtime_error("Invalid STEP prototype");
+            if (candidate->regenerateAll(nullptr) != ErrorCode::Ok || candidate->activeBodies().empty()) {
+                prototypes.erase(protoKey);
+                emptyPrototypes.insert(protoKey);
+                return;
+            }
+            candidate->recenterDefaultDatumCsysToGeometry(false);
+            part = std::move(candidate);
             result.uniqueParts.push_back(part);
         }
         if (!result.assembly->addComponentUnder(parent,part,name,rigidPlacement(local)))
-            throw std::runtime_error("Invalid STEP occurrence parent or assembly depth");
+            return;
         if (overrideColor) {
             auto& occurrence = result.assembly->componentsMut().back();
             occurrence.overrideColor = *overrideColor;
@@ -3447,13 +3474,29 @@ Result<StepHierarchyImportResult> CadExchange::importStepHierarchy(const std::st
         if (result.isAssemblyStructure) {
             const auto stem = path.stem().u8string();
             result.assembly = std::make_shared<AssemblyDocument>(std::string(stem.begin(), stem.end()));
-            HierarchyReader hierarchy{result, shapes, colors, {}};
+            HierarchyReader hierarchy{result, shapes, colors, {}, {}};
             for (const auto& root : roots) hierarchy.visit(root, kNullTag, {}, roots.Length() == 1, {});
-            if (result.uniqueParts.empty()) return Import::failure(ErrorCode::InvalidOutput, "STEP assembly is empty");
+            if (result.uniqueParts.empty()) {
+                result.assembly.reset();
+                result.isAssemblyStructure = false;
+                for (const auto& root : roots)
+                    collectXcafItemsRecursive(shapes, colors, root, {}, {}, {}, result.flatItems);
+                if (result.flatItems.empty()) {
+                    auto flatFallback = CadExchange::importStep(filePath);
+                    if (!flatFallback.ok()) return Import::failure(flatFallback.code, flatFallback.message);
+                    result.flatItems = std::move(*flatFallback.value);
+                }
+            } else {
+                result.assembly->recenterReferenceCsysToGeometry();
+            }
         } else {
             for (const auto& root : roots)
                 collectXcafItemsRecursive(shapes, colors, root, {}, {}, {}, result.flatItems);
-            if (result.flatItems.empty()) return Import::failure(ErrorCode::InvalidOutput, "STEP part is empty");
+            if (result.flatItems.empty()) {
+                auto flatFallback = CadExchange::importStep(filePath);
+                if (!flatFallback.ok()) return Import::failure(flatFallback.code, flatFallback.message);
+                result.flatItems = std::move(*flatFallback.value);
+            }
         }
         return Import::success(std::move(result));
     } catch (const Standard_Failure& ex) {

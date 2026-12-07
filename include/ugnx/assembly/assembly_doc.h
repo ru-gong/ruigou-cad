@@ -166,6 +166,10 @@ public:
     [[nodiscard]] bool isExplodedViewActive() const noexcept { return explodedActive_; }
     [[nodiscard]] RigidTransform effectiveTransform(const AssemblyComponent& comp) const noexcept;
     [[nodiscard]] std::vector<ExplosionTraceSegment> computeExplosionTraceLines() const;
+    [[nodiscard]] BoundingBox3D computeWorldBoundingBox() const;
+    [[nodiscard]] const CoordinateSystem& referenceCsys() const noexcept { return referenceCsys_; }
+    void setReferenceCsys(const CoordinateSystem& csys) noexcept { referenceCsys_ = csys; }
+    bool recenterReferenceCsysToGeometry();
 
     // Assembly Clearance & Boolean Interference Check across all visible component pairs
     [[nodiscard]] std::vector<InterferencePair> runInterferenceCheck() const;
@@ -181,6 +185,7 @@ private:
     std::vector<AssemblyMate> mates_;
     bool explodedActive_ = false;
     SafeTag activeWorkCompTag_ = kNullTag;
+    CoordinateSystem referenceCsys_ = CoordinateSystem::worldXY();
     std::vector<AssemblyArrangement> arrangements_;
     std::vector<WaveGeometryLink> waveLinks_;
 };

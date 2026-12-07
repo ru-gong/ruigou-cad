@@ -250,6 +250,9 @@ public:
     [[nodiscard]] CoordinateSystem wcsFrame() const noexcept;
     void setWcsFrame(const CoordinateSystem& csys);
     void alignWcsToSelection();
+    void setPreviewCsys(const std::optional<CoordinateSystem>& csys, SafeTag editingDatumTag = kNullTag);
+    void clearPreviewCsys();
+    [[nodiscard]] const std::optional<CoordinateSystem>& previewCsys() const noexcept { return previewCsys_; }
     void setPartMoveBodyTag(SafeTag sceneBodyTag);
     [[nodiscard]] SafeTag partMoveBodyTag() const noexcept { return partMoveBodyTag_; }
     [[nodiscard]] const RigidTransform& partMovePreviewTransform() const noexcept { return partMoveDeltaXf_; }
@@ -350,6 +353,7 @@ signals:
     void sketchConstraintEntitiesPicked(const std::vector<std::pair<int, bool>>& entityIdsAndIsPoint);
     void assemblyComponentMoved(SafeTag instanceTag, const RigidTransform& newTransform);
     void assemblyComponentDoubleClicked(SafeTag instanceTag);
+    void datumCsysDoubleClicked(SafeTag datumFeatureTag);
     void cursorWorldCoordinatesChanged(const Vec3& pos);
     void statusPromptRequested(const QString& prompt);
     void selectionClearRequested();   // user clicked ✕ on the selection chip
@@ -532,6 +536,8 @@ private:
     RigidTransform partMoveDeltaXf_;
     CoordinateSystem wcs_;
     bool wcsVisible_ = false, wcsDynamicsActive_ = false;
+    std::optional<CoordinateSystem> previewCsys_;
+    SafeTag previewCsysEditingTag_ = kNullTag;
     TriadTarget dragTarget_ = TriadTarget::Assembly;
     int triadHandle_ = 0; // 1..3 translate, 4..6 rotate
     CoordinateSystem dragStartFrame_;

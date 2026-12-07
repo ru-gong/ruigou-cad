@@ -1811,6 +1811,7 @@ void Viewport3D::setAssemblyDocument(AssemblyDocument* assyDoc) {
     }
     if (assyDoc && contextAssyDoc_) clearContextAssemblyForWorkPart();
     assyDoc_ = assyDoc;
+    if (assyDoc_) wcs_ = assyDoc_->referenceCsys();
     clearHover();
     syncContextBanner();
     if (assyDoc_ == nullptr) {
@@ -2006,14 +2007,14 @@ void Viewport3D::setIsometricView() {
 
 void Viewport3D::setWcsVisible(bool visible) {
     wcsVisible_ = visible;
-    if (partDoc_) partDoc_->setWcsVisible(visible);
+    if (!assyDoc_ && partDoc_) partDoc_->setWcsVisible(visible);
     if (!visible) setWcsDynamicsActive(false);
     hudToolbar_->syncState();
     update();
 }
 
 bool Viewport3D::isWcsVisible() const noexcept {
-    return partDoc_ ? partDoc_->isWcsVisible() : wcsVisible_;
+    return (!assyDoc_ && partDoc_) ? partDoc_->isWcsVisible() : wcsVisible_;
 }
 
 void Viewport3D::setWcsDynamicsActive(bool active) {
@@ -2024,13 +2025,25 @@ void Viewport3D::setWcsDynamicsActive(bool active) {
 }
 
 CoordinateSystem Viewport3D::wcsFrame() const noexcept {
-    return partDoc_ ? partDoc_->wcs() : wcs_;
+    return (!assyDoc_ && partDoc_) ? partDoc_->wcs() : wcs_;
 }
 
 void Viewport3D::setWcsFrame(const CoordinateSystem& frame) {
     wcs_ = frame;
-    if (partDoc_) partDoc_->setWcs(frame);
+    if (!assyDoc_ && partDoc_) partDoc_->setWcs(frame);
     emit wcsFrameChanged(frame);
+    update();
+}
+
+void Viewport3D::setPreviewCsys(const std::optional<CoordinateSystem>& csys, SafeTag editingDatumTag) {
+    previewCsys_ = csys;
+    previewCsysEditingTag_ = csys.has_value() ? editingDatumTag : kNullTag;
+    update();
+}
+
+void Viewport3D::clearPreviewCsys() {
+    previewCsys_.reset();
+    previewCsysEditingTag_ = kNullTag;
     update();
 }
 
@@ -4100,8 +4113,8 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
 
 void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
     const auto& pal = hudPalette_;
-    if (!datumDisplayVisible_) return;
-    auto renderCsys = [&](const CoordinateSystem& csys, double halfSz) {
+    if (!datumDisplayVisible_ && !previewCsys_.has_value()) return;
+    auto renderCsys = [&](const CoordinateSystem& csys, double halfSz, bool isPreview = false) {
         bool visO = false;
         const QPointF sO = worldToScreen(csys.origin, &visO);
         if (!visO) return;
@@ -4118,10 +4131,12 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
             color.setAlpha(alpha);
             return color;
         };
+        const int borderAlpha = isPreview ? 220 : 165;
+        const int fillAlpha = isPreview ? 48 : 28;
         const std::array<PlaneQuad, 3> quads{{
-            {csys.xAxis, csys.yAxis, withAlpha(pal.axisZ, 170), withAlpha(pal.axisZ, 30)},
-            {csys.yAxis, csys.zAxis, withAlpha(pal.axisX, 150), withAlpha(pal.axisX, 28)},
-            {csys.zAxis, csys.xAxis, withAlpha(pal.axisY, 150), withAlpha(pal.axisY, 28)},
+            {csys.xAxis, csys.yAxis, withAlpha(pal.axisZ, borderAlpha), withAlpha(pal.axisZ, fillAlpha)},
+            {csys.yAxis, csys.zAxis, withAlpha(pal.axisX, borderAlpha), withAlpha(pal.axisX, fillAlpha)},
+            {csys.zAxis, csys.xAxis, withAlpha(pal.axisY, borderAlpha), withAlpha(pal.axisY, fillAlpha)},
         }};
 
         for (const auto& q : quads) {
@@ -4130,33 +4145,51 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
                  << worldToScreen(csys.origin + q.uDir * plSz)
                  << worldToScreen(csys.origin + q.uDir * plSz + q.vDir * plSz)
                  << worldToScreen(csys.origin + q.vDir * plSz);
-            painter.setPen(QPen(q.border, 1.0, Qt::DashLine));
+            painter.setPen(QPen(q.border, isPreview ? 1.35 : 1.0, isPreview ? Qt::SolidLine : Qt::DashLine));
             painter.setBrush(q.fill);
             painter.drawPolygon(poly);
         }
 
-        if (wcsDynamicsActive_ || partMoveBodyTag_ != kNullTag) return;
+        if ((wcsDynamicsActive_ || partMoveBodyTag_ != kNullTag) && !isPreview) return;
+        if (isPreview && wcsDynamicsActive_) return;
         const QPointF sX = worldToScreen(csys.origin + csys.xAxis * halfSz);
         const QPointF sY = worldToScreen(csys.origin + csys.yAxis * halfSz);
         const QPointF sZ = worldToScreen(csys.origin + csys.zAxis * halfSz);
 
-        drawHudArrow(painter, sO, sX, pal.axisX, 1.9, 6.2);
-        drawHudArrow(painter, sO, sY, pal.axisY, 1.9, 6.2);
-        drawHudArrow(painter, sO, sZ, pal.axisZ, 1.9, 6.2);
+        const double strokeW = isPreview ? 2.5 : 1.9;
+        const double headSz = isPreview ? 7.2 : 6.2;
+        drawHudArrow(painter, sO, sX, pal.axisX, strokeW, headSz);
+        drawHudArrow(painter, sO, sY, pal.axisY, strokeW, headSz);
+        drawHudArrow(painter, sO, sZ, pal.axisZ, strokeW, headSz);
 
-        painter.setFont(ds::uiFont(7.5, QFont::DemiBold));
+        if (isPreview) {
+            painter.setPen(QPen(pal.focusRing, 1.8));
+            painter.setBrush(pal.card);
+            painter.drawEllipse(sO, 4.0, 4.0);
+        }
+
+        painter.setFont(ds::uiFont(isPreview ? 8.2 : 7.5, QFont::DemiBold));
         painter.setPen(pal.axisX); painter.drawText(sX + QPointF(4, 4), QStringLiteral("XC"));
         painter.setPen(pal.axisY); painter.drawText(sY + QPointF(4, 4), QStringLiteral("YC"));
         painter.setPen(pal.axisZ); painter.drawText(sZ + QPointF(4, -4), QStringLiteral("ZC"));
     };
 
     const double adaptiveAxisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
-    if (assyDoc_ == nullptr && partDoc_ && !partDoc_->activeDatums().empty()) {
-        for (const auto& d : partDoc_->activeDatums()) {
-            if (partDoc_ && d.featureTag != kNullTag && !partDoc_->layers().isObjectVisible(d.featureTag)) continue;
-            if (d.kind == FeatureKind::DatumCsys) {
-                renderCsys(d.csys, adaptiveAxisLen);
-            } else if (d.kind == FeatureKind::DatumPlane) {
+    if (datumDisplayVisible_) {
+        if (assyDoc_ != nullptr) {
+            if (!previewCsys_.has_value()) {
+                renderCsys(assyDoc_->referenceCsys(), adaptiveAxisLen, false);
+            }
+        } else if (partDoc_ && !partDoc_->activeDatums().empty()) {
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (partDoc_ && d.featureTag != kNullTag && !partDoc_->layers().isObjectVisible(d.featureTag)) continue;
+                if (d.kind == FeatureKind::DatumCsys) {
+                    if (previewCsys_.has_value() &&
+                        (previewCsysEditingTag_ == d.featureTag || previewCsysEditingTag_ == kNullTag)) {
+                        continue;
+                    }
+                    renderCsys(d.csys, adaptiveAxisLen, false);
+                } else if (d.kind == FeatureKind::DatumPlane) {
                 const double s = d.displayHalfSizeMm;
                 QPolygonF pl;
                 pl << worldToScreen(d.csys.origin - d.csys.xAxis * s - d.csys.yAxis * s)
@@ -4180,8 +4213,14 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
                 }
             }
         }
-    } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
-        renderCsys(CoordinateSystem::worldXY(), adaptiveAxisLen);
+        } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
+            if (!previewCsys_.has_value()) {
+                renderCsys(CoordinateSystem::worldXY(), adaptiveAxisLen, false);
+            }
+        }
+    }
+    if (previewCsys_.has_value()) {
+        renderCsys(*previewCsys_, adaptiveAxisLen * 1.15, true);
     }
 }
 
@@ -7822,28 +7861,35 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
         }
 
         const double plSz = std::clamp(camDistance_ * 0.14, 18.0, 65.0) * 0.62;
-        const std::array<std::pair<CoordinateSystem, const char*>, 3> planes{{
-            {CoordinateSystem::worldXY(), "基准平面 XY"},
-            {CoordinateSystem::worldYZ(), "基准平面 YZ"},
-            {CoordinateSystem::worldZX(), "基准平面 ZX"},
-        }};
-        for (const auto& [pl, name] : planes) {
-            if (partDoc_ && !partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) break;
-            QPolygonF quad;
-            quad << worldToScreen(pl.origin)
-                 << worldToScreen(pl.origin + pl.xAxis * plSz)
-                 << worldToScreen(pl.origin + pl.xAxis * plSz + pl.yAxis * plSz)
-                 << worldToScreen(pl.origin + pl.yAxis * plSz);
-            if (quad.containsPoint(pos, Qt::OddEvenFill)) {
-                SafeTag dTag = kNullTag;
-                if (partDoc_ && !partDoc_->activeDatums().empty()) {
-                    dTag = partDoc_->activeDatums().front().featureTag;
+        std::vector<std::pair<SafeTag, CoordinateSystem>> csysCandidates;
+        if (partDoc_ && !partDoc_->activeDatums().empty()) {
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.kind == FeatureKind::DatumCsys && partDoc_->layers().isObjectSelectable(d.featureTag)) {
+                    csysCandidates.emplace_back(d.featureTag, d.csys);
                 }
-                emit datumPlanePicked(dTag, pl);
-                emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromUtf8(name)));
-                update();
-                QOpenGLWidget::mouseReleaseEvent(event);
-                return;
+            }
+        } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
+            csysCandidates.emplace_back(kNullTag, CoordinateSystem::worldXY());
+        }
+        for (const auto& [dTag, cs] : csysCandidates) {
+            const std::array<std::pair<CoordinateSystem, const char*>, 3> planes{{
+                {{cs.origin, cs.xAxis, cs.yAxis, cs.zAxis}, "基准平面 XY"},
+                {{cs.origin, cs.yAxis, cs.zAxis, cs.xAxis}, "基准平面 YZ"},
+                {{cs.origin, cs.zAxis, cs.xAxis, cs.yAxis}, "基准平面 ZX"},
+            }};
+            for (const auto& [pl, name] : planes) {
+                QPolygonF quad;
+                quad << worldToScreen(pl.origin)
+                     << worldToScreen(pl.origin + pl.xAxis * plSz)
+                     << worldToScreen(pl.origin + pl.xAxis * plSz + pl.yAxis * plSz)
+                     << worldToScreen(pl.origin + pl.yAxis * plSz);
+                if (quad.containsPoint(pos, Qt::OddEvenFill)) {
+                    emit datumPlanePicked(dTag, pl);
+                    emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromUtf8(name)));
+                    update();
+                    QOpenGLWidget::mouseReleaseEvent(event);
+                    return;
+                }
             }
         }
     }
@@ -7882,6 +7928,39 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
         consumeLeftRelease_ = true;
         setWcsDynamicsActive(!wcsDynamicsActive_);
         return;
+    }
+    if (event->button() == Qt::LeftButton && datumDisplayVisible_ && !isInSketchTask()) {
+        const double axisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
+        auto hitDatumCsys = [&](const CoordinateSystem& cs) {
+            bool visO = false;
+            const QPointF sO = worldToScreen(cs.origin, &visO);
+            if (!visO) return false;
+            const QPointF p(pos);
+            if (QLineF(p, sO).length() <= 14.0) return true;
+            for (const Vec3& dir : {cs.xAxis, cs.yAxis, cs.zAxis}) {
+                const QPointF tip = worldToScreen(cs.origin + dir * axisLen);
+                if (distancePointToSegment2D(p, sO, tip) <= 10.0) return true;
+            }
+            return false;
+        };
+        if (assyDoc_ != nullptr) {
+            if (hitDatumCsys(assyDoc_->referenceCsys())) {
+                consumeLeftRelease_ = true;
+                event->accept();
+                emit datumCsysDoubleClicked(kNullTag);
+                return;
+            }
+        } else if (partDoc_) {
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.kind == FeatureKind::DatumCsys && partDoc_->layers().isObjectVisible(d.featureTag) &&
+                    hitDatumCsys(d.csys)) {
+                    consumeLeftRelease_ = true;
+                    event->accept();
+                    emit datumCsysDoubleClicked(d.featureTag);
+                    return;
+                }
+            }
+        }
     }
     if (isInSketchTask() && activeSketch_) {
         // 1. Finish StudioSpline on double-click

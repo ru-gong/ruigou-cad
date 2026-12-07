@@ -94,6 +94,7 @@ namespace ugnx::ui {
 struct CadImportJob {
     QString path;
     bool importIntoPart = false;
+    bool hadPriorBodies = false;
     UnitSystem units{};
     std::weak_ptr<PartDocument> target;
     std::string tabId, baseline;
@@ -446,13 +447,20 @@ bool sameRefIdentity(const TopoRef& a, const TopoRef& b) {
            a.transientIndex == b.transientIndex;
 }
 
-// Per-window transient state for non-modal Assembly/PMI/Section/BoxSelect interactions
+// Per-window transient state for non-modal Assembly/PMI/Section/BoxSelect/DatumCsys interactions
 struct WindowTransientState {
     bool boxSelectSyncGuard = false;
     std::map<SafeTag, RigidTransform> savedAssyTransforms;
     SafeTag previewPmiTag = kNullTag;
     bool priorSectionEnabled = false;
     CoordinateSystem priorSectionPlane = CoordinateSystem::worldZX();
+    CoordinateSystem csysBaseFrame = CoordinateSystem::worldXY();
+    RigidTransform csysAxisAdjust = RigidTransform::identity();
+    bool csysSyncingGuard = false;
+    bool csysPriorWcsVisible = false;
+    CoordinateSystem csysPriorWcsFrame = CoordinateSystem::worldXY();
+    QPushButton* returnToAssyNavBtn = nullptr;
+    QPushButton* enterWorkPartNavBtn = nullptr;
 };
 
 std::map<const MainWindow*, WindowTransientState>& transientStateMap() {
@@ -518,6 +526,543 @@ ResolvedEntityContext resolveEntityContext(
 const SceneBodyObject* resolvePartBodyForRef(const PartDocument& partDoc, const TopoRef& ref) {
     if (const auto* b = referencedBody(partDoc, ref)) return b;
     return partDoc.primarySolidBody();
+}
+
+RigidTransform csysContextTransform(
+    const TopoRef& ref,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb) {
+    if (!assyDoc || ref.componentInstanceTag == kNullTag) {
+        return RigidTransform::identity();
+    }
+    const auto* comp = assyDoc->findComponent(ref.componentInstanceTag);
+    if (!comp) return RigidTransform::identity();
+    const RigidTransform peerWorld = assyDoc->effectiveTransform(*comp);
+    if (currentWb != AppWorkbench::Assemblies && assyDoc->activeWorkComponentTag() != kNullTag) {
+        if (const auto* work = assyDoc->findComponent(assyDoc->activeWorkComponentTag())) {
+            return assyDoc->effectiveTransform(*work).inverse().compose(peerWorld);
+        }
+    }
+    return peerWorld;
+}
+
+const BrepBody* resolveCsysBrep(
+    const TopoRef& ref,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb,
+    RigidTransform* outXf = nullptr) {
+    if (outXf) *outXf = csysContextTransform(ref, assyDoc, currentWb);
+    if (assyDoc && ref.componentInstanceTag != kNullTag) {
+        if (const auto* comp = assyDoc->findComponent(ref.componentInstanceTag); comp && comp->part) {
+            const SceneBodyObject* bObj = referencedBody(*comp->part, ref);
+            if (!bObj) bObj = comp->part->primarySolidBody();
+            if (bObj) return &bObj->brep;
+        }
+    }
+    if (const SceneBodyObject* bObj = resolvePartBodyForRef(partDoc, ref)) {
+        return &bObj->brep;
+    }
+    return nullptr;
+}
+
+bool extractCsysPoint(
+    const TopoRef& ref,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb,
+    Vec3& outPt) {
+    RigidTransform xf = RigidTransform::identity();
+    const BrepBody* brep = resolveCsysBrep(ref, partDoc, assyDoc, currentWb, &xf);
+    if (currentWb != AppWorkbench::Assemblies && !ref.sceneBodyTag && ref.componentInstanceTag == kNullTag) {
+        for (const auto& d : partDoc.activeDatums()) {
+            if (d.featureTag == ref.bodyFeatureTag) {
+                outPt = d.csys.origin;
+                return true;
+            }
+        }
+    }
+    if (brep) {
+        if (ref.kind == SubshapeKind::Vertex) {
+            if (ref.hasExactPickPoint) {
+                outPt = ref.componentInstanceTag != kNullTag && currentWb != AppWorkbench::Assemblies
+                    ? xf.applyPoint(assyDoc && assyDoc->findComponent(ref.componentInstanceTag)
+                        ? assyDoc->effectiveTransform(*assyDoc->findComponent(ref.componentInstanceTag)).inverse().applyPoint(ref.exactPickPoint)
+                        : ref.exactPickPoint)
+                    : ref.exactPickPoint;
+                return true;
+            }
+            const int vIdx = brep->resolveVertexRef(ref);
+            if (vIdx >= 1 && vIdx <= brep->vertexCount()) {
+                outPt = xf.applyPoint(brep->vertexPoint(vIdx));
+                return true;
+            }
+        } else if (ref.kind == SubshapeKind::Edge) {
+            const int eIdx = brep->resolveEdgeRef(ref);
+            if (eIdx >= 1 && eIdx <= brep->edgeCount()) {
+                const auto ei = brep->inspectEdge(eIdx);
+                if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+                    outPt = xf.applyPoint(ei.centerPt);
+                    return true;
+                }
+                if (ref.hasExactPickPoint && currentWb == AppWorkbench::Assemblies) {
+                    outPt = ref.exactPickPoint;
+                    return true;
+                }
+                if (ref.hasExactPickPoint && ref.componentInstanceTag == kNullTag) {
+                    outPt = ref.exactPickPoint;
+                    return true;
+                }
+                outPt = xf.applyPoint(ei.midPt);
+                return true;
+            }
+        } else if (ref.kind == SubshapeKind::Face) {
+            const int fIdx = brep->resolveFaceRef(ref);
+            if (fIdx >= 1 && fIdx <= brep->faceCount()) {
+                const auto fi = brep->inspectFace(fIdx);
+                if (fi.kind == AnalyticSurfaceKind::Cylinder || fi.kind == AnalyticSurfaceKind::Cone ||
+                    fi.kind == AnalyticSurfaceKind::Sphere || fi.kind == AnalyticSurfaceKind::Torus) {
+                    outPt = xf.applyPoint(fi.localFrame.origin);
+                    return true;
+                }
+                if (ref.hasExactPickPoint && (currentWb == AppWorkbench::Assemblies || ref.componentInstanceTag == kNullTag)) {
+                    outPt = ref.exactPickPoint;
+                    return true;
+                }
+                outPt = xf.applyPoint(fi.centroid);
+                return true;
+            }
+        }
+    }
+    if (ref.hasExactPickPoint) {
+        outPt = ref.exactPickPoint;
+        return true;
+    }
+    return false;
+}
+
+bool extractCsysLine(
+    const TopoRef& ref,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb,
+    Vec3& outOrigin,
+    Vec3& outDir,
+    Vec3& outStart,
+    Vec3& outEnd) {
+    if (currentWb != AppWorkbench::Assemblies && !ref.sceneBodyTag && ref.componentInstanceTag == kNullTag) {
+        for (const auto& d : partDoc.activeDatums()) {
+            if (d.featureTag == ref.bodyFeatureTag) {
+                outOrigin = d.csys.origin;
+                outDir = d.csys.zAxis.normalized();
+                outStart = outOrigin - outDir * 25.0;
+                outEnd = outOrigin + outDir * 25.0;
+                return true;
+            }
+        }
+    }
+    RigidTransform xf = RigidTransform::identity();
+    const BrepBody* brep = resolveCsysBrep(ref, partDoc, assyDoc, currentWb, &xf);
+    if (!brep) return false;
+    if (ref.kind == SubshapeKind::Edge) {
+        const int eIdx = brep->resolveEdgeRef(ref);
+        if (eIdx >= 1 && eIdx <= brep->edgeCount()) {
+            const auto ei = brep->inspectEdge(eIdx);
+            if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
+                if (ei.axisDir.lengthSq() > 1e-10) {
+                    outOrigin = xf.applyPoint(ei.centerPt);
+                    outDir = xf.applyVector(ei.axisDir).normalized();
+                    outStart = outOrigin;
+                    outEnd = outOrigin + outDir * std::max(10.0, ei.radius);
+                    return true;
+                }
+            }
+            outStart = xf.applyPoint(ei.startPt);
+            outEnd = xf.applyPoint(ei.endPt);
+            outOrigin = xf.applyPoint(ei.midPt);
+            Vec3 chord = outEnd - outStart;
+            if (chord.lengthSq() > 1e-10) {
+                outDir = chord.normalized();
+                return true;
+            }
+            if (ei.midTangent.lengthSq() > 1e-10) {
+                outDir = xf.applyVector(ei.midTangent).normalized();
+                return true;
+            }
+        }
+    } else if (ref.kind == SubshapeKind::Face) {
+        const int fIdx = brep->resolveFaceRef(ref);
+        if (fIdx >= 1 && fIdx <= brep->faceCount()) {
+            const auto fi = brep->inspectFace(fIdx);
+            const Vec3 n = (fi.kind == AnalyticSurfaceKind::Cylinder || fi.kind == AnalyticSurfaceKind::Cone)
+                ? fi.localFrame.zAxis
+                : fi.outwardNormal;
+            if (n.lengthSq() > 1e-10) {
+                outOrigin = xf.applyPoint(fi.kind == AnalyticSurfaceKind::Plane ? fi.centroid : fi.localFrame.origin);
+                outDir = xf.applyVector(n).normalized();
+                outStart = outOrigin;
+                outEnd = outOrigin + outDir * 25.0;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool extractCsysPlaneOrAxis(
+    const TopoRef& ref,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb,
+    CoordinateSystem& outFrame,
+    bool* isPlaneOut = nullptr) {
+    if (isPlaneOut) *isPlaneOut = false;
+    if (currentWb != AppWorkbench::Assemblies && !ref.sceneBodyTag && ref.componentInstanceTag == kNullTag) {
+        for (const auto& d : partDoc.activeDatums()) {
+            if (d.featureTag == ref.bodyFeatureTag) {
+                outFrame = d.csys;
+                if (isPlaneOut) *isPlaneOut = (d.kind == FeatureKind::DatumPlane);
+                return true;
+            }
+        }
+    }
+    RigidTransform xf = RigidTransform::identity();
+    const BrepBody* brep = resolveCsysBrep(ref, partDoc, assyDoc, currentWb, &xf);
+    if (!brep) return false;
+    if (ref.kind == SubshapeKind::Face) {
+        const int fIdx = brep->resolveFaceRef(ref);
+        if (fIdx >= 1 && fIdx <= brep->faceCount()) {
+            const auto fi = brep->inspectFace(fIdx);
+            if (fi.kind == AnalyticSurfaceKind::Cylinder || fi.kind == AnalyticSurfaceKind::Cone) {
+                const Vec3 o = xf.applyPoint(fi.localFrame.origin);
+                const Vec3 z = xf.applyVector(fi.localFrame.zAxis).normalized();
+                const Vec3 xh = xf.applyVector(fi.localFrame.xAxis);
+                outFrame = makeOrthonormalCsysFromOriginAndZ(o, z, xh);
+                return true;
+            }
+            Vec3 o = xf.applyPoint(fi.centroid);
+            if (ref.hasExactPickPoint && (currentWb == AppWorkbench::Assemblies || ref.componentInstanceTag == kNullTag)) {
+                o = ref.exactPickPoint;
+            }
+            const Vec3 z = xf.applyVector(fi.outwardNormal).normalized();
+            const Vec3 xh = xf.applyVector(fi.localFrame.xAxis);
+            outFrame = makeOrthonormalCsysFromOriginAndZ(o, z, xh);
+            if (isPlaneOut) *isPlaneOut = (fi.kind == AnalyticSurfaceKind::Plane);
+            return true;
+        }
+    } else if (ref.kind == SubshapeKind::Edge) {
+        const int eIdx = brep->resolveEdgeRef(ref);
+        if (eIdx >= 1 && eIdx <= brep->edgeCount()) {
+            const auto ei = brep->inspectEdge(eIdx);
+            if ((ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) &&
+                ei.axisDir.lengthSq() > 1e-10) {
+                const Vec3 o = xf.applyPoint(ei.centerPt);
+                const Vec3 z = xf.applyVector(ei.axisDir).normalized();
+                const Vec3 xh = (xf.applyPoint(ei.startPt) - o);
+                outFrame = makeOrthonormalCsysFromOriginAndZ(o, z, xh.lengthSq() > 1e-8 ? xh : Vec3{1, 0, 0});
+                if (isPlaneOut) *isPlaneOut = true;
+                return true;
+            }
+            Vec3 o, d, s, e;
+            if (extractCsysLine(ref, partDoc, assyDoc, currentWb, o, d, s, e)) {
+                outFrame = makeOrthonormalCsysFromOriginAndZ(o, d);
+                return true;
+            }
+        }
+    } else if (ref.kind == SubshapeKind::Vertex) {
+        Vec3 pt;
+        if (extractCsysPoint(ref, partDoc, assyDoc, currentWb, pt)) {
+            outFrame = CoordinateSystem::worldXY();
+            outFrame.origin = pt;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool solve3x3LinearSystem(const double A[3][3], const double b[3], Vec3& outX) {
+    const double det =
+        A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+        A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+        A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    if (std::abs(det) < 1e-9) return false;
+    const double invDet = 1.0 / det;
+    const double dx =
+        b[0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+        A[0][1] * (b[1] * A[2][2] - A[1][2] * b[2]) +
+        A[0][2] * (b[1] * A[2][1] - A[1][1] * b[2]);
+    const double dy =
+        A[0][0] * (b[1] * A[2][2] - A[1][2] * b[2]) -
+        b[0] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+        A[0][2] * (A[1][0] * b[2] - b[1] * A[2][0]);
+    const double dz =
+        A[0][0] * (A[1][1] * b[2] - b[1] * A[2][1]) -
+        A[0][1] * (A[1][0] * b[2] - b[1] * A[2][0]) +
+        b[0] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    outX = {dx * invDet, dy * invDet, dz * invDet};
+    return std::isfinite(outX.x) && std::isfinite(outX.y) && std::isfinite(outX.z);
+}
+
+CoordinateSystem finalizeOrthonormalCsys(
+    CoordinateSystem frame,
+    const RigidTransform& localAxisAdjust,
+    double offsetZMm,
+    double rotZDeg) {
+    // Apply local axis flip/permutation adjustment in frame's basis
+    auto mapLocalVec = [&](const Vec3& localV) {
+        return (frame.xAxis * localV.x + frame.yAxis * localV.y + frame.zAxis * localV.z).normalized();
+    };
+    const Vec3 adjX = mapLocalVec(localAxisAdjust.applyVector({1.0, 0.0, 0.0}));
+    const Vec3 adjZ = mapLocalVec(localAxisAdjust.applyVector({0.0, 0.0, 1.0}));
+    frame = makeOrthonormalCsysFromOriginAndZ(frame.origin, adjZ, adjX);
+
+    if (std::abs(offsetZMm) > 1e-9) {
+        frame.origin = frame.origin + frame.zAxis * offsetZMm;
+    }
+    if (std::abs(rotZDeg) > 1e-7) {
+        const double rz = rotZDeg * std::numbers::pi / 180.0;
+        const RigidTransform xf = RigidTransform::axisAngle(frame.origin, frame.zAxis, rz);
+        frame.xAxis = xf.applyVector(frame.xAxis).normalized();
+        frame.yAxis = xf.applyVector(frame.yAxis).normalized();
+    }
+    return frame;
+}
+
+CoordinateSystem solveDatumCsysFromPanel(
+    const BlockUiDialogPanel* panel,
+    const WindowTransientState& st,
+    const PartDocument& partDoc,
+    const AssemblyDocument* assyDoc,
+    AppWorkbench currentWb,
+    QString* statusOut = nullptr) {
+    const int method = panel->enumIndex("csysMethod");
+    const double offZ = panel->evalDouble("offsetZMm", partDoc.expressions(), 0.0);
+    const double rotZ = panel->evalDouble("rotZDeg", partDoc.expressions(), 0.0);
+    CoordinateSystem base = st.csysBaseFrame;
+
+    if (method == 0) {
+        base.origin = {
+            panel->evalDouble("ox", partDoc.expressions(), base.origin.x),
+            panel->evalDouble("oy", partDoc.expressions(), base.origin.y),
+            panel->evalDouble("oz", partDoc.expressions(), base.origin.z),
+        };
+        if (statusOut) *statusOut = QStringLiteral("可直接拖动视口三轴箭头/旋转环，或输入坐标与快捷定位");
+        return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
+    }
+
+    if (method == 1) {
+        // Point + Normal (+ optional X reference)
+        const auto zRefs = panel->collectorRefs("csysZRef");
+        const auto oRefs = panel->collectorRefs("csysOriginRef");
+        const auto xRefs = panel->collectorRefs("csysXHintRef");
+        Vec3 origin = base.origin;
+        Vec3 zDir = base.zAxis;
+        Vec3 xHint = base.xAxis;
+        bool hasZ = false;
+        if (!zRefs.empty()) {
+            CoordinateSystem zf;
+            if (extractCsysPlaneOrAxis(zRefs.front(), partDoc, assyDoc, currentWb, zf)) {
+                origin = zf.origin;
+                zDir = zf.zAxis;
+                xHint = zf.xAxis;
+                hasZ = true;
+            }
+        }
+        if (!oRefs.empty()) {
+            Vec3 pickedPt;
+            if (extractCsysPoint(oRefs.front(), partDoc, assyDoc, currentWb, pickedPt)) {
+                origin = pickedPt;
+            }
+        }
+        if (!xRefs.empty()) {
+            Vec3 lo, ld, ls, le;
+            if (xRefs.front().kind == SubshapeKind::Edge &&
+                extractCsysLine(xRefs.front(), partDoc, assyDoc, currentWb, lo, ld, ls, le)) {
+                if ((ls - origin).lengthSq() > (le - origin).lengthSq() + 1e-6) ld = -ld;
+                xHint = ld;
+            } else {
+                CoordinateSystem xf;
+                if (extractCsysPlaneOrAxis(xRefs.front(), partDoc, assyDoc, currentWb, xf)) {
+                    xHint = ( std::abs(xf.zAxis.dot(zDir)) < 0.98 ) ? xf.zAxis : xf.xAxis;
+                }
+            }
+        }
+        base = makeOrthonormalCsysFromOriginAndZ(origin, zDir, xHint);
+        if (statusOut) {
+            *statusOut = hasZ
+                ? QStringLiteral("已按点与法向构建右手正交坐标系")
+                : QStringLiteral("请点选一个平面、圆柱面或边以确定 ZC 法向");
+        }
+        return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
+    }
+
+    if (method == 2) {
+        // Two Lines (X axis edge + Y plane reference edge, auto corner intersection)
+        const auto l1Refs = panel->collectorRefs("csysLine1Ref");
+        const auto l2Refs = panel->collectorRefs("csysLine2Ref");
+        const auto oRefs = panel->collectorRefs("csysOriginOverrideRef");
+        Vec3 p1, d1, s1, e1;
+        Vec3 p2, d2, s2, e2;
+        const bool ok1 = !l1Refs.empty() && extractCsysLine(l1Refs.front(), partDoc, assyDoc, currentWb, p1, d1, s1, e1);
+        const bool ok2 = !l2Refs.empty() && extractCsysLine(l2Refs.front(), partDoc, assyDoc, currentWb, p2, d2, s2, e2);
+        if (ok1 && ok2) {
+            Vec3 u = d1.normalized();
+            Vec3 v = d2.normalized();
+            const Vec3 w0 = p1 - p2;
+            const double b = u.dot(v);
+            const double denom = 1.0 - b * b;
+            Vec3 corner = (p1 + p2) * 0.5;
+            if (denom > 1e-8) {
+                const double s = (b * v.dot(w0) - u.dot(w0)) / denom;
+                const double t = (v.dot(w0) - b * u.dot(w0)) / denom;
+                corner = ((p1 + u * s) + (p2 + v * t)) * 0.5;
+            } else {
+                v = (p2 - p1);
+            }
+            if ((s1 - corner).lengthSq() > (e1 - corner).lengthSq() + 1e-5) u = -u;
+            if ((s2 - corner).lengthSq() > (e2 - corner).lengthSq() + 1e-5) v = -v;
+            Vec3 vProj = v - u * v.dot(u);
+            if (vProj.lengthSq() < 1e-10) {
+                const Vec3 fallback = (std::abs(u.z) < 0.85) ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+                vProj = fallback - u * fallback.dot(u);
+            }
+            const Vec3 xAx = u.normalized();
+            const Vec3 yAx = vProj.normalized();
+            const Vec3 zAx = xAx.cross(yAx).normalized();
+            base = CoordinateSystem{corner, xAx, zAx.cross(xAx).normalized(), zAx};
+            if (!oRefs.empty()) {
+                Vec3 ovPt;
+                if (extractCsysPoint(oRefs.front(), partDoc, assyDoc, currentWb, ovPt)) base.origin = ovPt;
+            }
+            if (statusOut) *statusOut = QStringLiteral("已求解两线交点与右手正交三轴");
+        } else if (ok1) {
+            base = makeOrthonormalCsysFromOriginAndZ(s1, (std::abs(d1.z) < 0.9 ? Vec3{0, 0, 1} : Vec3{0, 1, 0}), d1);
+            // Keep X strictly along d1
+            const Vec3 xAx = d1.normalized();
+            const Vec3 up = (std::abs(xAx.z) < 0.85) ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+            const Vec3 yAx = up.cross(xAx).normalized();
+            base = CoordinateSystem{s1, xAx, yAx, xAx.cross(yAx).normalized()};
+            if (statusOut) *statusOut = QStringLiteral("已选第 1 条边 (XC)，请点选第 2 条边确定交点与 XY 面");
+        } else if (statusOut) {
+            *statusOut = QStringLiteral("请依次点选两条边定义 XC 轴、XY 平面与交点原点");
+        }
+        return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
+    }
+
+    if (method == 3) {
+        // Three Lines or Three Planes Corner Intersection
+        const auto refs = panel->collectorRefs("csysTriRefs");
+        if (refs.size() >= 3) {
+            CoordinateSystem f0, f1, f2;
+            bool pl0 = false, pl1 = false, pl2 = false;
+            const bool e0 = extractCsysPlaneOrAxis(refs[0], partDoc, assyDoc, currentWb, f0, &pl0);
+            const bool e1 = extractCsysPlaneOrAxis(refs[1], partDoc, assyDoc, currentWb, f1, &pl1);
+            const bool e2 = extractCsysPlaneOrAxis(refs[2], partDoc, assyDoc, currentWb, f2, &pl2);
+            if (e0 && e1 && e2 && pl0 && pl1 && pl2 &&
+                refs[0].kind == SubshapeKind::Face && refs[1].kind == SubshapeKind::Face && refs[2].kind == SubshapeKind::Face) {
+                const Vec3 n1 = f0.zAxis.normalized();
+                const Vec3 n2 = f1.zAxis.normalized();
+                const Vec3 n3 = f2.zAxis.normalized();
+                const double A[3][3] = {
+                    {n1.x, n1.y, n1.z},
+                    {n2.x, n2.y, n2.z},
+                    {n3.x, n3.y, n3.z},
+                };
+                const double rhs[3] = {n1.dot(f0.origin), n2.dot(f1.origin), n3.dot(f2.origin)};
+                Vec3 corner = (f0.origin + f1.origin + f2.origin) / 3.0;
+                const bool intersected = solve3x3LinearSystem(A, rhs, corner);
+                base = makeOrthonormalCsysFromOriginAndZ(corner, n1, n2);
+                if (statusOut) {
+                    *statusOut = intersected
+                        ? QStringLiteral("已精确求解三平面交点与正交法向坐标系")
+                        : QStringLiteral("所选平面存在平行，已取中心构建正交系");
+                }
+            } else {
+                Vec3 p[3], d[3], s[3], e[3];
+                const bool l0 = extractCsysLine(refs[0], partDoc, assyDoc, currentWb, p[0], d[0], s[0], e[0]);
+                const bool l1 = extractCsysLine(refs[1], partDoc, assyDoc, currentWb, p[1], d[1], s[1], e[1]);
+                const bool l2 = extractCsysLine(refs[2], partDoc, assyDoc, currentWb, p[2], d[2], s[2], e[2]);
+                if (l0 && l1 && l2) {
+                    double M[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+                    double rhs[3] = {0, 0, 0};
+                    for (int i = 0; i < 3; ++i) {
+                        const Vec3 u = d[i].normalized();
+                        const double uu[3] = {u.x, u.y, u.z};
+                        const double pp[3] = {p[i].x, p[i].y, p[i].z};
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) {
+                                const double proj = (r == c ? 1.0 : 0.0) - uu[r] * uu[c];
+                                M[r][c] += proj;
+                                rhs[r] += proj * pp[c];
+                            }
+                        }
+                    }
+                    Vec3 corner = (p[0] + p[1] + p[2]) / 3.0;
+                    solve3x3LinearSystem(M, rhs, corner);
+                    for (int i = 0; i < 3; ++i) {
+                        if ((s[i] - corner).lengthSq() > (e[i] - corner).lengthSq() + 1e-5) d[i] = -d[i];
+                    }
+                    const Vec3 xAx = d[0].normalized();
+                    Vec3 vProj = d[1] - xAx * d[1].dot(xAx);
+                    if (vProj.lengthSq() < 1e-10) vProj = d[2] - xAx * d[2].dot(xAx);
+                    if (vProj.lengthSq() < 1e-10) {
+                        const Vec3 alt = (std::abs(xAx.z) < 0.85) ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+                        vProj = alt - xAx * alt.dot(xAx);
+                    }
+                    const Vec3 yAx = vProj.normalized();
+                    const Vec3 zAx = xAx.cross(yAx).normalized();
+                    base = CoordinateSystem{corner, xAx, zAx.cross(xAx).normalized(), zAx};
+                    if (statusOut) *statusOut = QStringLiteral("已求解三边交汇角点与右手正交三轴");
+                }
+            }
+        } else if (statusOut) {
+            *statusOut = QStringLiteral("已选 %1/3 个图元 — 请继续点选满 3 条边或 3 个平面").arg(refs.size());
+        }
+        return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
+    }
+
+    if (method == 4) {
+        // Three Points (Origin P0 + X Point P1 + XY Plane Point P2)
+        const auto r0 = panel->collectorRefs("csysPt0Ref");
+        const auto r1 = panel->collectorRefs("csysPt1Ref");
+        const auto r2 = panel->collectorRefs("csysPt2Ref");
+        Vec3 p0 = base.origin, p1 = base.origin + base.xAxis * 10.0, p2 = base.origin + base.yAxis * 10.0;
+        const bool ok0 = !r0.empty() && extractCsysPoint(r0.front(), partDoc, assyDoc, currentWb, p0);
+        const bool ok1 = !r1.empty() && extractCsysPoint(r1.front(), partDoc, assyDoc, currentWb, p1);
+        const bool ok2 = !r2.empty() && extractCsysPoint(r2.front(), partDoc, assyDoc, currentWb, p2);
+        if (ok0) base.origin = p0;
+        if (ok0 && ok1 && (p1 - p0).lengthSq() > 1e-10) {
+            const Vec3 xAx = (p1 - p0).normalized();
+            Vec3 zRaw = ok2 ? xAx.cross(p2 - p0) : Vec3{0, 0, 0};
+            if (zRaw.lengthSq() < 1e-10) {
+                const Vec3 up = (std::abs(xAx.z) < 0.85) ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+                zRaw = xAx.cross(up);
+            }
+            const Vec3 zAx = zRaw.normalized();
+            base = CoordinateSystem{p0, xAx, zAx.cross(xAx).normalized(), zAx};
+            if (statusOut) {
+                *statusOut = ok2
+                    ? QStringLiteral("已按三点构建右手正交坐标系")
+                    : QStringLiteral("已定原点与 +XC 方向，可继续点选第 3 点确定 XY 平面");
+            }
+        } else if (statusOut) {
+            *statusOut = QStringLiteral("请依次点选原点 P0、+XC 方向点 P1、XY 平面点 P2");
+        }
+        return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
+    }
+
+    // Method 5: Single Planar Face / Cylindrical Hole / Circular Edge Auto-Align
+    const auto aRefs = panel->collectorRefs("csysAutoRef");
+    if (!aRefs.empty()) {
+        CoordinateSystem af;
+        if (extractCsysPlaneOrAxis(aRefs.front(), partDoc, assyDoc, currentWb, af)) {
+            base = af;
+            if (statusOut) *statusOut = QStringLiteral("已自动对齐所选表面法向或孔轴圆心");
+        }
+    } else if (statusOut) {
+        *statusOut = QStringLiteral("点选任意平面、圆柱孔壁或圆弧边即可一键对齐");
+    }
+    return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
 }
 
 // CadExchange's plain IGESControl writer transfers geometry only. XCAF also transfers display attributes.
@@ -1308,6 +1853,128 @@ SafeTag MainWindow::selectedComponentTag() const {
     return kNullTag;
 }
 
+SafeTag MainWindow::resolveEditableLeafComponent(SafeTag tagOrSubAssy) const {
+    if (!assyDoc_) return kNullTag;
+    auto ancestorsUnsuppressed = [this](const AssemblyComponent& c) {
+        const auto* p = assyDoc_->findComponent(c.parentComponentTag);
+        int guard = 0;
+        while (p && guard++ < 128) {
+            if (p->suppressed) return false;
+            p = assyDoc_->findComponent(p->parentComponentTag);
+        }
+        return true;
+    };
+
+    auto resolveNode = [&](SafeTag nodeTag) -> SafeTag {
+        const auto* comp = assyDoc_->findComponent(nodeTag);
+        if (!comp || comp->suppressed || !ancestorsUnsuppressed(*comp)) return kNullTag;
+        if (!comp->isSubAssemblyNode && comp->part) return comp->instanceTag;
+        if (comp->isSubAssemblyNode) {
+            std::vector<SafeTag> queue{comp->instanceTag};
+            std::set<SafeTag> visited{comp->instanceTag};
+            for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+                const SafeTag curParent = queue[qi];
+                for (const auto& child : assyDoc_->components()) {
+                    if (child.parentComponentTag != curParent || child.suppressed) continue;
+                    if (!child.isSubAssemblyNode && child.part) return child.instanceTag;
+                    if (child.isSubAssemblyNode && visited.insert(child.instanceTag).second) {
+                        queue.push_back(child.instanceTag);
+                    }
+                }
+            }
+        }
+        return kNullTag;
+    };
+
+    if (tagOrSubAssy != kNullTag) {
+        return resolveNode(tagOrSubAssy);
+    }
+    const SafeTag sel = selectedComponentTag();
+    if (sel != kNullTag) {
+        if (const SafeTag resolved = resolveNode(sel)) return resolved;
+    }
+    for (const auto& comp : assyDoc_->components()) {
+        if (comp.part && !comp.suppressed && !comp.isSubAssemblyNode && ancestorsUnsuppressed(comp)) {
+            return comp.instanceTag;
+        }
+    }
+    return kNullTag;
+}
+
+void MainWindow::openComponentOrSubAssemblyInNewPartTab(SafeTag instTag) {
+    if (!assyDoc_ || instTag == kNullTag) return;
+    const auto* comp = assyDoc_->findComponent(instTag);
+    if (!comp) return;
+    if (!comp->isSubAssemblyNode && comp->part) {
+        for (int i = 0; i < documentTabCount(); ++i) {
+            if (docTabs_[i].kind == WorkspaceTabKind::Part &&
+                docTabs_[i].partIndex >= 0 &&
+                openParts_[docTabs_[i].partIndex] == comp->part) {
+                activateDocumentTab(i);
+                setStatusPrompt("已切换至独立零件建模标签页 · " + QString::fromStdString(comp->part->partName()));
+                return;
+            }
+        }
+        auto it = std::find(openParts_.begin(), openParts_.end(), comp->part);
+        const int pi = static_cast<int>(it - openParts_.begin());
+        if (it == openParts_.end()) openParts_.push_back(comp->part);
+        appendTab({{}, comp->part->partName(), WorkspaceTabKind::Part, pi});
+        viewport3D_->setWcsFrame(comp->part->wcs());
+        setStatusPrompt("已在独立标签页打开零件建模 · " + QString::fromStdString(comp->part->partName()));
+        return;
+    }
+
+    // Sub-assembly: merge all unsuppressed descendant leaf bodies into a multi-body PartDocument tab
+    std::vector<SafeTag> queue{comp->instanceTag};
+    std::set<SafeTag> subtree{comp->instanceTag};
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const SafeTag cur = queue[qi];
+        for (const auto& child : assyDoc_->components()) {
+            if (child.parentComponentTag == cur && !child.suppressed && subtree.insert(child.instanceTag).second) {
+                queue.push_back(child.instanceTag);
+            }
+        }
+    }
+
+    const RigidTransform subInv = assyDoc_->effectiveTransform(*comp).inverse();
+    std::vector<ImportedStepItem> mergedItems;
+    for (const auto& child : assyDoc_->components()) {
+        if (child.isSubAssemblyNode || !child.part || child.suppressed || !subtree.contains(child.instanceTag)) continue;
+        const RigidTransform relXf = subInv.compose(assyDoc_->effectiveTransform(child));
+        for (const auto& b : child.part->activeBodies()) {
+            if (b.brep.isNull()) continue;
+            ImportedStepItem item;
+            item.name = b.name.empty() ? child.instanceName : (child.instanceName + "_" + b.name);
+            item.body = b.brep.transformed(relXf);
+            const auto props = child.part->layers().objectProps(b.bodyTag);
+            if (props.hasCustomColor) {
+                item.hasColor = true;
+                item.color = props.color;
+            }
+            item.faceColors = props.faceColors;
+            mergedItems.push_back(std::move(item));
+        }
+    }
+    if (mergedItems.empty()) {
+        setStatusPrompt("所选子装配没有可合并的几何实体");
+        return;
+    }
+    auto mergedPart = std::make_shared<PartDocument>(comp->instanceName, defaultUnits_);
+    std::string err;
+    if (!appendImportedItems(*mergedPart, mergedItems, err)) {
+        setStatusPrompt(QString::fromStdString(err.empty() ? "提取子装配几何失败" : err));
+        return;
+    }
+    mergedPart->recenterDefaultDatumCsysToGeometry(false);
+    const int pi = static_cast<int>(openParts_.size());
+    openParts_.push_back(mergedPart);
+    appendTab({{}, mergedPart->partName(), WorkspaceTabKind::Part, pi});
+    viewport3D_->setWcsFrame(mergedPart->wcs());
+    setStatusPrompt(QStringLiteral("已将子装配【%1】提取为多实体零件建模（共 %2 个体）")
+        .arg(QString::fromStdString(comp->instanceName))
+        .arg(mergedPart->activeBodies().size()));
+}
+
 void MainWindow::finishWorkPart() {
     if (!parentPartDoc_) return;
     assyDoc_->setActiveWorkComponent(kNullTag);
@@ -1317,6 +1984,7 @@ void MainWindow::finishWorkPart() {
     partDoc_ = std::move(parentPartDoc_);
     viewport3D_->setPartDocument(partDoc_.get());
     draftingCanvas_->setSourceDocuments(partDoc_.get(), assyDoc_.get());
+    if (auto* btn = winState(this).returnToAssyNavBtn) btn->setVisible(false);
 }
 
 void MainWindow::activateWorkPart(SafeTag tag) {
@@ -1325,16 +1993,22 @@ void MainWindow::activateWorkPart(SafeTag tag) {
         refreshAllNavigatorsAndViewport();
         return;
     }
+    const auto* clickedNode = assyDoc_ ? assyDoc_->findComponent(tag) : nullptr;
+    const SafeTag resolvedTag = resolveEditableLeafComponent(tag);
+    if (!resolvedTag) {
+        setStatusPrompt("请选择包含有效几何的零件或最小子装配");
+        return;
+    }
     if (!parentPartDoc_ && currentWorkbench_ != AppWorkbench::Assemblies)
         switchWorkbench(AppWorkbench::Assemblies);
     if (blockUiPanel_->isCommandActive()) onBlockUiCancel();
-    auto* comp = assyDoc_->findComponent(tag);
+    auto* comp = assyDoc_->findComponent(resolvedTag);
     if (!comp || !comp->part || comp->isSubAssemblyNode || comp->suppressed) {
         setStatusPrompt("请选择未抑制的零件实例");
         return;
     }
-    if (parentPartDoc_ && tag != assyDoc_->activeWorkComponentTag()) activateWorkPart(kNullTag);
-    if (!assyDoc_->setActiveWorkComponent(tag)) {
+    if (parentPartDoc_ && resolvedTag != assyDoc_->activeWorkComponentTag()) activateWorkPart(kNullTag);
+    if (!assyDoc_->setActiveWorkComponent(resolvedTag)) {
         setStatusPrompt("请选择未抑制的零件实例");
         return;
     }
@@ -1344,10 +2018,18 @@ void MainWindow::activateWorkPart(SafeTag tag) {
     viewport3D_->clearDisplayedComponentDof();
     viewport3D_->clearGeometryDefectMarkers();
     viewport3D_->setPartDocument(partDoc_.get());
-    viewport3D_->setContextAssemblyForWorkPart(assyDoc_.get(), tag);
+    viewport3D_->setContextAssemblyForWorkPart(assyDoc_.get(), resolvedTag);
+    if (auto* btn = winState(this).returnToAssyNavBtn) btn->setVisible(true);
     switchWorkbench(AppWorkbench::Modeling);
     refreshAllNavigatorsAndViewport();
-    setStatusPrompt("原位编辑 · " + QString::fromStdString(comp->instanceName));
+    if (clickedNode && clickedNode->isSubAssemblyNode) {
+        setStatusPrompt(QStringLiteral("原位建模 · 子装配【%1】→ 工作部件【%2】 · 双击空白处或点击【返回总成】退出")
+            .arg(QString::fromStdString(clickedNode->instanceName),
+                 QString::fromStdString(comp->instanceName)));
+    } else {
+        setStatusPrompt(QStringLiteral("原位建模 · %1 · 双击空白处或点击【返回总成】退出")
+            .arg(QString::fromStdString(comp->instanceName)));
+    }
 }
 
 void MainWindow::leaveDocument() {
@@ -2114,6 +2796,10 @@ void MainWindow::setupCentralWorkspace() {
 
     viewport3D_ = new Viewport3D(viewportStack);
     connect(viewport3D_, &Viewport3D::assemblyComponentDoubleClicked, this, &MainWindow::activateWorkPart);
+    connect(viewport3D_, &Viewport3D::datumCsysDoubleClicked, this, [this](SafeTag datumFeatureTag) {
+        if (viewport3D_->isInSketchTask()) return;
+        openBlockUiForCommand("UG_DATUM_CSYS", currentWorkbench_ == AppWorkbench::Assemblies ? kNullTag : datumFeatureTag);
+    });
     viewport3D_->setPartDocument(partDoc_.get());
     connect(viewport3D_, &Viewport3D::nurbsPoleMoved, this,
             [this](int, int, const Vec3&, const NurbsControlGrid& grid) {
@@ -2202,7 +2888,29 @@ void MainWindow::setupCentralWorkspace() {
         onBlockUiPreviewChanged();
     });
     connect(viewport3D_, &Viewport3D::wcsFrameChanged, this, [this](const CoordinateSystem& frame) {
-        partDoc_->setWcs(frame);
+        if (blockUiPanel_ && blockUiPanel_->isCommandActive() &&
+            blockUiPanel_->activeCommandId() == QStringLiteral("UG_DATUM_CSYS")) {
+            if (winState(this).csysSyncingGuard) return;
+            winState(this).csysSyncingGuard = true;
+            winState(this).csysBaseFrame = frame;
+            winState(this).csysAxisAdjust = RigidTransform::identity();
+            {
+                QSignalBlocker blk(blockUiPanel_);
+                blockUiPanel_->setTextValue("ox", QString::number(frame.origin.x, 'f', 3));
+                blockUiPanel_->setTextValue("oy", QString::number(frame.origin.y, 'f', 3));
+                blockUiPanel_->setTextValue("oz", QString::number(frame.origin.z, 'f', 3));
+                blockUiPanel_->setTextValue("offsetZMm", QStringLiteral("0.0"));
+                blockUiPanel_->setTextValue("rotZDeg", QStringLiteral("0.0"));
+            }
+            onBlockUiPreviewChanged();
+            winState(this).csysSyncingGuard = false;
+            return;
+        }
+        if (currentWorkbench_ == AppWorkbench::Assemblies) {
+            if (assyDoc_) assyDoc_->setReferenceCsys(frame);
+        } else {
+            partDoc_->setWcs(frame);
+        }
     });
     connect(viewport3D_, &Viewport3D::middleButtonClicked, this, [this] {
         if (!blockUiPanel_->isCommandActive()) return;
@@ -2248,7 +2956,26 @@ void MainWindow::setupCentralWorkspace() {
             for (auto id : {"UG_SKETCH_PROFILE", "UG_SKETCH_LINE", "UG_SKETCH_CIRCLE", "UG_SKETCH_ARC",
                             "UG_SKETCH_QUICK_TRIM", "UG_SKETCH_CONSTRAINT", "UG_SKETCH_DIMENSION", "UG_SKETCH_FINISH"}) add(id);
         } else if (hit) {
+            if (currentWorkbench_ == AppWorkbench::Assemblies && hit->componentInstanceTag != kNullTag) {
+                const SafeTag instTag = hit->componentInstanceTag;
+                menu.addAction(VectorIcons::icon(CadIconId::AppModeling, themeMode_ == ThemeMode::HorizonDark),
+                               QStringLiteral("设为工作部件进入原位建模"), this, [this, instTag] {
+                    activateWorkPart(instTag);
+                });
+                menu.addAction(VectorIcons::icon(CadIconId::UiDocPart, themeMode_ == ThemeMode::HorizonDark),
+                               QStringLiteral("在独立标签页打开零件建模"), this, [this, instTag] {
+                    openComponentOrSubAssemblyInNewPartTab(instTag);
+                });
+                menu.addSeparator();
+            } else if (parentPartDoc_ != nullptr) {
+                menu.addAction(VectorIcons::icon(CadIconId::AppAssembly, themeMode_ == ThemeMode::HorizonDark),
+                               QStringLiteral("返回总成装配"), this, [this] {
+                    activateWorkPart(kNullTag);
+                });
+                menu.addSeparator();
+            }
             add("UG_ANALYZE_MEASURE");
+            add("UG_DATUM_CSYS", "设置 / 移动基准坐标系…");
             add("UG_EDIT_OBJECT_DISPLAY", "单面与对象着色");
             add("UG_EDIT_MOVE_OBJECT");
             add("UG_SKETCH_CREATE", "在此平面新建草图");
@@ -2260,6 +2987,14 @@ void MainWindow::setupCentralWorkspace() {
             add("UG_INFO_OBJECT");
             add("UG_EDIT_DELETE", "删除 (Delete)");
         } else {
+            if (parentPartDoc_ != nullptr) {
+                menu.addAction(VectorIcons::icon(CadIconId::AppAssembly, themeMode_ == ThemeMode::HorizonDark),
+                               QStringLiteral("返回总成装配"), this, [this] {
+                    activateWorkPart(kNullTag);
+                });
+                menu.addSeparator();
+            }
+            add("UG_DATUM_CSYS", "设置 / 移动基准坐标系…");
             for (auto id : {"UG_VIEW_FIT", "UG_VIEW_SNAP_ORTHO", "UG_VIEW_TRIMETRIC", "UG_VIEW_ISOMETRIC",
                             "UG_VIEW_SHADED_EDGES", "UG_VIEW_WIREFRAME_DIMMED", "UG_VIEW_SECTION_TOGGLE",
                             "UG_EDIT_UNBLANK_ALL_OF_PART", "UG_EDIT_UNDO", "UG_TOOLS_REPEAT_LAST_COMMAND"}) add(id);
@@ -2633,6 +3368,15 @@ void MainWindow::setupLeftResourceBar() {
 
     auto* titleRow = new QHBoxLayout();
     titleRow->addWidget(heading(QStringLiteral("部件导航器"), partNavPage), 1);
+    auto* retAssyBtn = new QPushButton(QStringLiteral("↩ 返回总成"), partNavPage);
+    retAssyBtn->setObjectName("ReturnToAssemblyNavBtn");
+    retAssyBtn->setCursor(Qt::PointingHandCursor);
+    retAssyBtn->setFixedHeight(ds::size::compactH);
+    retAssyBtn->setToolTip(QStringLiteral("退出工作部件原位建模，返回上层总成装配视图"));
+    retAssyBtn->setVisible(false);
+    connect(retAssyBtn, &QPushButton::clicked, this, [this] { activateWorkPart(kNullTag); });
+    winState(this).returnToAssyNavBtn = retAssyBtn;
+    titleRow->addWidget(retAssyBtn);
     auto treeAction = [&](CadIconId icon, const QString& tip, bool expand) {
         auto* button = new QToolButton(partNavPage);
         button->setAutoRaise(true);
@@ -2775,10 +3519,25 @@ void MainWindow::setupLeftResourceBar() {
     auto* assyPage = new QWidget(resourceTabs_);
     auto* asVBox = new QVBoxLayout(assyPage);
     asVBox->setContentsMargins(4, 4, 4, 4);
-    asVBox->addWidget(heading(QStringLiteral("装配组件树"), assyPage));
+    auto* assyTitleRow = new QHBoxLayout();
+    assyTitleRow->addWidget(heading(QStringLiteral("装配组件树"), assyPage), 1);
+    auto* enterModelBtn = new QPushButton(QStringLiteral("进入原位建模"), assyPage);
+    enterModelBtn->setObjectName("EnterWorkPartModelingBtn");
+    enterModelBtn->setCursor(Qt::PointingHandCursor);
+    enterModelBtn->setFixedHeight(ds::size::compactH);
+    enterModelBtn->setToolTip(QStringLiteral("将所选零件或最小子装配激活为工作部件，进入三维建模状态（也可直接双击节点或视口实体）"));
+    connect(enterModelBtn, &QPushButton::clicked, this, [this] {
+        const SafeTag leaf = resolveEditableLeafComponent(selectedComponentTag());
+        if (leaf != kNullTag) activateWorkPart(leaf);
+        else setStatusPrompt(QStringLiteral("请先打开或装入包含几何实体的装配组件"));
+    });
+    winState(this).enterWorkPartNavBtn = enterModelBtn;
+    assyTitleRow->addWidget(enterModelBtn);
+    asVBox->addLayout(assyTitleRow);
     assyNavTree_ = new QTreeWidget(assyPage);
     assyNavTree_->setHeaderLabels({"组件实例", "材质 / 状态"});
     assyNavTree_->setObjectName("UgAssemblyNavigator");
+    assyNavTree_->setExpandsOnDoubleClick(false);
     configureTree(assyNavTree_, 106, QHeaderView::Interactive);
     assyNavTree_->setIndentation(12);
     assyNavTree_->setStyleSheet("QTreeWidget::item { padding: 3px 0; }");
@@ -2790,24 +3549,52 @@ void MainWindow::setupLeftResourceBar() {
     assyNavTree_->setItemDelegateForColumn(1, new AssemblyMaterialDelegate(assyNavTree_, themeMode_));
     bindTreeDelete(assyNavTree_);
     connect(assyNavTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
-        if (!item || currentWorkbench_ != AppWorkbench::Assemblies) return;
-        TopoRef ref;
-        ref.kind = SubshapeKind::Solid;
-        ref.componentInstanceTag = item->data(0, Qt::UserRole).toULongLong();
-        const auto* c = assyDoc_->findComponent(ref.componentInstanceTag);
-        if (c && c->part) {
-            if (const auto* b = c->part->primarySolidBody()) {
+        if (!item) return;
+        if (currentWorkbench_ != AppWorkbench::Assemblies && !parentPartDoc_) return;
+        const SafeTag clickedTag = item->data(0, Qt::UserRole).toULongLong();
+        const auto* c = assyDoc_->findComponent(clickedTag);
+        if (currentWorkbench_ != AppWorkbench::Assemblies) return;
+        std::vector<TopoRef> refs;
+        auto pushCompRef = [&](const AssemblyComponent& comp) {
+            if (!comp.part || comp.isSubAssemblyNode || comp.suppressed) return;
+            TopoRef ref;
+            ref.kind = SubshapeKind::Solid;
+            ref.componentInstanceTag = comp.instanceTag;
+            if (const auto* b = comp.part->primarySolidBody()) {
                 ref.sceneBodyTag = b->bodyTag;
                 ref.bodyFeatureTag = b->ownerFeatureTag;
             }
+            refs.push_back(ref);
+        };
+        if (c) {
+            if (!c->isSubAssemblyNode) {
+                pushCompRef(*c);
+            } else {
+                std::vector<SafeTag> q{c->instanceTag};
+                std::set<SafeTag> seen{c->instanceTag};
+                for (std::size_t qi = 0; qi < q.size(); ++qi) {
+                    for (const auto& child : assyDoc_->components()) {
+                        if (child.parentComponentTag != q[qi] || child.suppressed) continue;
+                        if (child.isSubAssemblyNode && seen.insert(child.instanceTag).second) q.push_back(child.instanceTag);
+                        else pushCompRef(child);
+                    }
+                }
+            }
         }
-        viewport3D_->setCurrentSelection(c ? std::vector<TopoRef>{ref} : std::vector<TopoRef>{});
-        if (c && blockUiPanel_->isCommandActive() && (blockUiPanel_->activeCommandId() == "UG_ASSY_CUT" ||
+        viewport3D_->setCurrentSelection(refs);
+        if (!refs.empty() && blockUiPanel_->isCommandActive() && (blockUiPanel_->activeCommandId() == "UG_ASSY_CUT" ||
             blockUiPanel_->activeCommandId() == "UG_ASSY_WAVE_LINKER" || isEngineeringDiagnostic(blockUiPanel_->activeCommandId())))
-            if (auto* collector = blockUiPanel_->activeCollector()) collector->addOrToggleRef(ref);
+            if (auto* collector = blockUiPanel_->activeCollector()) collector->addOrToggleRef(refs.front());
     });
     connect(assyNavTree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
-        if (item) activateWorkPart(item->data(0, Qt::UserRole).toULongLong());
+        if (!item) return;
+        const SafeTag tag = item->data(0, Qt::UserRole).toULongLong();
+        if (tag == kNullTag) {
+            if (parentPartDoc_) activateWorkPart(kNullTag);
+            return;
+        }
+        if (item->childCount() > 0 && !item->isExpanded()) item->setExpanded(true);
+        activateWorkPart(tag);
     });
     assyNavTree_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(assyNavTree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
@@ -2818,13 +3605,24 @@ void MainWindow::setupLeftResourceBar() {
         const SafeTag instTag = static_cast<SafeTag>(item->data(0, Qt::UserRole).toULongLong());
         auto* comp = assyDoc_->findComponent(instTag);
         QMenu menu(this);
-        menu.addAction("返回总成装配", this, [this] { executeCommand("UG_ASSY_RETURN_PARENT"); });
+        if (parentPartDoc_) {
+            menu.addAction("↩ 返回总成装配", this, [this] { executeCommand("UG_ASSY_RETURN_PARENT"); });
+            menu.addSeparator();
+        }
+        menu.addAction("设置 / 移动装配基准坐标系…", this, [this] {
+            if (parentPartDoc_) activateWorkPart(kNullTag);
+            openBlockUiForCommand("UG_DATUM_CSYS", kNullTag);
+        });
         menu.addAction("新建子装配分组", this, [this] { executeCommand("UG_ASSY_NEW_SUBASSEMBLY"); });
         if (!comp) {
             menu.exec(assyNavTree_->viewport()->mapToGlobal(pos));
             return;
         }
-        menu.addAction("设为工作部件原位建模 (Make Work Part)", this, [this, instTag] { activateWorkPart(instTag); });
+        menu.addSeparator();
+        menu.addAction(comp->isSubAssemblyNode ? "激活此子装配内零件进入原位建模" : "设为工作部件原位建模",
+                       this, [this, instTag] { activateWorkPart(instTag); });
+        menu.addAction(comp->isSubAssemblyNode ? "将子装配提取为多实体零件建模 (新标签页)" : "在独立零件标签页打开建模",
+                       this, [this, instTag] { openComponentOrSubAssemblyInNewPartTab(instTag); });
         menu.addAction("显示剩余自由度 (Show DOF)", this, [this] { executeCommand("UG_ASSY_SHOW_DOF"); });
         menu.addAction("替换组件...", this, [this] { executeCommand("UG_ASSY_REPLACE_COMPONENT"); });
         menu.addAction(comp->suppressed ? "取消抑制" : "抑制组件", this, [this, instTag] {
@@ -3165,6 +3963,14 @@ void MainWindow::applyShellTheme() {
         .arg(p.textSecondary.name()));
     for (auto* title : resourceTabs_->findChildren<QLabel*>("NavigatorTitle"))
         title->setStyleSheet(QStringLiteral("color:%1; font-size:10pt; font-weight:600;").arg(p.textPrimary.name()));
+    const QString navPillCss = QStringLiteral(
+        "QPushButton {background:%1; color:%2; border:1px solid %3; border-radius:4px; padding:0 8px; font-size:8pt; font-weight:600;}"
+        "QPushButton:hover {background:%4; border-color:%5;}"
+        "QPushButton:disabled {background:%6; color:%7; border-color:%8;}")
+        .arg(p.accentSubtle.name(), p.accentText.name(), capBorder.name(), p.checked.name(),
+             p.focusRing.name(), p.chrome.name(), p.textDisabled.name(), p.borderSubtle.name());
+    if (auto* btn = winState(this).returnToAssyNavBtn) btn->setStyleSheet(navPillCss);
+    if (auto* btn = winState(this).enterWorkPartNavBtn) btn->setStyleSheet(navPillCss);
     centralStack_->widget(0)->setStyleSheet(QStringLiteral(R"(
         QWidget#GatewayWindow, QScrollArea#GatewayScroll {background:%1;}
         QFrame#GatewayHeroCard {background:%2; border:1px solid %3; border-radius:12px;}
@@ -3225,11 +4031,37 @@ void MainWindow::applyShellTheme() {
 // Workbench Switching & Multi-Body Navigator Refresh
 // ============================================================================
 void MainWindow::switchWorkbench(AppWorkbench wb) {
-    const bool editInAssembly = parentPartDoc_ && wb != AppWorkbench::Assemblies &&
-                                wb != AppWorkbench::Gateway && wb != AppWorkbench::Drafting;
+    bool editInAssembly = parentPartDoc_ && wb != AppWorkbench::Assemblies &&
+                          wb != AppWorkbench::Gateway && wb != AppWorkbench::Drafting;
     if (parentPartDoc_ && !editInAssembly) {
         leaveDocument();
         refreshAllNavigatorsAndViewport();
+    }
+    bool autoEnteredWorkPart = false;
+    std::string autoEnteredCompName;
+    if (!editInAssembly && !parentPartDoc_ &&
+        activeDocTabIndex_ >= 0 && activeDocTabIndex_ < documentTabCount() &&
+        docTabs_[activeDocTabIndex_].kind == WorkspaceTabKind::Assembly &&
+        assyDoc_ && !assyDoc_->components().empty() &&
+        (wb == AppWorkbench::Modeling || wb == AppWorkbench::SketchTask ||
+         wb == AppWorkbench::ShapeStudio || wb == AppWorkbench::SheetMetal ||
+         wb == AppWorkbench::PmiAnalysis)) {
+        const SafeTag leaf = resolveEditableLeafComponent(selectedComponentTag());
+        if (leaf != kNullTag) {
+            if (blockUiPanel_ && blockUiPanel_->isCommandActive()) onBlockUiCancel();
+            if (auto* comp = assyDoc_->findComponent(leaf); comp && comp->part && assyDoc_->setActiveWorkComponent(leaf)) {
+                parentPartDoc_ = partDoc_;
+                partDoc_ = comp->part;
+                viewport3D_->clearSelection();
+                viewport3D_->clearDisplayedComponentDof();
+                viewport3D_->clearGeometryDefectMarkers();
+                viewport3D_->setPartDocument(partDoc_.get());
+                viewport3D_->setContextAssemblyForWorkPart(assyDoc_.get(), leaf);
+                editInAssembly = true;
+                autoEnteredWorkPart = true;
+                autoEnteredCompName = comp->instanceName;
+            }
+        }
     }
     if (wb != AppWorkbench::Gateway && !editInAssembly) {
         const auto kind = wb == AppWorkbench::Assemblies ? WorkspaceTabKind::Assembly :
@@ -3330,6 +4162,13 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
             }
         }
         viewport3D_->update();
+    }
+    if (auto* btn = winState(this).returnToAssyNavBtn) btn->setVisible(parentPartDoc_ != nullptr);
+    if (auto* btn = winState(this).enterWorkPartNavBtn) btn->setEnabled(assyDoc_ && !assyDoc_->components().empty());
+    if (autoEnteredWorkPart) {
+        refreshAllNavigatorsAndViewport(false);
+        setStatusPrompt(QStringLiteral("原位建模 · %1 · 可在装配导航双击切换其他零件，或点击【返回总成】退出")
+            .arg(QString::fromStdString(autoEnteredCompName)));
     }
 }
 
@@ -4137,8 +4976,9 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     winState(this).savedAssyTransforms.clear();
 
     // PMI and sketch panels currently write live annotations or geometry during preview.
-    const bool readOnlyPreview = isNonFeatureInteractivePanelCmd(commandId) &&
-        !commandId.startsWith("UG_SKETCH_") && !commandId.startsWith("UG_PMI_");
+    const bool readOnlyPreview = (isNonFeatureInteractivePanelCmd(commandId) &&
+        !commandId.startsWith("UG_SKETCH_") && !commandId.startsWith("UG_PMI_")) ||
+        commandId == QStringLiteral("UG_DATUM_CSYS");
     previewUndoMark_ = readOnlyPreview ? 0 :
         partDoc_->undoManager().setMark(
         UndoVisibility::InternalMark, "DialogPreview", partDoc_->serializeForUndoMark());
@@ -4715,14 +5555,271 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         blockUiPanel_->addEnumCombo(g, "axisPreset", "默认轴向", {"ZC 轴", "XC 轴", "YC 轴", "当前工具栏矢量方向"}, 0);
     }
     else if (commandId == "UG_DATUM_CSYS") {
-        auto* g = blockUiPanel_->addBlockGroup("右手正交基准坐标系 (Datum CSYS)");
-        auto* col = blockUiPanel_->addCollector(g, "originRef", "点选原点附着面或顶点 (可选)", SubshapeKind::Face, false);
-        if (!preSelection.empty()) col->setSelectedRefs({preSelection.front()});
-        const Vec3 defO = jsonVec3(existingPj.value("origin", json::array()), {0.0, 0.0, 0.0});
-        blockUiPanel_->addExpressionField(g, "ox", "原点 XC", QString::number(defO.x), "mm");
-        blockUiPanel_->addExpressionField(g, "oy", "原点 YC", QString::number(defO.y), "mm");
-        blockUiPanel_->addExpressionField(g, "oz", "原点 ZC", QString::number(defO.z), "mm");
-        blockUiPanel_->addExpressionField(g, "rotZDeg", "绕 ZC 旋转角", "0.0", "deg");
+        auto& st = winState(this);
+        st.csysPriorWcsVisible = viewport3D_->isWcsVisible();
+        st.csysPriorWcsFrame = viewport3D_->wcsFrame();
+        st.csysAxisAdjust = RigidTransform::identity();
+
+        CoordinateSystem initFrame = CoordinateSystem::worldXY();
+        if (currentWorkbench_ == AppWorkbench::Assemblies) {
+            initFrame = assyDoc_ ? assyDoc_->referenceCsys() : viewport3D_->wcsFrame();
+        } else if (editFeatureTag != kNullTag) {
+            bool foundDatum = false;
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.featureTag == editFeatureTag) {
+                    initFrame = d.csys;
+                    foundDatum = true;
+                    break;
+                }
+            }
+            if (!foundDatum) {
+                const auto& cj = existingPj.contains("csys") ? existingPj["csys"] : existingPj;
+                initFrame.origin = jsonVec3(cj.value("origin", json::array()), {0.0, 0.0, 0.0});
+                initFrame.xAxis = jsonVec3(cj.value("xAxis", json::array()), {1.0, 0.0, 0.0}).normalized();
+                initFrame.yAxis = jsonVec3(cj.value("yAxis", json::array()), {0.0, 1.0, 0.0}).normalized();
+                initFrame.zAxis = jsonVec3(cj.value("zAxis", json::array()), {0.0, 0.0, 1.0}).normalized();
+            }
+        } else {
+            bool foundPrimary = false;
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.kind == FeatureKind::DatumCsys) {
+                    initFrame = d.csys;
+                    foundPrimary = true;
+                    break;
+                }
+            }
+            if (!foundPrimary) initFrame = partDoc_->wcs();
+        }
+        st.csysBaseFrame = initFrame;
+
+        int defaultMethod = 0;
+        if (editFeatureTag == kNullTag) {
+            if (preSelection.size() == 2 &&
+                preSelection[0].kind == SubshapeKind::Edge &&
+                preSelection[1].kind == SubshapeKind::Edge) {
+                defaultMethod = 2;
+            } else if (preSelection.size() >= 3) {
+                defaultMethod = 3;
+            } else if (preSelection.size() == 1 &&
+                       (preSelection[0].kind == SubshapeKind::Face || preSelection[0].kind == SubshapeKind::Edge)) {
+                defaultMethod = 1;
+            }
+        }
+
+        auto* gMode = blockUiPanel_->addBlockGroup("目标与构造方式");
+        QStringList targetItems;
+        if (currentWorkbench_ == AppWorkbench::Assemblies) {
+            targetItems = {"重设装配基准系", "仅移动工作坐标系"};
+        } else if (editFeatureTag != kNullTag) {
+            targetItems = {"修改此基准坐标系"};
+        } else {
+            targetItems = {"重设主基准坐标系", "新建独立基准系", "仅移动工作坐标系"};
+        }
+        blockUiPanel_->addEnumCombo(gMode, "csysTarget", "作用目标", targetItems, 0);
+        auto* methodCb = blockUiPanel_->addEnumCombo(
+            gMode, "csysMethod", "构造方式",
+            {
+                "动态手柄 / 坐标输入",
+                "点与法向 (点+面/边)",
+                "两条线定坐标系",
+                "三线 / 三平面交点",
+                "三点定坐标系",
+                "单面 / 孔心自动对齐",
+            },
+            defaultMethod);
+
+        auto* gRefs = blockUiPanel_->addBlockGroup("几何参考拾取", "csysRefsGroup");
+        auto* cZ = blockUiPanel_->addCollector(gRefs, "csysZRef", "ZC 法向 (平面 / 圆柱面 / 边)", SubshapeKind::Face, false, SlotRole::Primary, 0);
+        blockUiPanel_->setCollectorSelectionFilter("csysZRef", SelectionFilterKind::NoFilter);
+        auto* cOrig = blockUiPanel_->addCollector(gRefs, "csysOriginRef", "原点位置 (点/圆心，可选)", SubshapeKind::Vertex, false, SlotRole::Construct, 2);
+        blockUiPanel_->setCollectorOptional("csysOriginRef", true);
+        blockUiPanel_->setCollectorSelectionFilter("csysOriginRef", SelectionFilterKind::NoFilter);
+        auto* cXHint = blockUiPanel_->addCollector(gRefs, "csysXHintRef", "XC 参考方向 (边/面，可选)", SubshapeKind::Edge, false, SlotRole::Secondary, 1);
+        blockUiPanel_->setCollectorOptional("csysXHintRef", true);
+        blockUiPanel_->setCollectorSelectionFilter("csysXHintRef", SelectionFilterKind::NoFilter);
+
+        auto* cL1 = blockUiPanel_->addCollector(gRefs, "csysLine1Ref", "第 1 条边 — 定义 +XC 轴", SubshapeKind::Edge, false, SlotRole::Primary, 0);
+        auto* cL2 = blockUiPanel_->addCollector(gRefs, "csysLine2Ref", "第 2 条边 — 定义 XY 面与交点", SubshapeKind::Edge, false, SlotRole::Secondary, 1);
+        auto* cLOv = blockUiPanel_->addCollector(gRefs, "csysOriginOverrideRef", "覆盖原点位置 (点，可选)", SubshapeKind::Vertex, false, SlotRole::Construct, 2);
+        blockUiPanel_->setCollectorOptional("csysOriginOverrideRef", true);
+        blockUiPanel_->setCollectorSelectionFilter("csysOriginOverrideRef", SelectionFilterKind::NoFilter);
+
+        auto* cTri = blockUiPanel_->addCollector(gRefs, "csysTriRefs", "依次点选 3 条边或 3 个平面", SubshapeKind::Face, true, SlotRole::Primary, 0);
+        blockUiPanel_->setCollectorSelectionFilter("csysTriRefs", SelectionFilterKind::NoFilter);
+
+        auto* cP0 = blockUiPanel_->addCollector(gRefs, "csysPt0Ref", "原点 P0 (顶点/圆心/中点)", SubshapeKind::Vertex, false, SlotRole::Primary, 0);
+        blockUiPanel_->setCollectorSelectionFilter("csysPt0Ref", SelectionFilterKind::NoFilter);
+        auto* cP1 = blockUiPanel_->addCollector(gRefs, "csysPt1Ref", "+XC 方向点 P1", SubshapeKind::Vertex, false, SlotRole::Secondary, 1);
+        blockUiPanel_->setCollectorSelectionFilter("csysPt1Ref", SelectionFilterKind::NoFilter);
+        auto* cP2 = blockUiPanel_->addCollector(gRefs, "csysPt2Ref", "XY 平面点 P2", SubshapeKind::Vertex, false, SlotRole::Construct, 2);
+        blockUiPanel_->setCollectorSelectionFilter("csysPt2Ref", SelectionFilterKind::NoFilter);
+
+        auto* cAuto = blockUiPanel_->addCollector(gRefs, "csysAutoRef", "点选平面、圆柱孔或圆弧边", SubshapeKind::Face, false, SlotRole::Primary, 0);
+        blockUiPanel_->setCollectorSelectionFilter("csysAutoRef", SelectionFilterKind::NoFilter);
+
+        {
+            QSignalBlocker initBlk(blockUiPanel_);
+            if (defaultMethod == 1 && !preSelection.empty()) cZ->setSelectedRefs({preSelection[0]});
+            else if (defaultMethod == 2 && preSelection.size() >= 2) {
+                cL1->setSelectedRefs({preSelection[0]});
+                cL2->setSelectedRefs({preSelection[1]});
+            } else if (defaultMethod == 3 && preSelection.size() >= 3) {
+                cTri->setSelectedRefs({preSelection[0], preSelection[1], preSelection[2]});
+            }
+        }
+
+        auto* gQuick = blockUiPanel_->addBlockGroup("快捷定位与轴向调整");
+        auto currentSceneBounds = [this]() -> BoundingBox3D {
+            if (currentWorkbench_ == AppWorkbench::Assemblies && assyDoc_) {
+                return assyDoc_->computeWorldBoundingBox();
+            }
+            return partDoc_->computeGeometryBounds();
+        };
+        auto moveBaseOriginTo = [this](const Vec3& newOrigin) {
+            auto& wst = winState(this);
+            wst.csysBaseFrame.origin = newOrigin;
+            {
+                QSignalBlocker blk(blockUiPanel_);
+                if (blockUiPanel_->enumIndex("csysMethod") != 0) {
+                    blockUiPanel_->setEnumIndex("csysMethod", 0);
+                }
+                blockUiPanel_->setTextValue("ox", QString::number(newOrigin.x, 'f', 3));
+                blockUiPanel_->setTextValue("oy", QString::number(newOrigin.y, 'f', 3));
+                blockUiPanel_->setTextValue("oz", QString::number(newOrigin.z, 'f', 3));
+                blockUiPanel_->setTextValue("offsetZMm", QStringLiteral("0.0"));
+            }
+            onBlockUiPreviewChanged();
+        };
+        blockUiPanel_->addActionChips(gQuick, {
+            {QStringLiteral("移至产品中心"), [currentSceneBounds, moveBaseOriginTo]() {
+                const auto bb = currentSceneBounds();
+                if (bb.valid()) moveBaseOriginTo(bb.center());
+            }},
+            {QStringLiteral("移至底面中心"), [currentSceneBounds, moveBaseOriginTo]() {
+                const auto bb = currentSceneBounds();
+                if (bb.valid()) moveBaseOriginTo({bb.center().x, bb.center().y, bb.minPt.z});
+            }},
+            {QStringLiteral("移至几何质心"), [this, currentSceneBounds, moveBaseOriginTo]() {
+                Vec3 weightedSum{0.0, 0.0, 0.0};
+                double totalVol = 0.0;
+                if (currentWorkbench_ == AppWorkbench::Assemblies && assyDoc_) {
+                    for (const auto& c : assyDoc_->components()) {
+                        if (!c.visible || c.suppressed || c.isSubAssemblyNode || !c.part) continue;
+                        const RigidTransform xf = assyDoc_->effectiveTransform(c);
+                        for (const auto& b : c.part->activeBodies()) {
+                            if (b.isSheet || b.isCurve || !c.part->layers().isObjectVisible(b.bodyTag)) continue;
+                            const auto mp = AnalysisOps::computeFastMassProperties(b.brep, b.mesh, c.part->material());
+                            if (mp.volumeMm3 > 1e-6) {
+                                weightedSum = weightedSum + xf.applyPoint(mp.centerOfGravity) * mp.volumeMm3;
+                                totalVol += mp.volumeMm3;
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& b : partDoc_->activeBodies()) {
+                        if (b.isSheet || b.isCurve || !partDoc_->layers().isObjectVisible(b.bodyTag)) continue;
+                        const auto mp = AnalysisOps::computeFastMassProperties(b.brep, b.mesh, partDoc_->material());
+                        if (mp.volumeMm3 > 1e-6) {
+                            weightedSum = weightedSum + mp.centerOfGravity * mp.volumeMm3;
+                            totalVol += mp.volumeMm3;
+                        }
+                    }
+                }
+                if (totalVol > 1e-6) moveBaseOriginTo(weightedSum / totalVol);
+                else {
+                    const auto bb = currentSceneBounds();
+                    if (bb.valid()) moveBaseOriginTo(bb.center());
+                }
+            }},
+            {QStringLiteral("归零绝对原点"), [this, moveBaseOriginTo]() {
+                winState(this).csysBaseFrame = CoordinateSystem::worldXY();
+                winState(this).csysAxisAdjust = RigidTransform::identity();
+                {
+                    QSignalBlocker blk(blockUiPanel_);
+                    blockUiPanel_->setTextValue("rotZDeg", QStringLiteral("0.0"));
+                }
+                moveBaseOriginTo({0.0, 0.0, 0.0});
+            }},
+        }, 2);
+
+        blockUiPanel_->addActionChips(gQuick, {
+            {QStringLiteral("反向 ZC 轴"), [this]() {
+                auto& wst = winState(this);
+                wst.csysAxisAdjust = wst.csysAxisAdjust.compose(
+                    RigidTransform::axisAngle({0, 0, 0}, {1, 0, 0}, std::numbers::pi));
+                onBlockUiPreviewChanged();
+            }},
+            {QStringLiteral("反向 XC 轴"), [this]() {
+                auto& wst = winState(this);
+                wst.csysAxisAdjust = wst.csysAxisAdjust.compose(
+                    RigidTransform::axisAngle({0, 0, 0}, {0, 0, 1}, std::numbers::pi));
+                onBlockUiPreviewChanged();
+            }},
+            {QStringLiteral("绕 ZC 转 90°"), [this]() {
+                auto& wst = winState(this);
+                wst.csysAxisAdjust = wst.csysAxisAdjust.compose(
+                    RigidTransform::axisAngle({0, 0, 0}, {0, 0, 1}, 0.5 * std::numbers::pi));
+                onBlockUiPreviewChanged();
+            }},
+            {QStringLiteral("循环换轴 X→Y→Z"), [this]() {
+                auto& wst = winState(this);
+                wst.csysAxisAdjust = wst.csysAxisAdjust.compose(
+                    RigidTransform::axisAngle({0, 0, 0}, Vec3{1.0, 1.0, 1.0}.normalized(), 2.0 * std::numbers::pi / 3.0));
+                onBlockUiPreviewChanged();
+            }},
+        }, 2);
+
+        auto* gCoords = blockUiPanel_->addBlockGroup("坐标偏置与姿态读数");
+        blockUiPanel_->addExpressionField(gCoords, "ox", "原点 X", QString::number(initFrame.origin.x, 'f', 3), "mm");
+        blockUiPanel_->addExpressionField(gCoords, "oy", "原点 Y", QString::number(initFrame.origin.y, 'f', 3), "mm");
+        blockUiPanel_->addExpressionField(gCoords, "oz", "原点 Z", QString::number(initFrame.origin.z, 'f', 3), "mm");
+        blockUiPanel_->addExpressionField(gCoords, "offsetZMm", "沿 ZC 偏置", "0.0", "mm");
+        blockUiPanel_->addExpressionField(gCoords, "rotZDeg", "绕 ZC 旋转", "0.0", "°");
+        blockUiPanel_->addReadOnlyInfoBox(gCoords, "csysReadoutHtml", "");
+
+        auto syncCsysMethodUi = [this, cZ, cOrig, cXHint, cL1, cL2, cLOv, cTri, cP0, cP1, cP2, cAuto](int m) {
+            blockUiPanel_->beginBatchUpdate();
+            blockUiPanel_->setGroupVisible("csysRefsGroup", m != 0);
+            cZ->setVisible(m == 1);
+            cOrig->setVisible(m == 1);
+            cXHint->setVisible(m == 1);
+            cL1->setVisible(m == 2);
+            cL2->setVisible(m == 2);
+            cLOv->setVisible(m == 2);
+            cTri->setVisible(m == 3);
+            cP0->setVisible(m == 4);
+            cP1->setVisible(m == 4);
+            cP2->setVisible(m == 4);
+            cAuto->setVisible(m == 5);
+            blockUiPanel_->setFieldRowVisible("ox", m == 0);
+            blockUiPanel_->setFieldRowVisible("oy", m == 0);
+            blockUiPanel_->setFieldRowVisible("oz", m == 0);
+            blockUiPanel_->endBatchUpdate();
+
+            if (m == 1) blockUiPanel_->activateCollector(cZ->selectedRefs().empty() ? "csysZRef" : "csysOriginRef");
+            else if (m == 2) blockUiPanel_->activateCollector(cL1->selectedRefs().empty() ? "csysLine1Ref" : "csysLine2Ref");
+            else if (m == 3) blockUiPanel_->activateCollector("csysTriRefs");
+            else if (m == 4) blockUiPanel_->activateCollector(cP0->selectedRefs().empty() ? "csysPt0Ref" : (cP1->selectedRefs().empty() ? "csysPt1Ref" : "csysPt2Ref"));
+            else if (m == 5) blockUiPanel_->activateCollector("csysAutoRef");
+            onBlockUiPreviewChanged();
+        };
+        connect(methodCb, QOverload<int>::of(&QComboBox::currentIndexChanged), methodCb, syncCsysMethodUi);
+        connect(blockUiPanel_, &BlockUiDialogPanel::resetRequested, methodCb, [this, initFrame, syncCsysMethodUi]() {
+            winState(this).csysBaseFrame = initFrame;
+            winState(this).csysAxisAdjust = RigidTransform::identity();
+            {
+                QSignalBlocker blk(blockUiPanel_);
+                blockUiPanel_->setEnumIndex("csysMethod", 0);
+                blockUiPanel_->setTextValue("ox", QString::number(initFrame.origin.x, 'f', 3));
+                blockUiPanel_->setTextValue("oy", QString::number(initFrame.origin.y, 'f', 3));
+                blockUiPanel_->setTextValue("oz", QString::number(initFrame.origin.z, 'f', 3));
+                blockUiPanel_->setTextValue("offsetZMm", QStringLiteral("0.0"));
+                blockUiPanel_->setTextValue("rotZDeg", QStringLiteral("0.0"));
+            }
+            syncCsysMethodUi(0);
+        });
+        syncCsysMethodUi(defaultMethod);
+        return;
     }
 
     // --- 6. Synchronous Modeling (ADM) ---
@@ -7169,28 +8266,9 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
     if (cid == "UG_DATUM_CSYS") {
         rec.kind = FeatureKind::DatumCsys;
         rec.name = QString("基准坐标系 (%1)").arg(partDoc_->features().size()).toStdString();
-        Vec3 o{
-            blockUiPanel_->evalDouble("ox", partDoc_->expressions(), 0.0),
-            blockUiPanel_->evalDouble("oy", partDoc_->expressions(), 0.0),
-            blockUiPanel_->evalDouble("oz", partDoc_->expressions(), 0.0),
-        };
-        CoordinateSystem csys = CoordinateSystem::worldXY();
-        csys.origin = o;
-        const auto oRefs = blockUiPanel_->collectorRefs("originRef");
-        if (!oRefs.empty() && targetBrep) {
-            if (oRefs.front().kind == SubshapeKind::Face) {
-                const int fIdx = targetBrep->resolveFaceRef(oRefs.front());
-                if (fIdx >= 1) csys = targetBrep->inspectFace(fIdx).localFrame;
-            }
-            if (oRefs.front().hasExactPickPoint) csys.origin = oRefs.front().exactPickPoint;
-        }
-        const double rz = blockUiPanel_->evalDouble("rotZDeg", partDoc_->expressions(), 0.0) * std::numbers::pi / 180.0;
-        if (std::abs(rz) > 1e-7) {
-            const RigidTransform xf = RigidTransform::axisAngle(csys.origin, csys.zAxis, rz);
-            csys.xAxis = xf.applyVector(csys.xAxis).normalized();
-            csys.yAxis = xf.applyVector(csys.yAxis).normalized();
-        }
-        rec.paramsJson = csysJson(csys).dump();
+        const CoordinateSystem csys = solveDatumCsysFromPanel(
+            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_);
+        rec.paramsJson = json{{"csys", csysJson(csys)}}.dump();
         if (outRecord) *outRecord = rec;
         return ModelingOps::makePlanarProfileFace(csys, {{{0, 0}, {30, 0}, {30, 30}, {0, 30}}});
     }
@@ -8238,6 +9316,55 @@ void MainWindow::onBlockUiPreviewChanged() {
         return;
     }
 
+    // 8b. Multi-Method Datum CSYS Live Triad Preview + Dynamic 3D Handle Sync
+    if (cid == "UG_DATUM_CSYS") {
+        viewport3D_->clearPreviewBody();
+        QString statusNote;
+        const CoordinateSystem solved = solveDatumCsysFromPanel(
+            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_, &statusNote);
+        SafeTag previewEditTag = blockUiPanel_->editingFeatureTag();
+        if (previewEditTag == kNullTag && currentWorkbench_ != AppWorkbench::Assemblies &&
+            blockUiPanel_->enumIndex("csysTarget") == 0) {
+            for (const auto& d : partDoc_->activeDatums()) {
+                if (d.kind == FeatureKind::DatumCsys) {
+                    previewEditTag = d.featureTag;
+                    break;
+                }
+            }
+        }
+        viewport3D_->setPreviewCsys(solved, previewEditTag);
+        const int method = blockUiPanel_->enumIndex("csysMethod");
+        if (method == 0) {
+            winState(this).csysSyncingGuard = true;
+            viewport3D_->setWcsFrame(solved);
+            viewport3D_->setWcsDynamicsActive(true);
+            winState(this).csysSyncingGuard = false;
+        } else {
+            viewport3D_->setWcsDynamicsActive(false);
+            QSignalBlocker blk(blockUiPanel_);
+            blockUiPanel_->setTextValue("ox", QString::number(solved.origin.x, 'f', 3));
+            blockUiPanel_->setTextValue("oy", QString::number(solved.origin.y, 'f', 3));
+            blockUiPanel_->setTextValue("oz", QString::number(solved.origin.z, 'f', 3));
+        }
+        const auto pal = ds::palette(themeMode_);
+        auto fmtV = [](const Vec3& v) {
+            return QStringLiteral("(%1, %2, %3)")
+                .arg(v.x, 0, 'f', 3).arg(v.y, 0, 'f', 3).arg(v.z, 0, 'f', 3);
+        };
+        blockUiPanel_->setInfoBoxHtml(
+            "csysReadoutHtml",
+            QStringLiteral(
+                "<div style='font-family:Consolas,monospace;font-size:8.2pt;line-height:1.42;'>"
+                "<b>原点:</b> <span style='color:%5;'>%1 mm</span><br/>"
+                "<b>+XC:</b> %2<br/>"
+                "<b>+YC:</b> %3<br/>"
+                "<b>+ZC:</b> %4</div>")
+                .arg(fmtV(solved.origin), fmtV(solved.xAxis), fmtV(solved.yAxis), fmtV(solved.zAxis),
+                     pal.accentText.name()));
+        if (!statusNote.isEmpty()) blockUiPanel_->setStatusBanner(statusNote, false);
+        return;
+    }
+
     // 9. Standard Parametric B-Rep Feature SIMPL Live Preview + Dynamic 3D Manipulator
     syncDynamicManipulator(cid, blockUiPanel_, viewport3D_, *partDoc_);
 
@@ -8445,6 +9572,75 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
         return;
     }
     const SafeTag editingTag = blockUiPanel_->editingFeatureTag();
+
+    if (committedCmd == "UG_DATUM_CSYS") {
+        const CoordinateSystem solved = solveDatumCsysFromPanel(
+            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_);
+        const int targetMode = blockUiPanel_->enumIndex("csysTarget");
+        viewport3D_->clearPreviewCsys();
+        viewport3D_->setWcsDynamicsActive(false);
+        viewport3D_->setDualSlotHighlights({}, {});
+        viewport3D_->setConstructionHighlights({});
+
+        winState(this).csysSyncingGuard = true;
+        if (currentWorkbench_ == AppWorkbench::Assemblies) {
+            if (targetMode == 0 && assyDoc_) {
+                assyDoc_->setReferenceCsys(solved);
+            }
+            viewport3D_->setWcsFrame(solved);
+            if (targetMode == 1) viewport3D_->setWcsVisible(true);
+            markTabDirty(activeDocTabIndex_);
+        } else if (editingTag != kNullTag) {
+            partDoc_->pushUndoMark("修改基准坐标系");
+            const std::string pj = json{{"csys", csysJson(solved)}}.dump();
+            partDoc_->undoManager().recordAction("UG_DATUM_CSYS", pj);
+            partDoc_->updateFeature(editingTag, pj, {}, true);
+            partDoc_->setWcs(solved);
+            viewport3D_->setWcsFrame(solved);
+            markTabDirty(activeDocTabIndex_);
+        } else if (targetMode == 0) {
+            partDoc_->pushUndoMark("重设基准坐标系");
+            const std::string pj = json{{"csys", csysJson(solved)}}.dump();
+            partDoc_->undoManager().recordAction("UG_DATUM_CSYS", pj);
+            partDoc_->setPrimaryDatumCsysFrame(solved);
+            viewport3D_->setWcsFrame(solved);
+            markTabDirty(activeDocTabIndex_);
+        } else if (targetMode == 1) {
+            FeatureRecord rec;
+            rec.kind = FeatureKind::DatumCsys;
+            rec.name = QString("基准坐标系 (%1)").arg(partDoc_->features().size()).toStdString();
+            rec.paramsJson = json{{"csys", csysJson(solved)}}.dump();
+            partDoc_->pushUndoMark(rec.name);
+            partDoc_->undoManager().recordAction("UG_DATUM_CSYS", rec.paramsJson);
+            partDoc_->addFeature(std::move(rec), true);
+            partDoc_->setWcs(solved);
+            viewport3D_->setWcsFrame(solved);
+            markTabDirty(activeDocTabIndex_);
+        } else {
+            partDoc_->pushUndoMark("移动工作坐标系");
+            partDoc_->setWcs(solved);
+            viewport3D_->setWcsFrame(solved);
+            viewport3D_->setWcsVisible(true);
+            markTabDirty(activeDocTabIndex_);
+        }
+        winState(this).csysSyncingGuard = false;
+        previewUndoMark_ = 0;
+
+        if (!keepDialogOpen) {
+            viewport3D_->hideManipulator();
+            blockUiPanel_->clearPanel();
+            blockUiPanel_->setVisible(false);
+            viewport3D_->setCursorPrompt({});
+            setStatusPrompt(QStringLiteral("基准坐标系已更新 · 原点 (%1, %2, %3) mm")
+                .arg(solved.origin.x, 0, 'f', 2)
+                .arg(solved.origin.y, 0, 'f', 2)
+                .arg(solved.origin.z, 0, 'f', 2));
+        } else {
+            openBlockUiForCommand("UG_DATUM_CSYS", kNullTag);
+        }
+        refreshAllNavigatorsAndViewport(false);
+        return;
+    }
 
     // Handle Non-Feature Interactive Panels on Commit (OK / Apply)
     if (isNonFeatureInteractivePanelCmd(committedCmd)) {
@@ -8669,6 +9865,15 @@ void MainWindow::onBlockUiCancel() {
     } else if (cancelledCmd == "UG_VIEW_SECTION_TOGGLE") {
         viewport3D_->setDynamicSectionEnabled(
             winState(this).priorSectionEnabled, winState(this).priorSectionPlane);
+    } else if (cancelledCmd == "UG_DATUM_CSYS") {
+        viewport3D_->clearPreviewCsys();
+        viewport3D_->setWcsDynamicsActive(false);
+        viewport3D_->setDualSlotHighlights({}, {});
+        viewport3D_->setConstructionHighlights({});
+        winState(this).csysSyncingGuard = true;
+        viewport3D_->setWcsFrame(winState(this).csysPriorWcsFrame);
+        viewport3D_->setWcsVisible(winState(this).csysPriorWcsVisible);
+        winState(this).csysSyncingGuard = false;
     } else if (cancelledCmd == "UG_SKETCH_CONSTRAINT" || cancelledCmd == "UG_SKETCH_PATTERN" ||
                cancelledCmd == "UG_SKETCH_MOVE_CURVE") {
         viewport3D_->clearPickedSketchEntities();
@@ -9687,9 +10892,11 @@ void CadImportJob::prepare() {
                         if (std::any_of(bodies.begin(),bodies.end(),[](const auto& b){return b.mesh.empty();}) &&
                             p->regenerateAll(&error)!=ErrorCode::Ok) return;
                         warmBodies(*p);
+                        p->recenterDefaultDatumCsysToGeometry(false);
                         if (cancelFlag) return;
                     }
                     assembly=std::move(r.value->assembly);
+                    assembly->recenterReferenceCsysToGeometry();
                     for (const auto& c:assembly->components()) if (c.part && !c.isSubAssemblyNode)
                         for (const auto& b:c.part->activeBodies()) { ++bodyCount; faces+=b.brep.faceCount(); }
                     stage=4;
@@ -9708,6 +10915,7 @@ void CadImportJob::prepare() {
         for (const auto& item:items) faces+=item.body.faceCount();
         part=std::make_shared<PartDocument>(QFileInfo(path).completeBaseName().toStdString(),units);
         if (!baseline.empty() && !part->deserializeFromJsonString(baseline,&error)) return;
+        hadPriorBodies=!baseline.empty() && !part->activeBodies().empty();
         if (cancelFlag) return;
         stage=3;
         if (items.empty()) { error="文件没有可导入的几何体"; return; }
@@ -9729,6 +10937,7 @@ void CadImportJob::prepare() {
             begin=i+1;
         }
         warmBodies(*part);
+        if (!hadPriorBodies) part->recenterDefaultDatumCsysToGeometry(false);
         stage=4;
     } catch (const Standard_Failure& failure) {
         error=failure.GetMessageString()?failure.GetMessageString():"几何解析失败";
@@ -9776,17 +10985,24 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
             job->part->undoManager().setMark(UndoVisibility::VisibleToUser,label.toStdString(),job->baseline);
             *doc=std::move(*job->part);
             markTabDirty(int(tab-docTabs_.begin()));
-            if (doc==partDoc_) refreshAllNavigatorsAndViewport(false);
+            if (doc==partDoc_) {
+                viewport3D_->setWcsFrame(partDoc_->wcs());
+                refreshAllNavigatorsAndViewport(!job->hadPriorBodies);
+            }
         }
     } else if (job->error.empty() && job->assembly) {
         const int i=int(openAssemblies_.size());
         openAssemblies_.push_back(job->assembly);
         appendTab({{},job->assembly->name(),WorkspaceTabKind::Assembly,-1,i});
+        viewport3D_->setWcsFrame(job->assembly->referenceCsys());
+        viewport3D_->update();
     } else if (job->error.empty() && job->part) {
         const int i=int(openParts_.size());
         job->part->setFilePath(job->path.toStdString());
         openParts_.push_back(job->part);
         appendTab({{},job->part->partName(),WorkspaceTabKind::Part,i});
+        viewport3D_->setWcsFrame(job->part->wcs());
+        viewport3D_->update();
     }
     ImportProgressViewState state;
     state.visible=true;
@@ -10054,7 +11270,8 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
     auto rememberCommand = qScopeGuard([&] { if (repeatable) lastRepeatableCommandId_ = commandId; });
     if (blockUiPanel_->isCommandActive() && (repeatable || commandId.startsWith("UG_ASSY_") || commandId.startsWith("UG_REUSE_")))
         onBlockUiCancel();
-    if (partCommand && currentWorkbench_ == AppWorkbench::Assemblies && !viewport3D_->currentSelection().empty()) {
+    const bool allowAssemblyDatumCsys = (commandId == "UG_DATUM_CSYS" && currentWorkbench_ == AppWorkbench::Assemblies);
+    if (!allowAssemblyDatumCsys && partCommand && currentWorkbench_ == AppWorkbench::Assemblies && !viewport3D_->currentSelection().empty()) {
         auto refs = viewport3D_->currentSelection();
         const auto instance = refs.front().componentInstanceTag;
         if (const auto* c = assyDoc_->findComponent(instance); c && c->part) {
@@ -10078,7 +11295,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
             viewport3D_->setCurrentSelection(refs);
         }
     }
-    if (partCommand && (activeDocTabIndex_ < 0 || (!parentPartDoc_ && docTabs_[activeDocTabIndex_].kind != WorkspaceTabKind::Part) ||
+    if (!allowAssemblyDatumCsys && partCommand && (activeDocTabIndex_ < 0 || (!parentPartDoc_ && docTabs_[activeDocTabIndex_].kind != WorkspaceTabKind::Part) ||
         currentWorkbench_ == AppWorkbench::Gateway ||
         (commandId == "UG_EDIT_MOVE_OBJECT" && currentWorkbench_ == AppWorkbench::SketchTask)))
         switchWorkbench(AppWorkbench::Modeling);
@@ -10737,7 +11954,7 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         if (parentPartDoc_ || commandId == "UG_ASSY_RETURN_PARENT") activateWorkPart(kNullTag);
         else {
             switchWorkbench(AppWorkbench::Assemblies);
-            const auto tag = selectedComponentTag();
+            const auto tag = resolveEditableLeafComponent(selectedComponentTag());
             if (tag) activateWorkPart(tag);
             else setStatusPrompt("请先装入组件");
         }
