@@ -15,9 +15,8 @@ brew install cmake ninja qt opencascade nlohmann-json googletest
 > 请克隆到 Mac 本机目录（如 `~/Projects`），不要在局域网 SMB 挂载盘内直接编译。
 ```bash
 mkdir -p ~/Projects && cd ~/Projects
-git clone https://github.com/<您的GitHub用户名>/<私有仓库名>.git
-cd <私有仓库名>
-chmod +x scripts/build-mac.sh
+git clone https://github.com/ru-gong/ruigou-cad.git
+cd ruigou-cad
 ```
 
 ### 3. 一键编译并启动
