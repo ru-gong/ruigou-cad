@@ -45,7 +45,8 @@ TEST(BRAND_About, LegalNoticeFingerprintAndCopy) {
     EXPECT_TRUE(legal->text().contains("RuGong Studio"));
     EXPECT_TRUE(legal->text().contains("第三方开源组件"));
     EXPECT_TRUE(brand::signatureIntact());
-    EXPECT_TRUE(QString(brand::buildId()).startsWith("RG-4.2.0-"));
+    EXPECT_STREQ(brand::version(), "4.2.1");
+    EXPECT_TRUE(QString(brand::buildId()).startsWith(QStringLiteral("RG-%1-").arg(brand::version())));
     copy->click();
     const QString copied = qApp->clipboard()->text();
     EXPECT_TRUE(copied.contains(brand::buildId()));
@@ -147,7 +148,7 @@ TEST_F(BRAND_Shell, CapsuleFitsLegacyBudgetAndCarriesCopyright) {
     EXPECT_EQ(capsule->text(), QStringLiteral("睿构"));
     EXPECT_EQ(corner->findChildren<QToolButton*>().size(), 6);
     EXPECT_TRUE(capsule->toolTip().contains("RuGong Studio"));
-    EXPECT_TRUE(window->windowTitle().contains("睿构三维 CAD 4.2"));
+    EXPECT_TRUE(window->windowTitle().contains(QStringLiteral("睿构三维 CAD %1").arg(brand::version())));
     for (const auto mode : {ThemeMode::HorizonLight, ThemeMode::HorizonDark}) {
         window->setThemeMode(mode);
         for (int width : {1280, 1360, 1499, 1500, 1600}) {
@@ -180,7 +181,7 @@ TEST_F(BRAND_Gateway, HeroCardAndCopyrightFitWithRecovery) {
     EXPECT_EQ(heroCard->height(), 84);
     auto* hero = heroCard->findChild<QLabel*>("GatewayHero");
     ASSERT_NE(hero, nullptr);
-    EXPECT_EQ(hero->text(), QStringLiteral("欢迎使用 睿构三维 CAD 4.2"));
+    EXPECT_EQ(hero->text(), QStringLiteral("欢迎使用 睿构三维 CAD %1").arg(brand::version()));
     auto* copyright = scroll->findChild<QLabel*>("GatewayCopyright");
     ASSERT_NE(copyright, nullptr);
     EXPECT_TRUE(copyright->text().contains("汝工数字工程工作室 (RuGong Studio)"));
@@ -227,7 +228,7 @@ TEST_F(BRAND_Files, RgcadPrimaryAndLegacyUgnxRoundTrip) {
         ASSERT_TRUE(window->saveWorkspaceToFile(path.toStdString(), &error)) << error;
         const auto root = QJsonDocument::fromJson(contents(path)).object();
         EXPECT_EQ(root["format"].toString(), legacy ? "UGNX_STUDIO_WORKSPACE_V4" : "RGCAD_WORKSPACE_V4");
-        EXPECT_TRUE(root["generator"].toString().contains("睿构三维 CAD 4.2.0"));
+        EXPECT_TRUE(root["generator"].toString().contains(QStringLiteral("睿构三维 CAD %1").arg(brand::version())));
         for (auto part : root["parts"].toArray())
             if (!part.isNull()) EXPECT_EQ(part.toObject()["format"].toString(), legacy ? "UGNX_STUDIO_PART_V2" : "RGCAD_PART_V2");
         for (auto sheet : root["sheets"].toArray())
@@ -257,7 +258,7 @@ TEST_F(BRAND_Export, DrawingAndExchangeMetadata) {
     const auto svg = dir.filePath("drawing.svg"), dxf = dir.filePath("drawing.dxf");
     ASSERT_EQ(DraftingEngine::exportSheetToSvg(sheet, svg.toStdString()), ErrorCode::Ok);
     ASSERT_EQ(DraftingEngine::exportSheetToDxf(sheet, dxf.toStdString()), ErrorCode::Ok);
-    EXPECT_TRUE(contents(svg).contains("睿构三维 CAD 4.2.0"));
+    EXPECT_TRUE(contents(svg).contains(QStringLiteral("睿构三维 CAD %1").arg(brand::version()).toUtf8()));
     EXPECT_TRUE(contents(dxf).replace("\r","").contains("$LASTSAVEDBY\n1\nRuGong"));
     const std::vector<ImportedStepItem> items{{"Block", part->primarySolidBody()->brep}};
     const auto obj = dir.filePath("sample.obj"), step = dir.filePath("sample.step"), iges = dir.filePath("sample.igs");
@@ -266,9 +267,9 @@ TEST_F(BRAND_Export, DrawingAndExchangeMetadata) {
     EXPECT_TRUE(objHeader.contains("RuiGou CAD") || objHeader.contains("RuGong"));
     ASSERT_EQ(CadExchange::exportStep(step.toStdString(), items), ErrorCode::Ok);
     EXPECT_TRUE(contents(step).contains("'RuGong'"));
-    EXPECT_TRUE(contents(step).contains("RuiGou CAD 4.2.0"));
+    EXPECT_TRUE(contents(step).contains(QStringLiteral("RuiGou CAD %1").arg(brand::version()).toUtf8()));
     ASSERT_EQ(CadExchange::exportIges(iges.toStdString(), items), ErrorCode::Ok);
-    EXPECT_TRUE(contents(iges).contains("RuiGou CAD 4.2.0"));
+    EXPECT_TRUE(contents(iges).contains(QStringLiteral("RuiGou CAD %1").arg(brand::version()).toUtf8()));
 }
 
 TEST_F(BRAND_Export, RenderStampAndPngMetadata) {

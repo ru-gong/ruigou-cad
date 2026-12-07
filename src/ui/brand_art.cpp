@@ -115,8 +115,8 @@ QIcon tileIcon(bool dark) {
 }
 
 QString capsuleToolTipHtml(bool dark) {
-    return QStringLiteral("<b>睿构三维 CAD 4.2</b><br>RuiGou CAD · © 2026 RuGong Studio<br>"
-                          "<span style='color:%1'>单击返回开始门户</span>").arg(dark ? "#878A84" : "#91948E");
+    return QStringLiteral("<b>睿构三维 CAD %1</b><br>RuiGou CAD · © 2026 RuGong Studio<br>"
+                          "<span style='color:%2'>单击返回开始门户</span>").arg(brand::version(), dark ? "#878A84" : "#91948E");
 }
 
 void stampRenderSignature(QImage& image, ThemeMode mode) {

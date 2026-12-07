@@ -1451,7 +1451,7 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
       partDoc_(std::make_shared<PartDocument>("gearbox_housing", UnitSystem::MillimeterGramSecond)),
       assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")),
       recentRegistryPath_(std::move(recentRegistryPath)) {
-    setWindowTitle(QStringLiteral("睿构三维 CAD 4.2 — 本地三维设计制造一体化平台"));
+    setWindowTitle(QStringLiteral("睿构三维 CAD %1 — 本地三维设计制造一体化平台").arg(brand::version()));
     resize(1600, 960);
 
     openParts_.push_back(partDoc_);
@@ -3185,7 +3185,7 @@ void MainWindow::setupGatewayWelcomePage() {
     hero->addWidget(emblem, 0, Qt::AlignVCenter);
     auto* headline = new QVBoxLayout();
     headline->setSpacing(ds::space::xs);
-    auto* title = new QLabel(QStringLiteral("欢迎使用 睿构三维 CAD 4.2"), heroCard);
+    auto* title = new QLabel(QStringLiteral("欢迎使用 睿构三维 CAD %1").arg(brand::version()), heroCard);
     title->setObjectName("GatewayHero");
     title->setFont(ds::uiFont(18, QFont::DemiBold));
     headline->addWidget(title);

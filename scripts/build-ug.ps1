@@ -132,7 +132,10 @@ if ($RunTests) {
 }
 
 if ($PackageRelease) {
-    $pkgName = 'RuiGouCAD-4.2.0-win64'
+    $cmakeContent = [IO.File]::ReadAllText((Join-Path $projRoot 'CMakeLists.txt'), [Text.Encoding]::UTF8)
+    $verMatch = [regex]::Match($cmakeContent, 'project\(\s*ug_nx_studio\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)')
+    $projVer = if ($verMatch.Success) { $verMatch.Groups[1].Value } else { '4.2.1' }
+    $pkgName = "RuiGouCAD-$projVer-win64"
     $pkgDir = Join-Path $outRoot $pkgName
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
     Get-Process -Name RuiGouCAD, rgcad-cli -ErrorAction SilentlyContinue |
