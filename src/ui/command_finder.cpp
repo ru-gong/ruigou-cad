@@ -604,7 +604,8 @@ ShortcutCheatSheet::ShortcutCheatSheet(QWidget* overlayParent)
     layout->addLayout(columns, 1);
     for (int i = 0; i < headings.size(); ++i) {
         auto* column = new QVBoxLayout;
-        columns->addLayout(column, i == 3 ? 5 : 4);
+        constexpr int columnStretch[] = {6, 4, 4, 5};
+        columns->addLayout(column, columnStretch[i]);
         auto* heading = new QLabel(headings[i], card_);
         heading->setObjectName(QStringLiteral("ShortcutHeading"));
         heading->setFont(ds::uiFont(ds::type::subtitle, QFont::DemiBold));

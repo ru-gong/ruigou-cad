@@ -8,6 +8,7 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <Standard_Failure.hxx>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QOpenGLContext>
 #include <QHelpEvent>
 #include <QLocale>
@@ -59,6 +60,17 @@
 namespace ugnx::ui {
 
 namespace {
+
+#ifdef Q_OS_WIN
+void configureWindowPresentation() {
+    // DWM presents the composed window. Waiting for vblank again in Qt stalls
+    // the UI thread even for progress-bar repaints while the viewport is hidden.
+    auto format = QSurfaceFormat::defaultFormat();
+    format.setSwapInterval(0);
+    QSurfaceFormat::setDefaultFormat(format);
+}
+Q_COREAPP_STARTUP_FUNCTION(configureWindowPresentation)
+#endif
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kFovDeg = 32.0;
@@ -303,10 +315,10 @@ BoundingBox3D visibleSceneBounds(const PartDocument* part, const AssemblyDocumen
 template<class Visitor>
 void visitSectionComponents(const AssemblyDocument& assembly, Visitor visit) {
     static constexpr std::array palette{
-        ColorRgba::fromRgb8(0xE0, 0x7A, 0x5F), ColorRgba::fromRgb8(0x3D, 0x85, 0xC6),
+        ColorRgba::fromRgb8(0xE0, 0x7A, 0x5F), ColorRgba::fromRgb8(0x8C, 0x6A, 0x0E),
         ColorRgba::fromRgb8(0x81, 0xB2, 0x9A), ColorRgba::fromRgb8(0xF2, 0xCC, 0x8F),
-        ColorRgba::fromRgb8(0x9B, 0x5D, 0xE5), ColorRgba::fromRgb8(0x00, 0xBB, 0xF9),
-        ColorRgba::fromRgb8(0xF1, 0x5B, 0xB5), ColorRgba::fromRgb8(0x6C, 0x75, 0x7D)
+        ColorRgba::fromRgb8(0x9B, 0x5D, 0xE5), ColorRgba::fromRgb8(0x2F, 0x85, 0x5A),
+        ColorRgba::fromRgb8(0xF1, 0x5B, 0xB5), ColorRgba::fromRgb8(0x78, 0x75, 0x6E)
     };
     const auto& steel = MaterialLibrary::defaultMaterial();
     auto usesDefaultSteel = [&](const AssemblyComponent& comp) {
@@ -623,31 +635,12 @@ private:
     std::function<void()> onCancel_;
 };
 
-QColor rainbowColorAt(double normT) {
-    const double t = std::clamp(normT, 0.0, 1.0);
-    struct Stop { double p; int r, g, b; };
-    static constexpr std::array<Stop, 5> kStops{{
-        {0.00,  30,  82, 235},
-        {0.25,  10, 190, 224},
-        {0.50,  34, 197,  94},
-        {0.75, 245, 208,  32},
-        {1.00, 235,  45,  40},
-    }};
-    for (std::size_t i = 0; i + 1 < kStops.size(); ++i) {
-        if (t <= kStops[i + 1].p) {
-            const double local = (t - kStops[i].p) / (kStops[i + 1].p - kStops[i].p);
-            const int r = qRound(kStops[i].r + local * (kStops[i + 1].r - kStops[i].r));
-            const int g = qRound(kStops[i].g + local * (kStops[i + 1].g - kStops[i].g));
-            const int b = qRound(kStops[i].b + local * (kStops[i + 1].b - kStops[i].b));
-            return QColor(r, g, b);
-        }
-    }
-    return QColor(235, 45, 40);
-}
-
-QColor amber3D(bool dark) {
-    return dark ? QColor(0xF5, 0x9E, 0x0B) : QColor(0xD9, 0x77, 0x06);
-}
+// Direct RGB interpolation between rosewood and bamboo passes through blue.
+const std::array<QColor, 5> kHeatmapStops{{
+    QColor(124, 58, 168), QColor(47, 133, 90), QColor(163, 201, 58),
+    QColor(234, 179, 8), QColor(235, 45, 40)
+}};
+const QColor kHeatmapNeutral(100, 100, 100);
 
 EdgeInspectionInfo hoverEdgeInfo(const SceneBodyObject& body, int index) {
     if (body.brep.edgeCount() <= 256) return body.brep.inspectEdge(index);
@@ -738,7 +731,8 @@ uniform vec3 uCamRight;
 uniform vec3 uCamUp;
 uniform int uOrtho;
 uniform float uAlpha;
-uniform int uRenderMode; // 0=Studio, 1=Zebra, 2=Heatmap, 3=Preview
+uniform int uRenderMode; // 0=Studio, 1=Zebra, 2=Heatmap, 3=Preview, 4=Flat, 5=Selected body
+uniform vec3 uBodySelectionColor;
 uniform float uMetallic;
 uniform float uRoughness;
 
@@ -751,12 +745,16 @@ uniform float uScalarMax;
 
 out vec4 FragColor;
 
+uniform vec3 uHeatmapStops[5];
+uniform vec3 uHeatmapNeutral;
+
 vec3 evalRainbow(float t) {
     t = clamp(t, 0.0, 1.0);
-    if (t < 0.25) return mix(vec3(0.12, 0.32, 0.92), vec3(0.04, 0.75, 0.88), t * 4.0);
-    if (t < 0.50) return mix(vec3(0.04, 0.75, 0.88), vec3(0.13, 0.77, 0.37), (t - 0.25) * 4.0);
-    if (t < 0.75) return mix(vec3(0.13, 0.77, 0.37), vec3(0.96, 0.82, 0.12), (t - 0.50) * 4.0);
-    return mix(vec3(0.96, 0.82, 0.12), vec3(0.92, 0.18, 0.16), (t - 0.75) * 4.0);
+    if (t < 0.125) return mix(uHeatmapStops[0], uHeatmapNeutral, t * 8.0);
+    if (t < 0.25) return mix(uHeatmapNeutral, uHeatmapStops[1], (t - 0.125) * 8.0);
+    if (t < 0.50) return mix(uHeatmapStops[1], uHeatmapStops[2], (t - 0.25) * 4.0);
+    if (t < 0.75) return mix(uHeatmapStops[2], uHeatmapStops[3], (t - 0.50) * 4.0);
+    return mix(uHeatmapStops[3], uHeatmapStops[4], (t - 0.75) * 4.0);
 }
 
 void main() {
@@ -782,9 +780,9 @@ void main() {
         vec3 R = reflect(-V, N);
         float wave = sin(R.z * 28.0 + R.x * 11.0 + R.y * 7.0);
         float stripe = smoothstep(-0.09, 0.09, wave);
-        vec3 zebra = mix(vec3(0.08, 0.11, 0.15), vec3(0.97, 0.99, 1.0), stripe);
+        vec3 zebra = mix(vec3(0.12, 0.12, 0.11), vec3(1.0, 0.99, 0.97), stripe);
         float rim = pow(1.0 - max(dot(N, V), 0.0), 2.5);
-        vec3 finalCol = mix(zebra, vColor, 0.14) + vec3(0.08, 0.14, 0.20) * rim;
+        vec3 finalCol = mix(zebra, vColor, 0.14) + vec3(0.16, 0.15, 0.13) * rim;
         FragColor = vec4(finalCol, uAlpha);
         return;
     }
@@ -827,9 +825,11 @@ void main() {
     vec3 ambient = baseCol * 0.27;
     vec3 diffuse = baseCol * (0.62 * diffKey + diffSky + diffBack);
     vec3 specTint = mix(vec3(1.0), baseCol + vec3(0.35), 0.35 * uMetallic);
-    vec3 lit = ambient + diffuse + specTint * spec + vec3(0.55, 0.72, 0.88) * rim;
+    vec3 lit = ambient + diffuse + specTint * spec + vec3(0.86, 0.84, 0.78) * rim;
 
-    FragColor = vec4(clamp(lit, 0.0, 1.0), uAlpha);
+    lit = clamp(lit, 0.0, 1.0);
+    if (uRenderMode == 5) lit = mix(lit, uBodySelectionColor, 0.72);
+    FragColor = vec4(lit, uAlpha);
 }
 )";
 
@@ -898,7 +898,7 @@ void main() {
         float grid = fade * (0.12 * gridCoverage(vWorldPos.xy, uGridStep)
                            + 0.13 * gridCoverage(vWorldPos.xy, 5.0 * uGridStep));
         float alpha = shadow + grid * (1.0 - shadow);
-        vec3 color = mix(vColor.rgb, vec3(0.055, 0.075, 0.10), shadow / max(alpha, 0.0001));
+        vec3 color = mix(vColor.rgb, vec3(0.075, 0.072, 0.065), shadow / max(alpha, 0.0001));
         FragColor = vec4(color, alpha);
         return;
     }
@@ -1335,7 +1335,7 @@ void updateSketchDynamicInputBoxes(
 
 Viewport3D::Viewport3D(QWidget* parent)
     : QOpenGLWidget(parent) {
-    QSurfaceFormat fmt;
+    QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
     fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CoreProfile);
     fmt.setDepthBufferSize(24);
@@ -2197,8 +2197,8 @@ void Viewport3D::clearMeasurementOverlay() {
     update();
 }
 
-void Viewport3D::setConstructionHighlights(const std::vector<TopoRef>& amberRefs) {
-    slot3AmberRefs_ = amberRefs;
+void Viewport3D::setConstructionHighlights(const std::vector<TopoRef>& refs) {
+    constructionRefs_ = refs;
     update();
 }
 
@@ -2305,9 +2305,9 @@ void Viewport3D::setCurrentSelection(const std::vector<TopoRef>& refs) {
 
 void Viewport3D::setDualSlotHighlights(
     const std::vector<TopoRef>& slot1Orange,
-    const std::vector<TopoRef>& slot2Cyan) {
+    const std::vector<TopoRef>& slot2) {
     slot1OrangeRefs_ = slot1Orange;
-    slot2CyanRefs_ = slot2Cyan;
+    slot2Refs_ = slot2;
     syncSelectionChip();
     update();
 }
@@ -2613,7 +2613,14 @@ void Viewport3D::initializeGL() {
     solidShader_ = std::make_unique<QOpenGLShaderProgram>();
     solidShader_->addShaderFromSourceCode(QOpenGLShader::Vertex, kSolidVertSrc);
     solidShader_->addShaderFromSourceCode(QOpenGLShader::Fragment, kSolidFragSrc);
-    solidShader_->link();
+    if (solidShader_->link() && solidShader_->bind()) {
+        const auto rgb = [](const QColor& c) { return QVector3D(c.redF(), c.greenF(), c.blueF()); };
+        std::array<QVector3D, kHeatmapStops.size()> stops;
+        std::transform(kHeatmapStops.begin(), kHeatmapStops.end(), stops.begin(), rgb);
+        solidShader_->setUniformValueArray("uHeatmapStops[0]", stops.data(), int(stops.size()));
+        solidShader_->setUniformValue("uHeatmapNeutral", rgb(kHeatmapNeutral));
+        solidShader_->release();
+    }
 
     lineShader_ = std::make_unique<QOpenGLShaderProgram>();
     lineShader_->addShaderFromSourceCode(QOpenGLShader::Vertex, kLineVertSrc);
@@ -2705,7 +2712,7 @@ void Viewport3D::paintGL() {
     const auto& pal = hudPalette_;
     const auto gpuColor = [](QColor c) { return ColorRgba::fromRgb8(c.red(), c.green(), c.blue()); };
     const std::array<ColorRgba, 5> highlights{{{}, gpuColor(pal.slot1), gpuColor(pal.slot2),
-        gpuColor(amber3D(pal.dark)), gpuColor(pal.preselect)}};
+        gpuColor(pal.axisZ), gpuColor(pal.preselect)}};
     const CameraBasis cb = computeCameraBasis(
         camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
     const QMatrix4x4 viewMat = makeViewMatrix(cb, camTarget_);
@@ -2767,7 +2774,7 @@ void Viewport3D::paintGL() {
             const double pitch = decade * (units <= 1.0 ? 1.0 : units <= 2.0 ? 2.0 : units <= 5.0 ? 5.0 : 10.0);
             const float z = float(bounds.minPt.z - span * 0.001);
             const ColorRgba grid = themeMode_ == ThemeMode::HorizonDark
-                ? ColorRgba::fromRgb8(152, 176, 193) : ColorRgba::fromRgb8(72, 95, 113);
+                ? ColorRgba::fromRgb8(168, 163, 150) : ColorRgba::fromRgb8(110, 106, 96);
             auto corner = [&](int x, int y) -> GpuLineVertex {
                 return {float(center.x + x * 20.0 * pitch), float(center.y + y * 20.0 * pitch),
                         z, grid.r, grid.g, grid.b, 1.0f};
@@ -2846,8 +2853,8 @@ void Viewport3D::paintGL() {
             }
         };
         collect(slot1OrangeRefs_, 1);
-        collect(slot2CyanRefs_, 2);
-        collect(slot3AmberRefs_, 3);
+        collect(slot2Refs_, 2);
+        collect(constructionRefs_, 3);
         collect(selectedRefs_, 1);
         if (hoverHit_ && hoverMatchesBodyOwner(*hoverHit_, comp, body))
             add(hoverHit_->kind, hoverHit_->subshapeIndex, 4);
@@ -2871,6 +2878,7 @@ void Viewport3D::paintGL() {
         if (mesh.vertices.empty() || mesh.indices.empty()) return;
 
         const auto hl = shaderMode == 3 ? Highlights{} : bodyHighlights(compInstTag, bodyTag, featTag, SubshapeKind::Face);
+        const bool tintBody = hl.whole == 1 || hl.whole == 2;
         const auto& indices = subset ? *subset : mesh.indices;
         auto* entry = mesh.meshRevisionId && !subset ? &gpuEntry(mesh.meshRevisionId) : nullptr;
         if (!entry || !entry->solidVbo) {
@@ -2887,7 +2895,9 @@ void Viewport3D::paintGL() {
                         const auto it = faceColors->find(v.faceIndex);
                         if (it != faceColors->end()) col = it->second;
                     }
-                    if (hl.whole) col = highlights[hl.whole];
+                    if (hl.whole) {
+                        if (!tintBody) col = highlights[hl.whole];
+                    }
                     else if (auto it = hl.slices.find(v.faceIndex); it != hl.slices.end()) col = highlights[it->second];
                     vertices.push_back({v.px, v.py, v.pz, v.nx, v.ny, v.nz, col.r, col.g, col.b, v.scalarField});
                 }
@@ -2947,12 +2957,16 @@ void Viewport3D::paintGL() {
                            reinterpret_cast<const void*>(std::size_t(range.firstIndex) * sizeof(std::uint32_t)));
         };
         solidShader_->setUniformValue("uUseUniformBaseColor", int(entry != nullptr));
-        if (entry) setColor(hl.whole ? highlights[hl.whole] : baseCol);
-        if (hl.whole) solidShader_->setUniformValue("uRenderMode", 0);
+        if (entry) setColor(hl.whole && !tintBody ? highlights[hl.whole] : baseCol);
+        if (tintBody) {
+            const auto& slot = highlights[hl.whole];
+            solidShader_->setUniformValue("uBodySelectionColor", QVector3D(slot.r, slot.g, slot.b));
+            solidShader_->setUniformValue("uRenderMode", 5);
+        } else if (hl.whole) solidShader_->setUniformValue("uRenderMode", 0);
         if (onlyRange) drawRange(*onlyRange);
         else glDrawElements(GL_TRIANGLES, GLsizei(indices.size()), GL_UNSIGNED_INT, nullptr);
 
-        if (entry && !onlyRange && !hl.whole) {
+        if (entry && !onlyRange && (!hl.whole || tintBody)) {
             if (faceColors && !faceColors->empty()) {
                 glDepthFunc(GL_LEQUAL);
                 for (const auto& [index, col] : *faceColors) {
@@ -2962,7 +2976,7 @@ void Viewport3D::paintGL() {
                     }
                 }
             }
-            if (!hl.slices.empty()) {
+            if (!hl.whole && !hl.slices.empty()) {
                 glPolygonOffset(0.85f, 0.85f);
                 solidShader_->setUniformValue("uRenderMode", 0);
                 for (const auto& [index, color] : hl.slices) {
@@ -3106,8 +3120,8 @@ void Viewport3D::paintGL() {
     else if (renderStyle_ == RenderStyleMode::ScalarHeatmap) solidMode = 2;
 
     const ColorRgba sharpEdgeCol = (themeMode_ == ThemeMode::HorizonDark)
-        ? ColorRgba{0.78f, 0.84f, 0.91f, 0.90f}
-        : ColorRgba{0.12f, 0.17f, 0.24f, 0.92f};
+        ? ColorRgba{0.89f, 0.88f, 0.85f, 0.90f}
+        : ColorRgba{0.13f, 0.13f, 0.12f, 0.92f};
 
     const bool showAllEdges = (renderStyle_ == RenderStyleMode::ShadedWithEdges) ||
                               (renderStyle_ == RenderStyleMode::Wireframe) ||
@@ -3187,7 +3201,7 @@ void Viewport3D::paintGL() {
                 return (tag && r.componentInstanceTag == tag) || refMatchesBodyOwner(r, tag, b.bodyTag, b.ownerFeatureTag);
             });
         };
-        return matches(selectedRefs_) || matches(slot1OrangeRefs_) || matches(slot2CyanRefs_) || matches(slot3AmberRefs_);
+        return matches(selectedRefs_) || matches(slot1OrangeRefs_) || matches(slot2Refs_) || matches(constructionRefs_);
     };
     auto visitBodies = [&](auto&& draw) {
         for (const auto& item : visibleBodies) {
@@ -3207,12 +3221,12 @@ void Viewport3D::paintGL() {
             const auto& model = ghost.model;
             if (!body.isCurve) {
                 if (!body.isSheet) glEnable(GL_CULL_FACE);
-                drawRenderMeshSolid(body.mesh, model, {.43f, .56f, .65f}, .12f, .7f, .24f,
+                drawRenderMeshSolid(body.mesh, model, {.62f, .60f, .55f}, .12f, .7f, .24f,
                                     0, kNullTag, kNullTag, kNullTag);
                 glDisable(GL_CULL_FACE);
             }
             if (moving && heavy && ghost.diameterPx < 22) continue;
-            drawRenderMeshEdges(body.mesh, model, {.32f, .64f, .70f, .38f}, true,
+            drawRenderMeshEdges(body.mesh, model, {.55f, .53f, .48f, .38f}, true,
                                 kNullTag, kNullTag, kNullTag, false, body.isCurve ? &body.brep : nullptr);
         }
         glDepthMask(GL_TRUE);
@@ -3237,7 +3251,7 @@ void Viewport3D::paintGL() {
             });
         };
         glDepthFunc(GL_GREATER);
-        drawEdges({0.46f, 0.54f, 0.62f, themeMode_ == ThemeMode::HorizonDark ? 0.32f : 0.28f});
+        drawEdges({0.56f, 0.55f, 0.52f, themeMode_ == ThemeMode::HorizonDark ? 0.32f : 0.28f});
         glDepthFunc(GL_LEQUAL);
         drawEdges({sharpEdgeCol.r, sharpEdgeCol.g, sharpEdgeCol.b, 0.96f});
         glDepthMask(GL_TRUE);
@@ -3249,7 +3263,7 @@ void Viewport3D::paintGL() {
             static const ObjectDisplayProps defaults;
             const auto& props = it == allProps.end() ? defaults : it->second;
             ColorRgba col = props.hasCustomColor ? props.color : mat.baseColor;
-            if (!comp && !props.hasCustomColor && b.isSheet) col = {0.44f, 0.72f, 0.88f, 0.90f};
+            if (!comp && !props.hasCustomColor && b.isSheet) col = {0.88f, 0.81f, 0.63f, 0.90f};
             if (comp && comp->useOverrideColor) col = comp->overrideColor;
             float alpha = std::clamp(1.0f - props.translucencyPercent / 100.0f, 0.0f, 1.0f);
             if (renderStyle_ == RenderStyleMode::TranslucentXRay) alpha = std::min(alpha, 0.36f);
@@ -3267,7 +3281,7 @@ void Viewport3D::paintGL() {
                 if (alpha < 0.99f) glDepthMask(GL_TRUE);
             }
             if (skipEdges) return;
-            const ColorRgba edgeCol = !comp && b.isCurve ? ColorRgba{0, 0.58f, 0.78f, 1} : sharpEdgeCol;
+            const ColorRgba edgeCol = !comp && b.isCurve ? ColorRgba{0.18f, 0.52f, 0.35f, 1.0f} : sharpEdgeCol;
             drawRenderMeshEdges(b.mesh, model, edgeCol, showAllEdges || b.isCurve, compTag, b.bodyTag, b.ownerFeatureTag,
                                 false, b.isCurve ? &b.brep : nullptr);
         });
@@ -3372,7 +3386,7 @@ void Viewport3D::paintGL() {
                 drawRenderMeshSolid(cache.regionMeshes[i], identity, ColorRgba::fromRgb8(color.red(), color.green(), color.blue()),
                                     0, 1, color.alphaF(), 4, kNullTag, kNullTag, kNullTag);
             }
-            drawRenderMeshEdges(cache.curves, identity, ColorRgba::fromRgb8(3, 105, 161), true, 0, 0, 0);
+            drawRenderMeshEdges(cache.curves, identity, gpuColor(pal.dark ? QColor(108, 203, 152) : QColor(47, 133, 90)), true, 0, 0, 0);
             drawRenderMeshEdges(cache.constructionCurves, identity, ColorRgba::fromRgb8(155, 122, 70), true, 0, 0, 0, true);
         }
         glDepthMask(GL_TRUE);
@@ -3411,14 +3425,15 @@ void Viewport3D::paintGL() {
 
     // 5. 3D Curvature Comb Spikes & Envelope
     if (!curvatureComb_.empty()) {
+        const auto combColor = gpuColor(pal.slot2);
         std::vector<GpuLineVertex> combVerts;
         combVerts.reserve(curvatureComb_.size() * 4);
         for (std::size_t i = 0; i < curvatureComb_.size(); ++i) {
             const auto& t = curvatureComb_[i];
             combVerts.push_back({static_cast<float>(t.curvePoint.x), static_cast<float>(t.curvePoint.y), static_cast<float>(t.curvePoint.z),
-                                 0.04f, 0.78f, 0.88f, 0.95f});
+                                 combColor.r, combColor.g, combColor.b, 0.95f});
             combVerts.push_back({static_cast<float>(t.combTipPoint.x), static_cast<float>(t.combTipPoint.y), static_cast<float>(t.combTipPoint.z),
-                                 0.04f, 0.78f, 0.88f, 0.95f});
+                                 combColor.r, combColor.g, combColor.b, 0.95f});
             if (i > 0) {
                 const auto& prev = curvatureComb_[i - 1];
                 combVerts.push_back({static_cast<float>(prev.combTipPoint.x), static_cast<float>(prev.combTipPoint.y), static_cast<float>(prev.combTipPoint.z),
@@ -3450,7 +3465,7 @@ void Viewport3D::paintGL() {
     auto hasEdges = [](const auto& refs) {
         return std::any_of(refs.begin(), refs.end(), [](const TopoRef& r) { return r.kind == SubshapeKind::Edge; });
     };
-    if (overlayEdges && (hasEdges(slot1OrangeRefs_) || hasEdges(slot2CyanRefs_) || hasEdges(slot3AmberRefs_) ||
+    if (overlayEdges && (hasEdges(slot1OrangeRefs_) || hasEdges(slot2Refs_) || hasEdges(constructionRefs_) ||
         hasEdges(selectedRefs_) || (hoverHit_ && hoverHit_->kind == SubshapeKind::Edge))) {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
@@ -3764,8 +3779,8 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         return std::any_of(refs.begin(), refs.end(), [](const TopoRef& ref) { return ref.kind == SubshapeKind::Vertex; });
     };
     if ((!isInSketchTask() || sketchTool_ == SketchInteractiveTool::SketchProject3D) &&
-        (hasVertices(selectedRefs_) || hasVertices(slot1OrangeRefs_) || hasVertices(slot2CyanRefs_) ||
-         hasVertices(slot3AmberRefs_) || (hoverHit_ && hoverHit_->kind == SubshapeKind::Vertex))) {
+        (hasVertices(selectedRefs_) || hasVertices(slot1OrangeRefs_) || hasVertices(slot2Refs_) ||
+         hasVertices(constructionRefs_) || (hoverHit_ && hoverHit_->kind == SubshapeKind::Vertex))) {
         auto drawBodyHighlights = [&](const SceneBodyObject& b, SafeTag compTag, const RigidTransform& xf) {
             // Vertices
             auto drawVertexSet = [&](const std::vector<TopoRef>& refs, const QColor& col) {
@@ -3791,9 +3806,9 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             } else {
                 drawVertexSet(selectedRefs_, pal.slot1);
             }
-            drawVertexSet(slot3AmberRefs_, amber3D(pal.dark));
-            if (!slot2CyanRefs_.empty()) {
-                drawVertexSet(slot2CyanRefs_, pal.slot2);
+            drawVertexSet(constructionRefs_, pal.axisZ);
+            if (!slot2Refs_.empty()) {
+                drawVertexSet(slot2Refs_, pal.slot2);
             }
             if (hoverHit_.has_value() && hoverMatchesBodyOwner(*hoverHit_, compTag, b.bodyTag) &&
                 hoverHit_->kind == SubshapeKind::Vertex) {
@@ -3978,10 +3993,9 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
                          heatmapTitle_.isEmpty() ? QStringLiteral("云图分析") : heatmapTitle_);
 
         QLinearGradient grad(barX, barY + barH, barX, barY);
-        for (int i = 0; i <= 4; ++i) {
-            const double t = i * 0.25;
-            grad.setColorAt(t, rainbowColorAt(t));
-        }
+        for (size_t i = 0; i < kHeatmapStops.size(); ++i)
+            grad.setColorAt(i * 0.25, kHeatmapStops[i]);
+        grad.setColorAt(0.125, kHeatmapNeutral);
         painter.setPen(QPen(pal.borderStrong, 1.0));
         painter.setBrush(grad);
         painter.drawRect(QRectF(barX, barY, barW, barH));
@@ -4080,9 +4094,8 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
         }
         painter.restore();
     }
-    if (!capturingImage_ && width() >= 480 && height() >= 320) drawBrandWatermark(painter);
-    drawCursorBadge(painter, snapLabel);
     if (!capturingImage_) drawMeasurementAndImportControls(painter);
+    drawCursorBadge(painter, snapLabel);
 }
 
 void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
@@ -4101,10 +4114,14 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
             QColor border;
             QColor fill;
         };
+        const auto withAlpha = [](QColor color, int alpha) {
+            color.setAlpha(alpha);
+            return color;
+        };
         const std::array<PlaneQuad, 3> quads{{
-            {csys.xAxis, csys.yAxis, QColor(0, 114, 178, 170),  QColor(56, 189, 248, 36)},
-            {csys.yAxis, csys.zAxis, QColor(220, 38, 38, 150),  QColor(248, 113, 113, 28)},
-            {csys.zAxis, csys.xAxis, QColor(22, 163, 74, 150),  QColor(74, 222, 128, 28)},
+            {csys.xAxis, csys.yAxis, withAlpha(pal.axisZ, 170), withAlpha(pal.axisZ, 30)},
+            {csys.yAxis, csys.zAxis, withAlpha(pal.axisX, 150), withAlpha(pal.axisX, 28)},
+            {csys.zAxis, csys.xAxis, withAlpha(pal.axisY, 150), withAlpha(pal.axisY, 28)},
         }};
 
         for (const auto& q : quads) {
@@ -4123,14 +4140,14 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
         const QPointF sY = worldToScreen(csys.origin + csys.yAxis * halfSz);
         const QPointF sZ = worldToScreen(csys.origin + csys.zAxis * halfSz);
 
-        drawHudArrow(painter, sO, sX, QColor("#DC2626"), 1.9, 6.2);
-        drawHudArrow(painter, sO, sY, QColor("#16A34A"), 1.9, 6.2);
-        drawHudArrow(painter, sO, sZ, QColor("#2563EB"), 1.9, 6.2);
+        drawHudArrow(painter, sO, sX, pal.axisX, 1.9, 6.2);
+        drawHudArrow(painter, sO, sY, pal.axisY, 1.9, 6.2);
+        drawHudArrow(painter, sO, sZ, pal.axisZ, 1.9, 6.2);
 
         painter.setFont(ds::uiFont(7.5, QFont::DemiBold));
-        painter.setPen(QColor("#DC2626")); painter.drawText(sX + QPointF(4, 4), QStringLiteral("XC"));
-        painter.setPen(QColor("#16A34A")); painter.drawText(sY + QPointF(4, 4), QStringLiteral("YC"));
-        painter.setPen(QColor("#2563EB")); painter.drawText(sZ + QPointF(4, -4), QStringLiteral("ZC"));
+        painter.setPen(pal.axisX); painter.drawText(sX + QPointF(4, 4), QStringLiteral("XC"));
+        painter.setPen(pal.axisY); painter.drawText(sY + QPointF(4, 4), QStringLiteral("YC"));
+        painter.setPen(pal.axisZ); painter.drawText(sZ + QPointF(4, -4), QStringLiteral("ZC"));
     };
 
     const double adaptiveAxisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
@@ -4184,18 +4201,18 @@ void Viewport3D::drawWcsTriadHud(QPainter& painter) {
     const QPointF py = projDir(Vec3{0, 1, 0});
     const QPointF pz = projDir(Vec3{0, 0, 1});
 
-    drawHudArrow(painter, origin, px, QColor("#EF4444"), 2.0, 5.5);
-    drawHudArrow(painter, origin, py, QColor("#22C55E"), 2.0, 5.5);
-    drawHudArrow(painter, origin, pz, QColor("#3B82F6"), 2.0, 5.5);
+    drawHudArrow(painter, origin, px, pal.axisX, 2.0, 5.5);
+    drawHudArrow(painter, origin, py, pal.axisY, 2.0, 5.5);
+    drawHudArrow(painter, origin, pz, pal.axisZ, 2.0, 5.5);
 
     painter.setPen(Qt::NoPen);
     painter.setBrush(pal.warning);
     painter.drawEllipse(origin, 2.8, 2.8);
 
     painter.setFont(ds::uiFont(7.5, QFont::DemiBold));
-    painter.setPen(QColor("#EF4444")); painter.drawText(px + QPointF(3, 4), QStringLiteral("X"));
-    painter.setPen(QColor("#22C55E")); painter.drawText(py + QPointF(3, 4), QStringLiteral("Y"));
-    painter.setPen(QColor("#3B82F6")); painter.drawText(pz + QPointF(3, -3), QStringLiteral("Z"));
+    painter.setPen(pal.axisX); painter.drawText(px + QPointF(3, 4), QStringLiteral("X"));
+    painter.setPen(pal.axisY); painter.drawText(py + QPointF(3, 4), QStringLiteral("Y"));
+    painter.setPen(pal.axisZ); painter.drawText(pz + QPointF(3, -3), QStringLiteral("Z"));
 }
 
 namespace {
@@ -4318,7 +4335,7 @@ void Viewport3D::drawViewCubeHud(QPainter& painter) {
         painter.setClipPath(facePath, Qt::IntersectClip);
         painter.setTransform(transform, true);
         if (hover.face == projected.face) {
-            QColor highlight = pal.accent;
+            QColor highlight = pal.focusRing;
             highlight.setAlpha(110);
             painter.fillRect(cubeCell(hover.du, hover.dv), highlight);
         }
@@ -4672,7 +4689,7 @@ void Viewport3D::drawOverlayLabel(QPainter& painter, const MeasurementOverlay3D&
         painter.setBrush(ov.stale ? pal.textDisabled : pal.accent);
         painter.drawRoundedRect(pill, 8, 8);
         painter.setFont(chipFont);
-        painter.setPen(Qt::white);
+        painter.setPen(ov.stale ? pal.textPrimary : pal.textOnAccent);
         painter.drawText(pill, Qt::AlignCenter, ov.pinTag);
     }
     QRectF row(rect.left() + padding + chip, rect.center().y() - (mainH + subH) / 2, textWidth, mainH);
@@ -4692,8 +4709,8 @@ void Viewport3D::drawOverlayPrimitives(QPainter& painter, const MeasurementOverl
                                        OverlayLayout& layout) {
     const auto& pal = hudPalette_;
     const auto camera = computeCameraBasis(camTarget_, camDistance_, camForward_, camUp_, renderWidth(), renderHeight());
-    const std::array<QColor, 9> colors{{pal.slot1, pal.slot2, amber3D(pal.dark), QColor("#EF4444"),
-        QColor("#16A34A"), QColor("#2563EB"), pal.hudText, pal.hudTextDim, pal.success}};
+    const std::array<QColor, 9> colors{{pal.slot1, pal.slot2, pal.axisZ, pal.axisX,
+        pal.axisY, pal.axisZ, pal.hudText, pal.hudTextDim, pal.success}};
     auto color = [&](OverlayColor role) { return ov.stale ? pal.textDisabled : colors[std::size_t(role)]; };
     auto pen = [&](QColor c, double width, Qt::PenStyle style = Qt::SolidLine) {
         return QPen(c, width, ov.stale ? Qt::DashLine : style, Qt::RoundCap, Qt::RoundJoin);
@@ -4895,7 +4912,7 @@ void Viewport3D::drawOverlayPrimitives(QPainter& painter, const MeasurementOverl
             if (marker.aux1.lengthSq() && marker.aux2.lengthSq())
                 axes = {marker.aux1, marker.aux2, marker.aux1.cross(marker.aux2)};
             std::array<QPointF, 3> tips;
-            painter.setPen(pen(QColor(22, 27, 34, 155), 3.6));
+            painter.setPen(pen(QColor(24, 23, 20, 155), 3.6));
             for (int i = 0; i < 3; ++i) {
                 tips[i] = p + screenLeg(axes[i], 22);
                 painter.drawLine(p, tips[i]);
@@ -4983,7 +5000,7 @@ void Viewport3D::drawLegacyMeasurement(QPainter& painter, const MeasurementOverl
     const QPointF sB = worldToScreen(ov.pointB, &visB);
     if (!visA && !visB) return;
 
-    // 1. Optional Orthogonal ΔX (Red), ΔY (Green), ΔZ (Blue) Component Legs
+    // 1. Optional Orthogonal ΔX (Red), ΔY (Green), ΔZ (Rosewood) Component Legs
     if (ov.showDeltaXYZ) {
         const Vec3& pA = ov.pointA;
         const Vec3& pB = ov.pointB;
@@ -5008,19 +5025,19 @@ void Viewport3D::drawLegacyMeasurement(QPainter& painter, const MeasurementOverl
             }
         };
 
-        drawDeltaLeg(pA,  pX,  pB.x - pA.x, QStringLiteral("X"), QColor("#EF4444"));
-        drawDeltaLeg(pX,  pXY, pB.y - pA.y, QStringLiteral("Y"), QColor("#16A34A"));
-        drawDeltaLeg(pXY, pB,  pB.z - pA.z, QStringLiteral("Z"), QColor("#2563EB"));
+        drawDeltaLeg(pA,  pX,  pB.x - pA.x, QStringLiteral("X"), pal.axisX);
+        drawDeltaLeg(pX,  pXY, pB.y - pA.y, QStringLiteral("Y"), pal.axisY);
+        drawDeltaLeg(pXY, pB,  pB.z - pA.z, QStringLiteral("Z"), pal.axisZ);
     }
 
-    // 2. Optional Hole / Cylinder Center-to-Center Teal Axis Line (centerA <-> centerB)
+    // 2. Optional Hole / Cylinder Center-to-Center Bamboo Axis Line (centerA <-> centerB)
     if (ov.hasCenterAxis) {
         bool vCA = false, vCB = false;
         const QPointF sCA = worldToScreen(ov.centerA, &vCA);
         const QPointF sCB = worldToScreen(ov.centerB, &vCB);
         if (vCA && vCB) {
-            const QColor tealCol = pal.slot2;
-            painter.setPen(QPen(tealCol, 1.3, style(Qt::DashDotLine)));
+            const QColor axisLineColor = pal.slot2;
+            painter.setPen(QPen(axisLineColor, 1.3, style(Qt::DashDotLine)));
             painter.drawLine(sA, sCA);
             painter.drawLine(sB, sCB);
             layout.segments.emplace_back(sA, sCA);
@@ -5029,16 +5046,16 @@ void Viewport3D::drawLegacyMeasurement(QPainter& painter, const MeasurementOverl
 
             const QPointF midC = (sCA + sCB) * 0.5;
             if (std::hypot(sCB.x() - sCA.x(), sCB.y() - sCA.y()) > 16.0) {
-                arrow(midC, sCA, tealCol, 2.0, 6.2);
-                arrow(midC, sCB, tealCol, 2.0, 6.2);
+                arrow(midC, sCA, axisLineColor, 2.0, 6.2);
+                arrow(midC, sCB, axisLineColor, 2.0, 6.2);
             } else {
-                painter.setPen(QPen(tealCol, 2.0, style(Qt::SolidLine)));
+                painter.setPen(QPen(axisLineColor, 2.0, style(Qt::SolidLine)));
                 painter.drawLine(sCA, sCB);
             }
 
             for (const QPointF& sc : {sCA, sCB}) {
                 layout.addTip(sc, 7);
-                painter.setPen(QPen(tealCol, 1.6, style(Qt::SolidLine)));
+                painter.setPen(QPen(axisLineColor, 1.6, style(Qt::SolidLine)));
                 painter.setBrush(Qt::NoBrush);
                 painter.drawEllipse(sc, 4.8, 4.8);
                 painter.drawLine(QPointF(sc.x() - 7.0, sc.y()), QPointF(sc.x() + 7.0, sc.y()));
@@ -5098,6 +5115,7 @@ void Viewport3D::drawMeasurementAndImportControls(QPainter& painter) {
         pinClearRect_ = QRectF(pinPill.right() - 30, pinPill.top(), 30, pinPill.height());
     }
     drawImportProgressCard(painter, pinPill);
+    if (width() >= 480 && height() >= 320) drawBrandWatermark(painter, pinPill);
 }
 
 void Viewport3D::drawImportProgressCard(QPainter& painter, const QRectF& pinPill) {
@@ -5106,7 +5124,7 @@ void Viewport3D::drawImportProgressCard(QPainter& painter, const QRectF& pinPill
     if (!state.failed && (state.finished ? suppressImportCompletion_ : importElapsed_.elapsed() < 400)) return;
 
     const auto& pal = hudPalette_;
-    const auto tone = state.failed ? pal.error : state.finished ? pal.success : pal.accent;
+    const auto tone = state.failed ? pal.error : state.finished ? pal.success : pal.focusRing;
     const double w = std::clamp(width() - 16.0, 1.0, 380.0);
     QRectF card((width() - w) / 2, std::max(0, height() - 96), w, 72);
     auto avoid = [&](const QRectF& hud) {
@@ -5200,15 +5218,11 @@ void Viewport3D::drawBoxSelectionOverlay(QPainter& painter) {
     const QRectF rect = QRectF(pressMousePos_, boxCurrentPos_).normalized();
     const bool insideWindow = (boxCurrentPos_.x() >= pressMousePos_.x());
 
-    QColor fill = insideWindow ? pal.slot2 : pal.success;
+    const QColor border = insideWindow ? pal.focusRing : pal.slot2;
+    QColor fill = border;
     fill.setAlpha(38);
-    if (insideWindow) {
-        painter.setPen(QPen(pal.slot2, 1.8, Qt::SolidLine));
-        painter.setBrush(fill);
-    } else {
-        painter.setPen(QPen(pal.success, 1.8, Qt::DashLine));
-        painter.setBrush(fill);
-    }
+    painter.setPen(QPen(border, 1.8, insideWindow ? Qt::SolidLine : Qt::DashLine));
+    painter.setBrush(fill);
     painter.drawRect(rect);
 
     if (rect.width() > 86.0 && rect.height() > 32.0) {
@@ -5227,7 +5241,7 @@ void Viewport3D::drawExplosionTracesAndTriad(QPainter& painter) {
     const auto& pal = hudPalette_;
     if (!assyDoc_ || isInSketchTask()) return;
 
-    // 1. Exploded View Dash-Dot 3D Trace Lines (#0284C7)
+    // 1. Exploded View Dash-Dot 3D Trace Lines (Slot 2 Bamboo)
     if (assyDoc_->isExplodedViewActive()) {
         const auto traces = assyDoc_->computeExplosionTraceLines();
         for (const auto& seg : traces) {
@@ -5263,11 +5277,11 @@ struct TriadAxis {
     const char* wcsLabel;
 };
 
-std::array<TriadAxis, 3> triadAxes(const CoordinateSystem& cs) {
+std::array<TriadAxis, 3> triadAxes(const CoordinateSystem& cs, const ds::UiPalette& pal) {
     return {{
-        {1, 4, cs.xAxis, cs.yAxis, cs.zAxis, QColor("#EF4444"), "+X", "XC"},
-        {2, 5, cs.yAxis, cs.zAxis, cs.xAxis, QColor("#16A34A"), "+Y", "YC"},
-        {3, 6, cs.zAxis, cs.xAxis, cs.yAxis, QColor("#2563EB"), "+Z", "ZC"}
+        {1, 4, cs.xAxis, cs.yAxis, cs.zAxis, pal.axisX, "+X", "XC"},
+        {2, 5, cs.yAxis, cs.zAxis, cs.xAxis, pal.axisY, "+Y", "YC"},
+        {3, 6, cs.zAxis, cs.xAxis, cs.yAxis, pal.axisZ, "+Z", "ZC"}
     }};
 }
 } // namespace
@@ -5311,7 +5325,7 @@ void Viewport3D::drawTriad(QPainter& painter, TriadTarget target) {
     const bool rings = target != TriadTarget::Wcs || wcsDynamicsActive_;
     const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
     const double ringRad = axisLen * 0.68;
-    const auto defs = triadAxes(*frame);
+    const auto defs = triadAxes(*frame, hudPalette_);
     // Rotation Ring Handles (4..6)
     for (const auto& d : defs) {
         if (!rings) break;
@@ -5373,7 +5387,7 @@ int Viewport3D::hitTestTriad(const QPoint& pos, TriadTarget target) const {
     const double axisLen = std::clamp(camDistance_ * 0.16, 18.0, 95.0);
     const double ringRad = axisLen * 0.68;
     const QPointF p(pos);
-    const auto triadDefs = triadAxes(*frame);
+    const auto triadDefs = triadAxes(*frame, hudPalette_);
     int bestAxis = 0;
     double bestDist = 14.0;
 
@@ -5532,10 +5546,10 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
     }
 
     // Sketch Origin & XC / YC Axes
-    drawHudArrow(painter, uvToScreen(Vec2{minU * 0.4, 0.0}), uvToScreen(Vec2{majorStep * 4.0, 0.0}), QColor("#DC2626"), 1.7, 6.0);
-    drawHudArrow(painter, uvToScreen(Vec2{0.0, minV * 0.4}), uvToScreen(Vec2{0.0, majorStep * 4.0}), QColor("#16A34A"), 1.7, 6.0);
-    painter.setPen(QColor("#DC2626")); painter.drawText(uvToScreen(Vec2{majorStep * 4.15, 0.0}) + QPointF(4, 4), QStringLiteral("+XC"));
-    painter.setPen(QColor("#16A34A")); painter.drawText(uvToScreen(Vec2{0.0, majorStep * 4.15}) + QPointF(4, -2), QStringLiteral("+YC"));
+    drawHudArrow(painter, uvToScreen(Vec2{minU * 0.4, 0.0}), uvToScreen(Vec2{majorStep * 4.0, 0.0}), pal.axisX, 1.7, 6.0);
+    drawHudArrow(painter, uvToScreen(Vec2{0.0, minV * 0.4}), uvToScreen(Vec2{0.0, majorStep * 4.0}), pal.axisY, 1.7, 6.0);
+    painter.setPen(pal.axisX); painter.drawText(uvToScreen(Vec2{majorStep * 4.15, 0.0}) + QPointF(4, 4), QStringLiteral("+XC"));
+    painter.setPen(pal.axisY); painter.drawText(uvToScreen(Vec2{0.0, majorStep * 4.15}) + QPointF(4, -2), QStringLiteral("+YC"));
 
     for (const auto& region : activeSketchRegions_) {
         painter.fillPath(regionPath(region, uvToScreen), regionColor({activeSketchFeatTag_, region.regionId}));
@@ -5645,7 +5659,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         return path;
     };
 
-    // 3. Draw All Sketch Curves (with Magenta / Cyan Highlight for PickConstraintEntities!)
+    // 3. Draw All Sketch Curves (with Amber / Bamboo Highlight for PickConstraintEntities!)
     for (const auto& c : activeSketch_->curves()) {
         const int pickRank = pickedEntityRank(c.id, false);
         painter.setBrush(Qt::NoBrush);
@@ -5674,7 +5688,7 @@ void Viewport3D::drawSketchCanvasOverlay(QPainter& painter) {
         painter.drawPath(curvePath(c));
     }
 
-    // 4. Draw All Sketch Points (with Magenta / Cyan Highlight when Picked!)
+    // 4. Draw All Sketch Points (with Amber / Bamboo Highlight when Picked!)
     for (const auto& pt : activeSketch_->points()) {
         const QPointF sp = uvToScreen(pt.pos);
         const int pickRank = pickedEntityRank(pt.id, true);
@@ -6672,7 +6686,7 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
                 }
                 emit sketchConstraintEntitiesPicked(pickedSketchEntities_);
                 emit statusPromptRequested(
-                    QStringLiteral("已选 %1 个草图约束对象（粉色=对象1，青色=对象2）").arg(pickedSketchEntities_.size()));
+                    QStringLiteral("已选 %1 个草图约束对象（琥珀色=对象1，竹青色=对象2）").arg(pickedSketchEntities_.size()));
             } else {
                 boxSelecting_ = true;
                 boxCurrentPos_ = pos;
@@ -7017,7 +7031,7 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
 
 void Viewport3D::dragTriad(const QPoint& pos, bool smooth) {
     if (!triadFrame(dragTarget_)) return;
-    const Vec3 axis = triadAxes(dragStartFrame_)[(triadHandle_ - 1) % 3].axis;
+    const Vec3 axis = triadAxes(dragStartFrame_, hudPalette_)[(triadHandle_ - 1) % 3].axis;
     const auto center = worldToScreen(dragStartFrame_.origin);
     const QPointF travel(pos - pressMousePos_);
     RigidTransform delta;
@@ -8178,7 +8192,7 @@ void Viewport3D::syncContextBanner() {
 }
 
 void Viewport3D::syncSelectionChip() {
-    selectionChip_->setSummary(selectionSummaryText(), int(slot1OrangeRefs_.size()), int(slot2CyanRefs_.size()));
+    selectionChip_->setSummary(selectionSummaryText(), int(slot1OrangeRefs_.size()), int(slot2Refs_.size()));
 }
 
 void Viewport3D::setHudToolbarVisible(bool visible) {
@@ -8251,17 +8265,36 @@ void Viewport3D::armCursorBadge() {
         (hoverHit_ || !cursorPrompt_.isEmpty())) cursorBadgeTimer_.start();
 }
 
-void Viewport3D::drawBrandWatermark(QPainter& p) {
-    p.save();
+void Viewport3D::drawBrandWatermark(QPainter& p, const QRectF& pinPill) {
     const bool dark = themeMode_ == ThemeMode::HorizonDark;
-    const QColor ink = dark ? QColor(226,232,240,77) : QColor(46,64,84,87);
-    const QString text = QStringLiteral("汝工三维 · RuGong");
-    p.setFont(ds::uiFont(8, QFont::DemiBold));
-    const qreal x = width() - 14 - QFontMetricsF(p.font()).horizontalAdvance(text);
+    const QColor ink = dark ? QColor(236, 237, 233, 60) : QColor(30, 32, 29, 64);
+    const QString text = QStringLiteral("RuiGou CAD · RuGong Studio");
+    const QFont font = ds::uiFont(8, QFont::DemiBold);
+    const qreal textW = QFontMetricsF(font, p.device()).horizontalAdvance(text);
+    qreal rightEdge = width() - 14;
+    qreal x = rightEdge - textW;
     const qreal y = height() - 24;
+    QRectF wm(x - 19, y - 2, 19 + textW, 20);
+    auto avoid = [&](const QRectF& bounds) {
+        if (!bounds.isEmpty() && wm.intersects(bounds.adjusted(-8, -4, 8, 4))) {
+            rightEdge = std::min<qreal>(rightEdge, bounds.left() - 14);
+            x = rightEdge - textW;
+            wm.moveLeft(x - 19);
+        }
+    };
+    const auto children = findChildren<QWidget*>(QString(), Qt::FindDirectChildrenOnly);
+    for (int pass = 0; pass < 2; ++pass) {
+        avoid(pinPill);
+        for (const auto* child : children)
+            if (child->isVisible()) avoid(child->geometry());
+    }
+    if (wm.left() < 16) return;
+
+    p.save();
+    p.setFont(font);
     BrandArt::paintEmblem(p, {x - 19, y, 14, 14}, BrandArt::Style::Mono, dark, ink);
     p.setPen(ink);
-    p.drawText(QRectF(x, y - 2, width() - x, 18), Qt::AlignVCenter | Qt::AlignLeft, text);
+    p.drawText(QRectF(x, y - 2, textW, 18), Qt::AlignVCenter | Qt::AlignLeft, text);
     p.restore();
 }
 

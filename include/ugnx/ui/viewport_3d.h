@@ -277,7 +277,7 @@ public:
     void hideManipulator();
     void setMeasurementOverlay(const MeasurementOverlay3D& overlay);
     void clearMeasurementOverlay();
-    void setConstructionHighlights(const std::vector<TopoRef>& amberRefs);
+    void setConstructionHighlights(const std::vector<TopoRef>& refs);
     int pinMeasurement(MeasurementOverlay3D ov);
     void unpinMeasurement(int pinId);
     void clearPinnedMeasurements();
@@ -287,10 +287,10 @@ public:
     void clearImportProgressState();
     [[nodiscard]] const ImportProgressViewState& importProgressState() const noexcept { return importProgress_; }
 
-    // Multi-Slot Selection Access (Slot 1 Orange #F57C00 vs Slot 2 Cyan #0284C7) + Assembly 6-DOF Move
+    // Multi-Slot Selection Access (Slot 1 Amber #D97706 vs Slot 2 Bamboo #2F855A) + Assembly 6-DOF Move
     [[nodiscard]] const std::vector<TopoRef>& currentSelection() const noexcept { return selectedRefs_; }
     void setCurrentSelection(const std::vector<TopoRef>& refs);
-    void setDualSlotHighlights(const std::vector<TopoRef>& slot1Orange, const std::vector<TopoRef>& slot2Cyan);
+    void setDualSlotHighlights(const std::vector<TopoRef>& slot1Orange, const std::vector<TopoRef>& slot2);
     void clearSelection();
     void setAssemblyMoveComponentTag(SafeTag instanceTag);
     [[nodiscard]] SafeTag assemblyMoveComponentTag() const noexcept { return assyMoveCompTag_; }
@@ -382,7 +382,7 @@ private:
     void armCursorBadge();
     void updateModelHover(const QPoint& pos);
     bool canShowCursorBadge() const;
-    void drawBrandWatermark(QPainter& painter);
+    void drawBrandWatermark(QPainter& painter, const QRectF& pinPill);
     void drawCursorBadge(QPainter& painter, const QRectF& snapLabel);
     Ray3D screenToWorldRay(const QPoint& logicalPos) const;
     QPointF worldToScreen(const Vec3& worldPt, bool* inFrontOut = nullptr) const;
@@ -519,8 +519,8 @@ private:
     // Selection, Multi-Slot Highlights & Hover
     std::vector<TopoRef> selectedRefs_;
     std::vector<TopoRef> slot1OrangeRefs_;
-    std::vector<TopoRef> slot2CyanRefs_;
-    std::vector<TopoRef> slot3AmberRefs_;
+    std::vector<TopoRef> slot2Refs_;
+    std::vector<TopoRef> constructionRefs_;
     std::optional<PickHit> hoverHit_;
     std::string hoverSnapBadge_;
 

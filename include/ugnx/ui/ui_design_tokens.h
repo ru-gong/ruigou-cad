@@ -1,5 +1,5 @@
 #pragma once
-// UG NX Studio 4.1 — Horizon Design System tokens. Single source of truth for all NEW UI code.
+// RuiGou CAD 4.2 — Minimalist Champagne Design System tokens.
 // Header-only. Owned by WP0/coordinator. WP1..WP5 must not edit this file.
 #include "ugnx/ui/horizon_theme.h"
 
@@ -62,6 +62,7 @@ struct UiPalette {
     QColor hudBg, hudBorder, hudText, hudTextDim, hudShadow;
     QColor keycapBg, keycapBorder, keycapText;
     QColor viewportTop, viewportBottom, deskTop, deskBottom;
+    QColor axisX, axisY, axisZ;
 
     [[nodiscard]] QColor tone(Tone t) const {
         switch (t) {
@@ -96,42 +97,44 @@ inline UiPalette palette(ThemeMode mode) {
     const auto c = [](const char* hex) { return QColor(QString::fromLatin1(hex)); };
     if (mode == ThemeMode::HorizonDark) {
         p.dark = true;
-        p.window = c("#1B2026"); p.chrome = c("#1F252C"); p.ribbon = c("#232A32"); p.ribbonTabBar = c("#1D2329");
-        p.panel = c("#242B33"); p.card = c("#2B333D"); p.input = c("#171C22"); p.inputDisabled = c("#20262D");
-        p.borderSubtle = c("#36414F"); p.borderStrong = c("#4C5A6B"); p.divider = c("#2E3742");
-        p.textPrimary = c("#E8EEF5"); p.textSecondary = c("#A7B4C3"); p.textTertiary = c("#7F8D9E");
-        p.textDisabled = c("#596574"); p.textOnAccent = c("#FFFFFF");
-        p.accent = c("#0A7FAE"); p.accentHover = c("#1291C3"); p.accentPressed = c("#08678D");
-        p.accentSubtle = c("#133A4C"); p.accentText = c("#4CC3EE"); p.focusRing = c("#38B2E6");
-        p.hover = c("#2C3743"); p.pressed = c("#173447"); p.checked = c("#18384A");
-        p.slot1 = c("#FF8C1A"); p.slot1Bg = c("#3B2816"); p.slot2 = c("#38A9E0"); p.slot2Bg = c("#12303F");
-        p.preselect = c("#5CC8F5");
-        p.success = c("#22C55E"); p.successBg = c("#13301F"); p.warning = c("#F59E0B"); p.warningBg = c("#3A2A10");
-        p.error = c("#F87171"); p.errorBg = c("#3B1A1C"); p.info = c("#7DD3FC"); p.infoBg = c("#10303F");
-        p.hudBg = QColor(24, 30, 38, 230); p.hudBorder = QColor(255, 255, 255, 30);
-        p.hudText = c("#E2E8F0"); p.hudTextDim = c("#94A3B8"); p.hudShadow = QColor(0, 0, 0, 90);
-        p.keycapBg = c("#2B333D"); p.keycapBorder = c("#4C5A6B"); p.keycapText = c("#E2E8F0");
-        p.viewportTop = c("#151C24"); p.viewportBottom = c("#283340");
-        p.deskTop = c("#1C2026"); p.deskBottom = c("#13161B");
+        p.window = c("#1C1D1B"); p.chrome = c("#181917"); p.ribbon = c("#242523"); p.ribbonTabBar = c("#242523");
+        p.panel = c("#242523"); p.card = c("#2A2C29"); p.input = c("#1A1B19"); p.inputDisabled = c("#222321");
+        p.borderSubtle = c("#363834"); p.borderStrong = c("#4A4D47"); p.divider = c("#2E302C");
+        p.textPrimary = c("#ECEDE9"); p.textSecondary = c("#B3B6B0"); p.textTertiary = c("#878A84");
+        p.textDisabled = c("#5E615B"); p.textOnAccent = c("#1B1C1A");
+        p.accent = c("#F2CF66"); p.accentHover = c("#F7DA85"); p.accentPressed = c("#E0B13A");
+        p.accentSubtle = c("#37332A"); p.accentText = c("#F2CF66"); p.focusRing = c("#F2CF66");
+        p.hover = c("#2F312D"); p.pressed = c("#383A35"); p.checked = c("#4A4128");
+        p.slot1 = c("#F59E0B"); p.slot1Bg = c("#3A2A12"); p.slot2 = c("#4FB585"); p.slot2Bg = c("#1D3327");
+        p.preselect = c("#F2CF66");
+        p.success = c("#4FB585"); p.successBg = c("#1D3327"); p.warning = c("#E0A43A"); p.warningBg = c("#3A3019");
+        p.error = c("#F08A7E"); p.errorBg = c("#3D2421"); p.info = c("#C9CCC5"); p.infoBg = c("#2C2E2A");
+        p.hudBg = QColor(36, 37, 35, 235); p.hudBorder = QColor(255, 255, 255, 26);
+        p.hudText = c("#ECEDE9"); p.hudTextDim = c("#A3A69F"); p.hudShadow = QColor(0, 0, 0, 90);
+        p.keycapBg = c("#2A2C29"); p.keycapBorder = c("#4A4D47"); p.keycapText = c("#ECEDE9");
+        p.viewportTop = c("#161715"); p.viewportBottom = c("#232422");
+        p.deskTop = c("#1E1F1D"); p.deskBottom = c("#151614");
+        p.axisX = c("#F26D6D"); p.axisY = c("#5CC58A"); p.axisZ = c("#C98BE6");
     } else {
         p.dark = false;
-        p.window = c("#E6ECF2"); p.chrome = c("#F3F6F9"); p.ribbon = c("#F7F9FB"); p.ribbonTabBar = c("#E9EEF3");
-        p.panel = c("#F4F7FA"); p.card = c("#FFFFFF"); p.input = c("#FFFFFF"); p.inputDisabled = c("#EEF2F6");
-        p.borderSubtle = c("#D3DCE6"); p.borderStrong = c("#AEBBCA"); p.divider = c("#E2E8EF");
-        p.textPrimary = c("#17212B"); p.textSecondary = c("#4E5D6E"); p.textTertiary = c("#738294");
-        p.textDisabled = c("#A3AEBB"); p.textOnAccent = c("#FFFFFF");
-        p.accent = c("#006487"); p.accentHover = c("#007EA8"); p.accentPressed = c("#004E6B");
-        p.accentSubtle = c("#E1F0F6"); p.accentText = c("#006487"); p.focusRing = c("#1C8FC4");
-        p.hover = c("#E3EDF5"); p.pressed = c("#C9DFEC"); p.checked = c("#D6E8F1");
-        p.slot1 = c("#E87400"); p.slot1Bg = c("#FFF4E8"); p.slot2 = c("#0284C7"); p.slot2Bg = c("#E6F4FC");
-        p.preselect = c("#38BDF8");
-        p.success = c("#15803D"); p.successBg = c("#E8F6EC"); p.warning = c("#B45309"); p.warningBg = c("#FFF5E1");
-        p.error = c("#C62828"); p.errorBg = c("#FDECEC"); p.info = c("#005878"); p.infoBg = c("#EAF4F9");
-        p.hudBg = QColor(255, 255, 255, 230); p.hudBorder = QColor(15, 23, 42, 36);
-        p.hudText = c("#1E293B"); p.hudTextDim = c("#5B6B7D"); p.hudShadow = QColor(15, 23, 42, 40);
-        p.keycapBg = c("#FFFFFF"); p.keycapBorder = c("#C2CDD9"); p.keycapText = c("#334155");
-        p.viewportTop = c("#CAD8E6"); p.viewportBottom = c("#F3F6FA");
-        p.deskTop = c("#C9D2DC"); p.deskBottom = c("#B6C0CB");
+        p.window = c("#FDFCF9"); p.chrome = c("#F9F8F4"); p.ribbon = c("#FFFFFF"); p.ribbonTabBar = c("#FFFFFF");
+        p.panel = c("#FFFFFF"); p.card = c("#FFFFFF"); p.input = c("#FFFFFF"); p.inputDisabled = c("#F5F4EF");
+        p.borderSubtle = c("#ECEAE3"); p.borderStrong = c("#D6D2C6"); p.divider = c("#F0EEE8");
+        p.textPrimary = c("#1E201D"); p.textSecondary = c("#5F635E"); p.textTertiary = c("#91948E");
+        p.textDisabled = c("#B8BAB4"); p.textOnAccent = c("#FFFFFF");
+        p.accent = c("#2D302C"); p.accentHover = c("#3A3E39"); p.accentPressed = c("#1E201D");
+        p.accentSubtle = c("#FBF4E0"); p.accentText = c("#8C6A0E"); p.focusRing = c("#D4A024");
+        p.hover = c("#F5F4EF"); p.pressed = c("#ECEAE3"); p.checked = c("#F8EBC4");
+        p.slot1 = c("#D97706"); p.slot1Bg = c("#FEF3E2"); p.slot2 = c("#2F855A"); p.slot2Bg = c("#EAF5EE");
+        p.preselect = c("#E3B341");
+        p.success = c("#2F855A"); p.successBg = c("#EAF5EE"); p.warning = c("#A16207"); p.warningBg = c("#FDF5E1");
+        p.error = c("#C0392B"); p.errorBg = c("#FCEDEA"); p.info = c("#4A4E48"); p.infoBg = c("#F2F1EC");
+        p.hudBg = QColor(255, 255, 255, 235); p.hudBorder = QColor(30, 32, 29, 30);
+        p.hudText = c("#1E201D"); p.hudTextDim = c("#6B6F69"); p.hudShadow = QColor(30, 32, 29, 32);
+        p.keycapBg = c("#FFFFFF"); p.keycapBorder = c("#DCD9D0"); p.keycapText = c("#3A3D38");
+        p.viewportTop = c("#F4F2EB"); p.viewportBottom = c("#FDFCF9");
+        p.deskTop = c("#EFEDE6"); p.deskBottom = c("#E4E1D8");
+        p.axisX = c("#D93636"); p.axisY = c("#2E9A4F"); p.axisZ = c("#8B3FA8");
     }
     return p;
 }
@@ -155,6 +158,11 @@ inline QString css(const QColor& col) {
     if (col.alpha() == 255) return col.name(QColor::HexRgb);
     return QStringLiteral("rgba(%1,%2,%3,%4)").arg(col.red()).arg(col.green()).arg(col.blue())
         .arg(col.alphaF(), 0, 'f', 3);
+}
+
+inline QColor mix(const QColor& a, const QColor& b, qreal t) {
+    return QColor::fromRgbF(a.redF() + (b.redF() - a.redF()) * t, a.greenF() + (b.greenF() - a.greenF()) * t,
+                            a.blueF() + (b.blueF() - a.blueF()) * t, a.alphaF() + (b.alphaF() - a.alphaF()) * t);
 }
 
 // Translucent HUD card with soft shadow (viewport / drafting overlays).

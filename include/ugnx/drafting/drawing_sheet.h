@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ugnx/assembly/assembly_doc.h"
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/core/types.h"
 #include "ugnx/drafting/pmi_gdt.h"
 #include "ugnx/feature/part_document.h"
@@ -168,7 +169,7 @@ struct DraftingSymbol2D {
 };
 
 struct TitleBlockInfo {
-    std::string companyName = "汝工智造设计工作室";
+    std::string companyName = brand::kStudioZh;
     std::string drawingTitle = "机械零件工程图";
     std::string drawingNumber = "RG-DWG-001";
     std::string materialText = "45# 钢";

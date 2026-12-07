@@ -248,6 +248,8 @@ int runBatch(const QStringList& args) {
 
 int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv); // Enables QPdfWriter font & page layout engine in CLI mode
+    app.setApplicationDisplayName(QString::fromUtf8(ugnx::brand::kProductEn));
+    app.setApplicationVersion(ugnx::brand::version());
     const auto args = app.arguments();
     if (args.value(1) == "--convert" || args.value(1) == "--inspect") return runBatch(args);
 

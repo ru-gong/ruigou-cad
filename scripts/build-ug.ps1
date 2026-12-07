@@ -1,10 +1,12 @@
-﻿param(
+param(
     [switch]$RunTests,
     [switch]$PackageRelease,
     [string]$ToolchainRoot = 'C:\Users\rea\Documents\rea\cad'
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 reads BOM-less scripts in the system code page.
+$productZh = [regex]::Unescape('\u777F\u6784\u4E09\u7EF4 CAD') # 睿构三维 CAD
 $projRoot = Split-Path -Parent $PSScriptRoot
 $outRoot = Join-Path $projRoot 'out'
 $buildDir = Join-Path $outRoot 'build-release'
@@ -24,7 +26,7 @@ $cmakeExe = Join-Path $ToolchainRoot '.venv\Lib\site-packages\cmake\data\bin\cma
 $ctestExe = Join-Path $ToolchainRoot '.venv\Lib\site-packages\cmake\data\bin\ctest.exe'
 $ninjaExe = Join-Path $ToolchainRoot '.venv\Scripts\ninja.exe'
 $windeployqt = Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\bin\windeployqt.exe'
-$msvcRuntimeDir = Join-Path $ToolchainRoot 'build\g5-15d5836a6a\msvc-runtime'
+$msvcRedistDir = Join-Path $ToolchainRoot 'build\v143-17.14.45\tools\VC\Redist\MSVC\14.44.35112\x64'
 
 $occtBin = Join-Path $projRoot 'deps\occt\opencascade-8.0.2-vc14-64\win64\vc14\bin'
 $tpRoot  = Join-Path $projRoot 'deps\occt\3rdparty-vc14-64'
@@ -41,27 +43,34 @@ $tpBins  = @(
     (Join-Path $tpRoot 'draco-1.4.1-vc14-64\bin')
 )
 
-Write-Host "=== Configuring 汝工三维 CAD (RuGongCAD) (Release) on Z: ==="
+Write-Host "=== Configuring $productZh (RuiGou CAD) (Release) on Z: ==="
 & $cmakeExe -S $projRoot -B $buildDir -G Ninja `
     -DCMAKE_MAKE_PROGRAM="$($ninjaExe.Replace('\','/'))" `
     "-DCMAKE_RC_COMPILER=$((Get-Command rc.exe -ErrorAction Stop).Source)" `
     -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-Write-Host "=== Building 汝工三维 CAD (RuGongCAD) Targets ==="
+# Refresh the icon before either executable compiles its Windows resources.
+& $cmakeExe --build $buildDir --target rg_icon_gen -j 16
+if ($LASTEXITCODE) { throw "Icon generator build failed ($LASTEXITCODE)" }
+$previousPath = $env:PATH
+try {
+    $env:PATH = (Split-Path -Parent $windeployqt) + ';' + $previousPath
+    & (Join-Path $buildDir 'rg_icon_gen.exe') (Join-Path $projRoot 'apps/resources/ruigou_cad.ico')
+    if ($LASTEXITCODE) { throw "Icon generation failed ($LASTEXITCODE)" }
+} finally {
+    $env:PATH = $previousPath
+}
+
+Write-Host "=== Building $productZh (RuiGou CAD) Targets ==="
 & $cmakeExe --build $buildDir -j 16
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
 function Stage-RuntimeDlls {
     param([string]$TargetDir)
     # 1. MSVC 14.44 CRT + Explicit Qt6 PrintSupport/Concurrent DLLs
-    if (Test-Path $msvcRuntimeDir) {
-        Copy-Item (Join-Path $msvcRuntimeDir '*.dll') -Destination $TargetDir -Force
-    }
-    $openMp = Join-Path $env:SystemRoot 'System32\vcomp140.dll'
-    if (Test-Path -LiteralPath $openMp) {
-        Copy-Item -LiteralPath $openMp -Destination $TargetDir -Force
-    }
+    Copy-Item (Join-Path $msvcRedistDir 'Microsoft.VC143.CRT\*.dll') -Destination $TargetDir -Force
+    Copy-Item -LiteralPath (Join-Path $msvcRedistDir 'Microsoft.VC143.OpenMP\vcomp140.dll') -Destination $TargetDir -Force
     foreach ($qtDll in @('Qt6PrintSupport.dll','Qt6Concurrent.dll')) {
         $qSrc = Join-Path $ToolchainRoot "tools\Qt\6.10.3\msvc2022_64\bin\$qtDll"
         if (Test-Path $qSrc) { Copy-Item $qSrc -Destination $TargetDir -Force }
@@ -91,7 +100,7 @@ function Stage-RuntimeDlls {
 Remove-Item (Join-Path $buildDir '*_debug.dll') -Force -ErrorAction SilentlyContinue
 Stage-RuntimeDlls -TargetDir $buildDir
 function Deploy-QtRuntime([string]$TargetDir) {
-    & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $TargetDir 'RuGongCAD.exe') | Out-Null
+    & $windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw (Join-Path $TargetDir 'RuiGouCAD.exe') | Out-Null
     if ($LASTEXITCODE) { throw "Qt deployment failed ($LASTEXITCODE)" }
     # Keep the supported offscreen test/CLI platform available under qt.conf as well.
     $offscreen = Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\plugins\platforms\qoffscreen.dll'
@@ -112,7 +121,7 @@ if ($RunTests) {
     & (Join-Path $buildDir 'ugnx_ux_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "UX test suite failed ($LASTEXITCODE)" }
 
-    Write-Host "=== Running Full 汝工三维 CAD (RuGongCAD) Test Suite ==="
+    Write-Host "=== Running Full $productZh (RuiGou CAD) Test Suite ==="
     & (Join-Path $buildDir 'ugnx_full_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "Test suite failed ($LASTEXITCODE)" }
     Write-Host "=== Running v4.2 Measurement and Performance Tests ==="
@@ -123,13 +132,13 @@ if ($RunTests) {
 }
 
 if ($PackageRelease) {
-    $pkgName = 'RuGongCAD-4.2.0-win64'
+    $pkgName = 'RuiGouCAD-4.2.0-win64'
     $pkgDir = Join-Path $outRoot $pkgName
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-    $packageExecutables = @((Join-Path $pkgDir 'RuGongCAD.exe'), (Join-Path $pkgDir 'rgcad-cli.exe'))
-    Get-Process -Name RuGongCAD, rgcad-cli -ErrorAction SilentlyContinue |
+    $packageExecutables = @((Join-Path $pkgDir 'RuiGouCAD.exe'), (Join-Path $pkgDir 'rgcad-cli.exe'))
+    Get-Process -Name RuiGouCAD, rgcad-cli -ErrorAction SilentlyContinue |
         Where-Object { $packageExecutables -contains $_.Path } | Stop-Process -Force
-    foreach ($exe in 'RuGongCAD.exe', 'rgcad-cli.exe') {
+    foreach ($exe in 'RuiGouCAD.exe', 'rgcad-cli.exe') {
         Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
     }
     Stage-RuntimeDlls $pkgDir
@@ -139,13 +148,26 @@ if ($PackageRelease) {
     }
     [IO.File]::WriteAllText((Join-Path $pkgDir 'qt.conf'),
         "[Paths]`r`nPrefix = .`r`nPlugins = .`r`n", [Text.Encoding]::ASCII)
-    $launcher = @('@echo off', 'setlocal', 'set "QT_PLUGIN_PATH="',
-        'set "QT_QPA_PLATFORM_PLUGIN_PATH="', 'set "QML2_IMPORT_PATH="',
-        'start "" "%~dp0RuGongCAD.exe"') -join "`r`n"
-    foreach ($name in 'Launch-RuGong-CAD.bat', '启动 汝工三维 CAD.bat') {
+    $launcher = @(
+        '@echo off',
+        'setlocal',
+        'set "QT_PLUGIN_PATH="',
+        'set "QT_QPA_PLATFORM_PLUGIN_PATH="',
+        'set "QML2_IMPORT_PATH="',
+        'pushd "%~dp0" >nul 2>&1',
+        'if exist "RuiGouCAD.exe" (',
+        '    start "" "RuiGouCAD.exe" %*',
+        ') else (',
+        '    start "" "%~dp0RuiGouCAD.exe" %*',
+        ')',
+        'popd >nul 2>&1'
+    ) -join "`r`n"
+    $launcherZh = [regex]::Unescape('\u542F\u52A8') + " $productZh.bat" # 启动 睿构三维 CAD.bat
+    foreach ($name in 'Launch-RuiGou-CAD.bat', $launcherZh) {
         [IO.File]::WriteAllText((Join-Path $pkgDir $name), $launcher + "`r`n", [Text.Encoding]::ASCII)
     }
-    foreach ($notice in '版权与许可声明.txt', 'THIRD-PARTY-NOTICES.txt') {
+    $legalNotice = [regex]::Unescape('\u7248\u6743\u4E0E\u8BB8\u53EF\u58F0\u660E.txt') # 版权与许可声明.txt
+    foreach ($notice in $legalNotice, 'THIRD-PARTY-NOTICES.txt') {
         Copy-Item -LiteralPath (Join-Path $projRoot "apps/resources/$notice") -Destination $pkgDir -Force
     }
     $zipPath = Join-Path $outRoot "$pkgName.zip"

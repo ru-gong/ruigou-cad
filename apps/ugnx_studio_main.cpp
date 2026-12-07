@@ -229,18 +229,18 @@ void captureEmboss(MainWindow& win, const QDir& dir,
     auto top = topFaceAt(solid(part), 32);
     top.hasExactPickPoint = true;
     top.exactPickPoint = {0, -4, 32};
-    std::string name = "阳刻文字 · 汝工智造";
+    std::string name = "阳刻文字 · 睿构智造";
     const auto emboss = feature(part, FeatureKind::TextEmboss, name, {
         {"uiCommandId", "UG_MODELING_TEXT_EMBOSS"}, {"targetBodyTag", flange}, {"booleanMode", 1},
-        {"text", "汝工智造"}, {"fontHeightMm", 8}, {"bold", true}, {"thicknessOrDepthMm", 1.8},
+        {"text", "睿构智造"}, {"fontHeightMm", 8}, {"bold", true}, {"thicknessOrDepthMm", 1.8},
         {"placementFrame", {{"origin", {0, -4, 32}}}}
     }, {pattern}, {top});
     std::string error;
     if (part.regenerateAll(&error) != ErrorCode::Ok || part.findFeature(emboss)->failed) {
         auto* record = part.findFeature(emboss);
         auto params = Json::parse(record->paramsJson);
-        params["text"] = "RUGONG";
-        name = "阳刻文字 · RUGONG";
+        params["text"] = "RUIGOU";
+        name = "阳刻文字 · RUIGOU";
         record->name = name;
         require(part.updateFeature(emboss, params.dump(), record->topoRefs, false), "Cannot update emboss text");
         regenerate(part);
@@ -249,7 +249,7 @@ void captureEmboss(MainWindow& win, const QDir& dir,
     for (int i = 1; i <= body.brep.faceCount(); ++i) {
         const auto face = body.brep.inspectFace(i);
         if (face.outwardNormal.z > 0.99 && std::abs(face.centroid.z - 33.8) < 0.01)
-            part.layers().setFaceColor(body.bodyTag, i, ColorRgba::fromRgb8(34, 95, 130));
+            part.layers().setFaceColor(body.bodyTag, i, ColorRgba::fromRgb8(192, 144, 26));
     }
     win.refreshAllNavigatorsAndViewport(true);
     win.viewport3D()->setStandardView({-0.12, 0.65, -0.85}, {0, 0, 1});
@@ -340,7 +340,7 @@ void captureAssembly(MainWindow& win, const QDir& dir) {
     for (auto& component : assembly.componentsMut()) {
         const auto& name = component.instanceName;
         if (component.instanceTag == shaftTag) component.overrideColor = ColorRgba::fromRgb8(146, 102, 199);
-        else if (name.starts_with("101")) component.overrideColor = ColorRgba::fromRgb8(84, 160, 173);
+        else if (name.starts_with("101")) component.overrideColor = ColorRgba::fromRgb8(68, 138, 102);
         else if (name.starts_with("201")) component.overrideColor = ColorRgba::fromRgb8(225, 173, 64);
         else if (name.starts_with("301")) component.overrideColor = ColorRgba::fromRgb8(205, 106, 86);
         else component.overrideColor = ColorRgba::fromRgb8(115, 157, 92);
@@ -496,7 +496,7 @@ void createBearingFixture(MainWindow& win) {
     for (const auto& body : part.activeBodies()) {
         auto props = part.layers().objectProps(body.bodyTag);
         props.hasCustomColor = true;
-        props.color = body.name == "安装底板" ? ColorRgba::fromRgb8(134,160,178) : ColorRgba::fromRgb8(78,153,163);
+        props.color = body.name == "安装底板" ? ColorRgba::fromRgb8(184, 181, 173) : ColorRgba::fromRgb8(150, 128, 98);
         part.layers().setObjectProps(body.bodyTag,props);
     }
     win.refreshAllNavigatorsAndViewport(true);
@@ -732,8 +732,8 @@ void writeTransmissionFixture(const QString& path) {
     TDataStd_Name::Set(base,"BasePlate");
     TDataStd_Name::Set(sub,"Fastener_Group");
     TDataStd_Name::Set(fastener,"HexBolt");
-    colors->SetColor(base,Quantity_Color(.24,.49,.59,Quantity_TOC_RGB),XCAFDoc_ColorSurf);
-    colors->SetColor(fastener,Quantity_Color(.78,.59,.32,Quantity_TOC_RGB),XCAFDoc_ColorSurf);
+    colors->SetColor(base,Quantity_Color(0.72, 0.71, 0.68, Quantity_TOC_RGB),XCAFDoc_ColorSurf);
+    colors->SetColor(fastener,Quantity_Color(0.78, 0.62, 0.30, Quantity_TOC_RGB),XCAFDoc_ColorSurf);
     TDataStd_Name::Set(shapes->AddComponent(root,base,TopLoc_Location()),"BasePlate");
     TDataStd_Name::Set(shapes->AddComponent(root,sub,TopLoc_Location()),"Fastener_Group");
     for (int i=0;i<4;++i) {
@@ -857,6 +857,7 @@ void captureBrandSuite(MainWindow& win, const QDir& dir) {
             .save(dir.filePath("rg_03_about_ip_dialog.png")), "Cannot save About dialog capture");
     }
     theme(ThemeMode::HorizonDark);
+    saveWindow(win, dir, "rg_01b_gateway_dark.png");
     win.switchWorkbench(AppWorkbench::Modeling);
     captureEmboss(win, dir, "rg_02_modeling_dark_watermark_emboss.png");
 
@@ -993,10 +994,10 @@ int main(int argc, char* argv[]) {
         qunsetenv("QML2_IMPORT_PATH");
     }
     QApplication app(argc, argv);
-    app.setApplicationName("RuGongCAD");
+    app.setApplicationName("RuGongCAD"); // Keep the existing QStandardPaths and settings locations.
+    app.setApplicationDisplayName(QString::fromUtf8(ugnx::brand::kProductZh));
     app.setApplicationVersion(ugnx::brand::version());
     app.setOrganizationName("RuGong");
-    app.setWindowIcon(ugnx::ui::VectorIcons::icon(ugnx::ui::CadIconId::AppLogo));
 
     QString captureDir;
     QString v4Dir;
@@ -1045,6 +1046,7 @@ int main(int argc, char* argv[]) {
     const std::string recentRegistry = brandDir.isEmpty() ? std::string{} :
         captureSettings->filePath("recent.json").toStdString();
     ugnx::ui::MainWindow win(nullptr, recentRegistry);
+    app.setWindowIcon(win.windowIcon());
     win.resize(1600, 960);
     if (!v4Dir.isEmpty() || !v42Dir.isEmpty() || !brandDir.isEmpty()) win.setFixedSize(1600, 960);
     win.show();
@@ -1087,7 +1089,7 @@ int main(int argc, char* argv[]) {
                 shot.save(QDir(captureDir).filePath(filename), "PNG");
             };
 
-            // 1. Batch 1: Dual-Slot 3D Measurement (Slot 1 Orange + Slot 2 Cyan Hole-to-Hole Center Distance + 3D Callout + Multi-Body Tree)
+            // 1. Batch 1: Dual-Slot 3D Measurement (Slot 1 Orange + Slot 2 Bamboo Hole-to-Hole Center Distance + 3D Callout + Multi-Body Tree)
             win.executeCommand("UG_DEMO_GEARBOX");
             win.executeCommand("UG_ANALYZE_MEASURE");
             if (const auto* bodyObj = win.partDoc().primarySolidBody()) {

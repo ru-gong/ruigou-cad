@@ -575,7 +575,7 @@ Vec2 orthoSnapCutEndpoint(const Vec2& startMm, const Vec2& rawEndMm, bool disabl
     return rawEndMm;
 }
 
-bool openIsoDimensionEditorDialog(QWidget* parent, DraftingDimension2D& dimInOut) {
+bool openIsoDimensionEditorDialog(QWidget* parent, ThemeMode mode, DraftingDimension2D& dimInOut) {
     QDialog dlg(parent);
     dlg.setWindowTitle(QStringLiteral("国标尺寸与极限配合编辑器 — ISO 286 / GB/T 1800"));
     dlg.setMinimumWidth(500);
@@ -646,8 +646,10 @@ bool openIsoDimensionEditorDialog(QWidget* parent, DraftingDimension2D& dimInOut
     auto* summaryBox = new QLabel(&dlg);
     summaryBox->setWordWrap(true);
     summaryBox->setFrameShape(QFrame::StyledPanel);
+    const auto pal = ds::palette(mode);
     summaryBox->setStyleSheet(
-        QStringLiteral("QLabel { background: #F1F5F9; border: 1px solid #CBD5E1; border-radius: 5px; padding: 8px; color: #0F172A; }"));
+        QStringLiteral("QLabel { background: %1; border: 1px solid %2; border-radius: 5px; padding: 8px; color: %3; }")
+            .arg(pal.chrome.name(), pal.borderSubtle.name(), pal.textPrimary.name()));
 
     if (dimInOut.fitCode.empty()) {
         if (dimInOut.upperTol == "+0.05" && dimInOut.lowerTol == "-0.05") {
@@ -794,7 +796,7 @@ bool openIsoDimensionEditorDialog(QWidget* parent, DraftingDimension2D& dimInOut
     return true;
 }
 
-bool openGdtFrameDialog(QWidget* parent, FeatureControlFrame& fcfInOut) {
+bool openGdtFrameDialog(QWidget* parent, ThemeMode mode, FeatureControlFrame& fcfInOut) {
     QDialog dlg(parent);
     dlg.setWindowTitle(QStringLiteral("国标形位公差框格编辑器 — GB/T 1182 / ISO 1101"));
     dlg.setMinimumWidth(460);
@@ -895,8 +897,10 @@ bool openGdtFrameDialog(QWidget* parent, FeatureControlFrame& fcfInOut) {
 
     auto* previewLabel = new QLabel(&dlg);
     previewLabel->setAlignment(Qt::AlignCenter);
+    const auto pal = ds::palette(mode);
     previewLabel->setStyleSheet(
-        QStringLiteral("QLabel { background: #F8FAFC; border: 1px solid #94A3B8; border-radius: 4px; padding: 7px; font-size: 14px; font-weight: bold; color: #0F172A; }"));
+        QStringLiteral("QLabel { background: %1; border: 1px solid %2; border-radius: 4px; padding: 7px; font-size: 14px; font-weight: bold; color: %3; }")
+            .arg(pal.chrome.name(), pal.borderSubtle.name(), pal.textPrimary.name()));
 
     auto buildDraftFcf = [&]() -> FeatureControlFrame {
         FeatureControlFrame f;
@@ -1439,11 +1443,11 @@ bool DraftingCanvas::editSelectedAnnotation() {
     if (!sheet_) return false;
     bool accepted = false;
     if (selectedDimensionIndex_>=0 && selectedDimensionIndex_<int(sheet_->dimensions.size())) {
-        accepted = openIsoDimensionEditorDialog(this,sheet_->dimensions[selectedDimensionIndex_]);
+        accepted = openIsoDimensionEditorDialog(this, themeMode_, sheet_->dimensions[selectedDimensionIndex_]);
     } else if (selectedSymbolIndex_>=0 && selectedSymbolIndex_<int(sheet_->symbols.size())) {
         auto& sym = sheet_->symbols[selectedSymbolIndex_];
         switch (sym.kind) {
-        case DraftingSymbolKind::FeatureControlFrame: accepted = openGdtFrameDialog(this,sym.fcf); break;
+        case DraftingSymbolKind::FeatureControlFrame: accepted = openGdtFrameDialog(this, themeMode_, sym.fcf); break;
         case DraftingSymbolKind::SurfaceRoughness: accepted = openSurfaceRoughnessDialog(this,sym); break;
         case DraftingSymbolKind::BalloonCallout: {
             const int number = QInputDialog::getInt(this,tr("编辑球标"),tr("序号"),sym.balloonNumber,1,999,1,&accepted);
@@ -1704,7 +1708,7 @@ void DraftingCanvas::renderSheetToPainter(
     painter.fillRect(targetPaperRectPx, QColor(255, 255, 255));
     painter.setBrush(Qt::NoBrush);
     if (!forExport) {
-        painter.setPen(QPen(QColor(110, 118, 128), 1.0));
+        painter.setPen(QPen(QColor(120, 117, 110), 1.0));
         painter.drawRect(targetPaperRectPx);
         if (gridSnap_ && zoomPercent() >= 80) {
             QColor dot = ds::palette(themeMode_).borderSubtle;
@@ -1724,15 +1728,15 @@ void DraftingCanvas::renderSheetToPainter(
     const double innerH = H - 2.0 * marginOuter;
 
     // Outer zone reference frame
-    painter.setPen(makePenMm(QColor(70, 78, 88), 0.18));
+    painter.setPen(makePenMm(QColor(78, 76, 72), 0.18));
     painter.drawRect(toRect(marginOuter * 0.45, marginOuter * 0.45, W - marginOuter * 0.9, H - marginOuter * 0.9));
 
     // Thick inner drawing frame (0.60 mm)
-    painter.setPen(makePenMm(QColor(10, 12, 16), 0.60));
+    painter.setPen(makePenMm(QColor(14, 13, 12), 0.60));
     painter.drawRect(toRect(innerX0, innerY0, innerW, innerH));
 
     // Centering marks on 4 sides (GB/T 14689)
-    painter.setPen(makePenMm(QColor(10, 12, 16), 0.45));
+    painter.setPen(makePenMm(QColor(14, 13, 12), 0.45));
     const double midX = innerX0 + innerW * 0.5;
     const double midY = innerY0 + innerH * 0.5;
     painter.drawLine(toPt(midX, H - marginOuter * 0.45), toPt(midX, H - marginOuter - 3.5));
@@ -1741,7 +1745,7 @@ void DraftingCanvas::renderSheetToPainter(
     painter.drawLine(toPt(W - marginOuter * 0.45, midY), toPt(W - marginOuter - 3.5, midY));
 
     // Zone grid letters (A..F) & numbers (1..8)
-    painter.setPen(makePenMm(QColor(55, 62, 70), 0.18));
+    painter.setPen(makePenMm(QColor(62, 60, 56), 0.18));
     painter.setFont(makeFontMm(2.4, false));
     const int nZoneCols = std::max(4, static_cast<int>(std::round(innerW / 62.0)));
     const int nZoneRows = std::max(4, static_cast<int>(std::round(innerH / 62.0)));
@@ -1773,11 +1777,11 @@ void DraftingCanvas::renderSheetToPainter(
     const double tbY = innerY0;
 
     painter.fillRect(toRect(tbX, tbY, tbW, tbH), QColor(255, 255, 255));
-    painter.setPen(makePenMm(QColor(10, 12, 16), 0.50));
+    painter.setPen(makePenMm(QColor(14, 13, 12), 0.50));
     painter.drawRect(toRect(tbX, tbY, tbW, tbH));
 
     const double leftSplit = tbX + tbW * 0.46;
-    painter.setPen(makePenMm(QColor(25, 30, 36), 0.25));
+    painter.setPen(makePenMm(QColor(30, 29, 27), 0.25));
     painter.drawLine(toPt(leftSplit, tbY), toPt(leftSplit, tbY + tbH));
 
     // Left signature & spec grid (8 rows x 7 mm)
@@ -1802,7 +1806,7 @@ void DraftingCanvas::renderSheetToPainter(
     painter.drawLine(toPt(mc2, tbY + 34.0), toPt(mc2, tbY + 45.0));
     painter.drawLine(toPt(mc3, tbY + 34.0), toPt(mc3, tbY + 45.0));
 
-    painter.setPen(QColor(18, 22, 28));
+    painter.setPen(QColor(22, 21, 19));
     painter.setFont(makeFontMm(2.5, false));
     painter.drawText(toRect(tbX, tbY + 21.0, sigColRole - tbX, 7.0), Qt::AlignCenter, QStringLiteral("设计"));
     painter.drawText(toRect(sigColRole, tbY + 21.0, sigColName - sigColRole, 7.0), Qt::AlignCenter, QString::fromUtf8(sheet_->titleBlock.designer.c_str()));
@@ -1820,7 +1824,7 @@ void DraftingCanvas::renderSheetToPainter(
     painter.drawText(toRect(tbX + 2.0, tbY + 35.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("阶段标记: S (样机生产)"));
     painter.drawText(toRect(tbX + 2.0, tbY + 28.0, leftSplit - tbX - 4.0, 7.0), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("共 1 张    第 1 张"));
 
-    painter.setPen(QColor(80, 90, 102));
+    painter.setPen(QColor(90, 87, 82));
     painter.setFont(makeFontMm(2.0, false));
     painter.drawText(toRect(leftSplit + 1.2, tbY + 41.0, mc1 - leftSplit - 2.0, 3.6), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("材料"));
     painter.drawText(toRect(mc1 + 1.2, tbY + 41.0, mc2 - mc1 - 2.0, 3.6), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("质量"));
@@ -1828,7 +1832,7 @@ void DraftingCanvas::renderSheetToPainter(
     painter.drawText(toRect(leftSplit + 1.5, tbY + 30.0, rightW - 3.0, 3.6), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("图样名称"));
     painter.drawText(toRect(leftSplit + 1.5, tbY + 12.0, rightW - 3.0, 3.6), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("图样代号"));
 
-    painter.setPen(QColor(10, 14, 18));
+    painter.setPen(QColor(17, 16, 14));
     painter.setFont(makeFontMm(2.8, true));
     painter.drawText(toRect(leftSplit + 1.0, tbY + 34.2, mc1 - leftSplit - 2.0, 6.8), Qt::AlignCenter, QString::fromUtf8(sheet_->titleBlock.materialText.c_str()));
     painter.drawText(toRect(mc1 + 1.0, tbY + 34.2, mc2 - mc1 - 2.0, 6.8), Qt::AlignCenter, QString::fromUtf8(sheet_->titleBlock.massText.c_str()));
@@ -1842,7 +1846,7 @@ void DraftingCanvas::renderSheetToPainter(
         const double trapXNear = thirdAngle ? (mc3 + 10.0) : (mc3 + 2.2);
         const double trapXFar = thirdAngle ? (mc3 + 16.5) : (mc3 + 8.8);
 
-        painter.setPen(makePenMm(QColor(12, 16, 20), 0.28));
+        painter.setPen(makePenMm(QColor(17, 16, 14), 0.28));
         QPolygonF frustum;
         frustum << toPt(trapXNear, symMidY - 1.5)
                 << toPt(trapXFar, symMidY - 3.0)
@@ -1857,7 +1861,7 @@ void DraftingCanvas::renderSheetToPainter(
         painter.drawLine(toPt(circCx, symMidY - 3.8), toPt(circCx, symMidY + 3.8));
     }
 
-    painter.setPen(QColor(10, 14, 18));
+    painter.setPen(QColor(17, 16, 14));
     painter.setFont(makeFontMm(3.6, true));
     painter.drawText(toRect(leftSplit + 2.0, tbY + 45.0, rightW - 4.0, 11.0), Qt::AlignCenter, QString::fromUtf8(sheet_->titleBlock.companyName.c_str()));
     painter.setFont(makeFontMm(4.6, true));
@@ -1875,7 +1879,7 @@ void DraftingCanvas::renderSheetToPainter(
         bomTopY = tbY + tbH + totalBomH;
 
         painter.fillRect(toRect(tbX, tbY + tbH, tbW, totalBomH), QColor(255, 255, 255));
-        painter.setPen(makePenMm(QColor(10, 12, 16), 0.40));
+        painter.setPen(makePenMm(QColor(14, 13, 12), 0.40));
         painter.drawRect(toRect(tbX, tbY + tbH, tbW, totalBomH));
 
         const std::array<double, 7> colFracs = {0.08, 0.23, 0.25, 0.08, 0.16, 0.10, 0.10};
@@ -1883,7 +1887,7 @@ void DraftingCanvas::renderSheetToPainter(
         std::array<double, 8> colX{};
         colX[0] = tbX;
 
-        painter.setPen(makePenMm(QColor(25, 30, 36), 0.22));
+        painter.setPen(makePenMm(QColor(30, 29, 27), 0.22));
         for (std::size_t c = 0; c < 7; ++c) {
             colX[c + 1] = colX[c] + tbW * colFracs[c];
             if (c < 6) {
@@ -1892,10 +1896,10 @@ void DraftingCanvas::renderSheetToPainter(
         }
 
         const double hdrBottom = bomTopY - hdrH;
-        painter.fillRect(toRect(tbX + 0.2, hdrBottom, tbW - 0.4, hdrH - 0.2), QColor(242, 245, 249));
+        painter.fillRect(toRect(tbX + 0.2, hdrBottom, tbW - 0.4, hdrH - 0.2), QColor(246, 244, 238));
         painter.drawLine(toPt(tbX, hdrBottom), toPt(tbX + tbW, hdrBottom));
 
-        painter.setPen(QColor(12, 16, 22));
+        painter.setPen(QColor(17, 16, 14));
         painter.setFont(makeFontMm(2.4, true));
         for (std::size_t c = 0; c < 7; ++c) {
             painter.drawText(
@@ -1929,7 +1933,7 @@ void DraftingCanvas::renderSheetToPainter(
         const double reqBottomY = reqRect.y();
         const double headerY = reqBottomY + static_cast<double>(sheet_->titleBlock.technicalRequirements.size()) * lineStep;
 
-        painter.setPen(QColor(12, 16, 22));
+        painter.setPen(QColor(17, 16, 14));
         painter.setFont(makeFontMm(3.3, true));
         painter.drawText(toRect(reqX, headerY, 90.0, lineStep + 1.2), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("技术要求"));
 
@@ -1944,7 +1948,7 @@ void DraftingCanvas::renderSheetToPainter(
     }
 
     // Helper for filled 15-deg ISO arrowheads
-    auto drawIsoArrowhead = [&](const Vec2& tipMm, const Vec2& intoShaftDirMm, const QColor& col = QColor(10, 14, 18)) {
+    auto drawIsoArrowhead = [&](const Vec2& tipMm, const Vec2& intoShaftDirMm, const QColor& col = QColor(17, 16, 14)) {
         const Vec2 u = intoShaftDirMm.normalized();
         const Vec2 perp{-u.y, u.x};
         constexpr double kArrowLen = 3.2;
@@ -1977,10 +1981,10 @@ void DraftingCanvas::renderSheetToPainter(
             QPen pen;
             switch (role) {
             case ProjectedLine2D::LayerRole::SectionHatch:
-                pen = makePenMm(QColor(42, 48, 56), 0.18, Qt::SolidLine);
+                pen = makePenMm(QColor(49, 47, 44), 0.18, Qt::SolidLine);
                 break;
             case ProjectedLine2D::LayerRole::HiddenDashed:
-                pen = makePenMm(forExport ? QColor(30, 35, 40) : QColor(45, 92, 112), 0.25, Qt::CustomDashLine);
+                pen = makePenMm(forExport ? QColor(36, 35, 32) : QColor(122, 116, 104), 0.25, Qt::CustomDashLine);
                 pen.setDashPattern({12.0, 6.0});
                 break;
             case ProjectedLine2D::LayerRole::Centerline:
@@ -1991,10 +1995,10 @@ void DraftingCanvas::renderSheetToPainter(
                 pen = makePenMm(QColor(123, 44, 191), 0.22, Qt::DashDotDotLine);
                 break;
             case ProjectedLine2D::LayerRole::VisibleSmooth:
-                pen = makePenMm(QColor(28, 32, 38), 0.25, Qt::SolidLine);
+                pen = makePenMm(QColor(32, 31, 28), 0.25, Qt::SolidLine);
                 break;
             case ProjectedLine2D::LayerRole::VisibleOuter:
-                pen = makePenMm(QColor(8, 10, 12), 0.50, Qt::SolidLine);
+                pen = makePenMm(QColor(12, 11, 10), 0.50, Qt::SolidLine);
                 break;
             }
             painter.setPen(pen);
@@ -2013,7 +2017,7 @@ void DraftingCanvas::renderSheetToPainter(
         }
 
         // View callout notes (e.g., sheet metal bend notes)
-        painter.setPen(QColor(22, 28, 36));
+        painter.setPen(QColor(30, 29, 26));
         painter.setFont(makeFontMm(2.5, false));
         for (const auto& [localPos, noteStr] : view.viewNotes) {
             const double nx = view.sheetPositionMm.x + localPos.x;
@@ -2033,7 +2037,7 @@ void DraftingCanvas::renderSheetToPainter(
                     header += " (" + formatScaleText(view.scale) + ")";
                 }
                 const double headerY = view.sheetPositionMm.y + view.localBounds2D.maxPt.y + 2.8;
-                painter.setPen(forExport ? QColor(10, 14, 18) : QColor(18, 28, 40));
+                painter.setPen(forExport ? QColor(17, 16, 14) : QColor(28, 27, 24));
                 painter.setFont(makeFontMm(3.6, true));
                 painter.drawText(
                     toRect(view.sheetPositionMm.x - 40.0, headerY, 80.0, 5.6),
@@ -2043,7 +2047,7 @@ void DraftingCanvas::renderSheetToPainter(
                 const std::string lbl = view.detailLabel.empty() ? "B" : view.detailLabel;
                 const std::string header = "局部放大 " + lbl + " (" + formatScaleText(view.scale) + ")";
                 const double headerY = view.sheetPositionMm.y + view.localBounds2D.maxPt.y + 2.8;
-                painter.setPen(forExport ? QColor(10, 14, 18) : QColor(18, 28, 40));
+                painter.setPen(forExport ? QColor(17, 16, 14) : QColor(28, 27, 24));
                 painter.setFont(makeFontMm(3.4, true));
                 painter.drawText(
                     toRect(view.sheetPositionMm.x - 44.0, headerY, 88.0, 5.6),
@@ -2053,7 +2057,7 @@ void DraftingCanvas::renderSheetToPainter(
                        std::abs(view.scale - 1.0) > 1e-3 || !forExport) {
                 const std::string caption = view.name + " (" + formatScaleText(view.scale) + ")";
                 const double labelY = view.sheetPositionMm.y + view.localBounds2D.minPt.y - 8.0;
-                painter.setPen(forExport ? QColor(12, 16, 20) : QColor(45, 58, 72));
+                painter.setPen(forExport ? QColor(17, 16, 14) : QColor(78, 74, 66));
                 painter.setFont(makeFontMm(2.6, false));
                 painter.drawText(
                     toRect(view.sheetPositionMm.x - 36.0, labelY, 72.0, 5.2),
@@ -2085,7 +2089,7 @@ void DraftingCanvas::renderSheetToPainter(
             if (hasCutLine) {
                 const Vec2 u = (cutB - cutA).normalized();
                 const Vec2 sightDir{-u.y, u.x};
-                const QColor cutInk = forExport ? QColor(8, 10, 12) : QColor(14, 18, 24);
+                const QColor cutInk = forExport ? QColor(12, 11, 10) : QColor(22, 21, 19);
                 const QString qSecLbl = QString::fromUtf8((view.sectionLabel.empty() ? "A" : view.sectionLabel).c_str());
 
                 // Thin dash-dot connecting line
@@ -2130,7 +2134,7 @@ void DraftingCanvas::renderSheetToPainter(
                 }
                 const Vec2 capCenter = pv.sheetPositionMm + view.detailCenterInParentMm;
                 const double capR = std::max(2.0, view.detailCaptureRadiusMm);
-                const QColor capCol = forExport ? QColor(12, 16, 20) : QColor(0, 92, 128);
+                const QColor capCol = forExport ? QColor(17, 16, 14) : QColor(140, 106, 14);
                 painter.setPen(makePenMm(capCol, 0.18, Qt::SolidLine));
                 painter.setBrush(Qt::NoBrush);
                 painter.drawEllipse(toPt(capCenter.x, capCenter.y), capR * sx, capR * sy);
@@ -2154,7 +2158,7 @@ void DraftingCanvas::renderSheetToPainter(
     // 7. Render All 2D Engineering Dimensions (GB/T 4458.4 prefix + value + fitCode + stacked deviations)
     for (const DraftingDimension2D& dim : sheet_->dimensions) {
         const bool selected = !forExport && &dim - sheet_->dimensions.data() == selectedDimensionIndex_;
-        const QColor dimCol = selected ? QColor("#E87400") : forExport ? QColor(10, 14, 18) : QColor(0, 74, 108);
+        const QColor dimCol = selected ? QColor("#D97706") : forExport ? QColor(17, 16, 14) : QColor(122, 92, 10);
         painter.setPen(makePenMm(dimCol, 0.25));
         if (auto g = drafting_detail::annotationGeometry(dim)) {
             painter.setFont(makeFontMm(3.2));
@@ -2274,7 +2278,7 @@ void DraftingCanvas::renderSheetToPainter(
     // 8. Render All Drafting Symbols (GD&T FCF, 60-deg Roughness, Datum Triangle, Balloons)
     for (const DraftingSymbol2D& sym : sheet_->symbols) {
         const bool selected = !forExport && &sym - sheet_->symbols.data() == selectedSymbolIndex_;
-        const QColor symCol = selected ? QColor("#E87400") : forExport ? QColor(10, 14, 18) : QColor(16, 24, 34);
+        const QColor symCol = selected ? QColor("#D97706") : forExport ? QColor(17, 16, 14) : QColor(24, 23, 21);
         painter.setPen(makePenMm(symCol, 0.25));
         if (auto g = drafting_detail::annotationGeometry(sym)) {
             painter.setFont(makeFontMm(3.2));
@@ -2449,7 +2453,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
     // 4. Interactive Orthogonal Alignment Guides while dragging views
     if (draggingViewIndex_ >= 0 && draggingViewIndex_ < static_cast<int>(sheet_->views.size())) {
         const DraftingView& dragged = sheet_->views[static_cast<std::size_t>(draggingViewIndex_)];
-        painter.setPen(QPen(pal.accent, 1.0, Qt::DashLine));
+        painter.setPen(QPen(pal.focusRing, 1.0, Qt::DashLine));
         for (const DraftingView& other : sheet_->views) {
             if (other.viewId == dragged.viewId) continue;
             const bool isParent = other.viewId == dragged.parentViewId;
@@ -2471,7 +2475,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
         const auto& view = sheet_->views[hoveredViewIndex_];
         const QRectF box = viewRectPx(view);
         if (selectedViewIndex_ != hoveredViewIndex_) {
-            painter.setPen(QPen(pal.accent, 1, Qt::DashLine));
+            painter.setPen(QPen(pal.focusRing, 1, Qt::DashLine));
             painter.setBrush(Qt::NoBrush);
             painter.drawRect(box);
         }
@@ -2495,11 +2499,11 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
     }
     if (selectedViewIndex_ >= 0 && selectedViewIndex_ < int(sheet_->views.size())) {
         const QRectF box = viewRectPx(sheet_->views[selectedViewIndex_]);
-        painter.setPen(QPen(pal.accent, 1));
+        painter.setPen(QPen(pal.focusRing, 1));
         painter.setBrush(Qt::NoBrush);
         painter.drawRect(box);
         for (const auto corner : {box.topLeft(), box.topRight(), box.bottomLeft(), box.bottomRight()})
-            painter.fillRect(QRectF(corner - QPointF(2.5, 2.5), QSizeF(5, 5)), pal.accent);
+            painter.fillRect(QRectF(corner - QPointF(2.5, 2.5), QSizeF(5, 5)), pal.focusRing);
     }
 
     // 5. Interactive Placement & Multi-Step Previews (Base / Projected / Section A-A / Detail B / Centerlines)
@@ -2514,8 +2518,8 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
         const double previewW = 54.0 * pxPerMm_;
         const double previewH = 38.0 * pxPerMm_;
         const QRectF ghostRect(curPx.x() - previewW * 0.5, curPx.y() - previewH * 0.5, previewW, previewH);
-        painter.setPen(QPen(QColor(0, 120, 165, 220), 1.6, Qt::DashLine));
-        painter.setBrush(QColor(0, 120, 165, 22));
+        painter.setPen(QPen(QColor(212, 160, 36, 220), 1.6, Qt::DashLine));
+        painter.setBrush(QColor(212, 160, 36, 22));
         painter.drawRect(ghostRect);
     } else if (mode_ == DraftingInteractiveMode::PlaceSectionViewAA || mode_ == DraftingInteractiveMode::PlaceHalfSectionView) {
         auto drawPreviewCutLine = [&](Vec2 cA, Vec2 cB, bool withSightArrows, const Vec2& sightTargetMm) {
@@ -2536,7 +2540,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             painter.setPen(dashDot);
             painter.drawLine(paperMmToWidget(cA), paperMmToWidget(cB));
 
-            QPen barPen(QColor(14, 18, 24), std::max(2.4, 0.70 * pxPerMm_), Qt::SolidLine, Qt::FlatCap);
+            QPen barPen(QColor(22, 21, 19), std::max(2.4, 0.70 * pxPerMm_), Qt::SolidLine, Qt::FlatCap);
             painter.setPen(barPen);
             painter.drawLine(paperMmToWidget(cA - u * 1.5), paperMmToWidget(cA + u * 5.5));
             painter.drawLine(paperMmToWidget(cB - u * 5.5), paperMmToWidget(cB + u * 1.5));
@@ -2544,7 +2548,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             if (withSightArrows) {
                 const Vec2 tailA = cA - sight * 6.8;
                 const Vec2 tailB = cB - sight * 6.8;
-                painter.setPen(QPen(QColor(14, 18, 24), std::max(1.2, 0.25 * pxPerMm_)));
+                painter.setPen(QPen(QColor(22, 21, 19), std::max(1.2, 0.25 * pxPerMm_)));
                 painter.drawLine(paperMmToWidget(tailA), paperMmToWidget(cA));
                 painter.drawLine(paperMmToWidget(tailB), paperMmToWidget(cB));
             }
@@ -2568,10 +2572,10 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             const double previewW = 56.0 * pxPerMm_;
             const double previewH = 40.0 * pxPerMm_;
             const QRectF ghostRect(curPx.x() - previewW * 0.5, curPx.y() - previewH * 0.5, previewW, previewH);
-            painter.setPen(QPen(QColor(0, 120, 165, 225), 1.7, Qt::DashLine));
-            painter.setBrush(QColor(0, 120, 165, 26));
+            painter.setPen(QPen(QColor(212, 160, 36, 225), 1.7, Qt::DashLine));
+            painter.setBrush(QColor(212, 160, 36, 26));
             painter.drawRect(ghostRect);
-            painter.setPen(QColor(0, 92, 132));
+            painter.setPen(QColor(140, 106, 14));
             painter.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 10, QFont::Bold));
             painter.drawText(ghostRect, Qt::AlignCenter, QStringLiteral("A-A 剖视图预览"));
         }
@@ -2583,10 +2587,10 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             const double capRMm = farPlace ? 15.0 : std::clamp(d < 1.5 ? 14.0 : d, 5.0, 35.0);
             const QPointF cPx = paperMmToWidget(capCenter);
             const double rPx = capRMm * pxPerMm_;
-            painter.setPen(QPen(QColor(0, 120, 165, 230), 1.6, Qt::SolidLine));
-            painter.setBrush(QColor(0, 120, 165, 20));
+            painter.setPen(QPen(QColor(212, 160, 36, 230), 1.6, Qt::SolidLine));
+            painter.setBrush(QColor(212, 160, 36, 20));
             painter.drawEllipse(cPx, rPx, rPx);
-            painter.setPen(QColor(0, 92, 132));
+            painter.setPen(QColor(140, 106, 14));
             painter.setFont(QFont(QStringLiteral("Microsoft YaHei UI"), 9, QFont::Bold));
             painter.drawText(
                 cPx + QPointF(rPx * 0.72 + 4.0, -rPx * 0.72 - 4.0),
@@ -2595,7 +2599,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             if (farPlace) {
                 const QPointF curPx = paperMmToWidget(snapToGrid(currentCursorPaperMm_));
                 const double magRPx = capRMm * 2.0 * pxPerMm_;
-                painter.setPen(QPen(QColor(0, 120, 165, 210), 1.5, Qt::DashLine));
+                painter.setPen(QPen(QColor(212, 160, 36, 210), 1.5, Qt::DashLine));
                 painter.drawEllipse(curPx, magRPx, magRPx);
             }
         }
@@ -2609,8 +2613,8 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             }
         }
         if (pv) {
-            painter.setPen(QPen(QColor(2, 132, 199), 2.2));
-            painter.setBrush(QColor(2, 132, 199, 50));
+            painter.setPen(QPen(QColor(47, 133, 90), 2.2));
+            painter.setBrush(QColor(47, 133, 90, 50));
             for (std::size_t i = 0; i < pendingBoltHoleCentersLocalMm_.size(); ++i) {
                 const QPointF hp = paperMmToWidget(pv->sheetPositionMm + pendingBoltHoleCentersLocalMm_[i]);
                 painter.drawEllipse(hp, 5.5, 5.5);
@@ -2650,7 +2654,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
         painter.setFont(badgeFont);
         const QRectF badgeRect(badgeOrigin.x(), badgeOrigin.y(), 98.0, 22.0);
         painter.setPen(QPen(QColor(232, 116, 0), 1.0));
-        painter.setBrush(QColor(24, 28, 34, 225));
+        painter.setBrush(QColor(30, 29, 26, 225));
         painter.drawRoundedRect(badgeRect, 4.0, 4.0);
         painter.setPen(QColor(255, 200, 140));
         painter.drawText(badgeRect, Qt::AlignCenter, snapBadge);
@@ -2660,7 +2664,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
         const QPointF p1Px = paperMmToWidget(firstDimAnchor_->p1SheetMm);
         const QPointF p2Px = paperMmToWidget(firstDimAnchor_->p2SheetMm);
         if (mode_ == DraftingInteractiveMode::AddSymmetryCenterline) {
-            painter.setPen(QPen(QColor(2, 132, 199), 2.8));
+            painter.setPen(QPen(QColor(47, 133, 90), 2.8));
             painter.drawLine(p1Px, p2Px);
             if (hoverGeometry_.has_value() && !hoverGeometry_->isArcOrCircle &&
                 hoverGeometry_->viewId == firstDimAnchor_->viewId) {
@@ -2679,7 +2683,7 @@ void DraftingCanvas::paintEvent(QPaintEvent* /*event*/) {
             }
         } else {
             const QPointF curPx = paperMmToWidget(snapToGrid(currentCursorPaperMm_));
-            painter.setPen(QPen(QColor(0, 120, 165, 210), 1.5, Qt::DashLine));
+            painter.setPen(QPen(QColor(212, 160, 36, 210), 1.5, Qt::DashLine));
             painter.drawLine(p1Px, curPx);
             painter.drawLine(p2Px, curPx);
         }
@@ -2820,7 +2824,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 const SnapLineHit a1 = *firstDimAnchor_;
                 firstDimAnchor_.reset();
                 DraftingDimension2D dim = buildLinearDimFromAnchor(a1, snapped);
-                if (openIsoDimensionEditorDialog(this, dim)) {
+                if (openIsoDimensionEditorDialog(this, themeMode_, dim)) {
                     placeDimension(dim);
                     emit sheetModified();
                 } else postPrompt(initialToolPrompt());
@@ -2844,7 +2848,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                     dim = buildLinearDimFromAnchor(*snapped, std::nullopt);
                     dim.textSheetMm = snapped->centerSheetMm + Vec2{0.0, 10.0};
                 }
-                if (openIsoDimensionEditorDialog(this, dim)) {
+                if (openIsoDimensionEditorDialog(this, themeMode_, dim)) {
                     placeDimension(dim);
                     emit sheetModified();
                 }
@@ -3368,7 +3372,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
         dim.textSheetMm = snapped->p1SheetMm + Vec2{outDir.x >= 0.0 ? 10.0 : -10.0, outDir.y >= 0.0 ? 9.0 : -9.0};
         dim.modelValue = isDia ? snapped->trueModelLengthOrDia : (0.5 * snapped->trueModelLengthOrDia);
         dim.prefix = isDia ? "Φ" : "R";
-        if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
+        if (shiftHeld && !openIsoDimensionEditorDialog(this, themeMode_, dim)) {
             break;
         }
         placeDimension(dim);
@@ -3393,7 +3397,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
                 dim.textSheetMm = snapped->p1SheetMm + Vec2{11.0, 9.5};
                 dim.modelValue = snapped->trueModelLengthOrDia;
                 dim.prefix = "Φ";
-                if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
+                if (shiftHeld && !openIsoDimensionEditorDialog(this, themeMode_, dim)) {
                     break;
                 }
                 placeDimension(dim);
@@ -3410,7 +3414,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             const SnapLineHit a1 = *firstDimAnchor_;
             firstDimAnchor_.reset();
             DraftingDimension2D dim = buildLinearDimFromAnchor(a1, snapped);
-            if (shiftHeld && !openIsoDimensionEditorDialog(this, dim)) {
+            if (shiftHeld && !openIsoDimensionEditorDialog(this, themeMode_, dim)) {
                 postPrompt(initialToolPrompt());
                 break;
             }
@@ -3555,7 +3559,7 @@ void DraftingCanvas::mousePressEvent(QMouseEvent* event) {
             sym.fcf.toleranceValueMm = 0.02;
             sym.fcf.primaryDatum = "A";
             sym.fcf.secondaryDatum = "B";
-            if (!openGdtFrameDialog(this, sym.fcf)) {
+            if (!openGdtFrameDialog(this, themeMode_, sym.fcf)) {
                 break;
             }
         } else if (mode_ == DraftingInteractiveMode::AddSurfaceRoughness) {

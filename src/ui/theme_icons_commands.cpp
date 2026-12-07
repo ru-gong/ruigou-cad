@@ -46,16 +46,17 @@ QString cacheStyleSheetPng(const QString& fileName, const QImage& image) {
     return path;
 }
 
-QString cacheCheckmark() {
+QString cacheCheckmark(bool dark) {
+    const QColor ink(dark ? "#1B1C1A" : "#2D302C");
     QImage image(28, 28, QImage::Format_ARGB32_Premultiplied);
     image.setDevicePixelRatio(2);
     image.fill(Qt::transparent);
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.setPen(QPen(ink, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawPolyline(QPolygonF{{2.5, 7.0}, {5.6, 10.0}, {11.5, 3.8}});
     painter.end();
-    return cacheStyleSheetPng(QStringLiteral("ugnx_check.png"), image);
+    return cacheStyleSheetPng(dark ? QStringLiteral("rg_check_dark.png") : QStringLiteral("rg_check_light.png"), image);
 }
 
 QString cacheChevron(CadIconId icon, bool dark) {
@@ -120,7 +121,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             background-color: %10;
         }
         QTabBar::tab:selected {
-            color: %7;
+            color: %1;
             background-color: %6;
             border-bottom: 3px solid %7;
         }
@@ -139,7 +140,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
         QToolButton:pressed {
             background-color: %12;
-            border: 1px solid %7;
+            border: 1px solid %15;
         }
         QToolButton:checked {
             background-color: %11;
@@ -162,7 +163,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
         QPushButton:hover {
             background-color: %10;
-            border-color: %7;
+            border-color: %15;
         }
         QPushButton:pressed {
             background-color: %12;
@@ -175,7 +176,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         /* Navigators: Part Tree, Assembly Tree, Tables & Lists */
         QTreeWidget, QListWidget, QTableWidget {
             background-color: %6;
-            alternate-background-color: %13;
+            alternate-background-color: %2;
             color: %1;
             border: 1px solid %3;
             outline: none;
@@ -196,7 +197,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             color: %1;
         }
         QHeaderView::section {
-            background-color: %14;
+            background-color: %13;
             color: %5;
             font-weight: 600;
             padding: 4px 6px;
@@ -213,8 +214,8 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             border-radius: 3px;
             padding: 2px 7px;
             min-height: 20px;
-            selection-background-color: %7;
-            selection-color: %19;
+            selection-background-color: %11;
+            selection-color: %1;
         }
         QLineEdit:focus {
             border: 1px solid %7;
@@ -227,7 +228,10 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             padding: 2px 8px;
             min-height: 20px;
         }
-        QComboBox:hover, QComboBox:focus {
+        QComboBox:hover {
+            border-color: %15;
+        }
+        QComboBox:focus {
             border-color: %7;
         }
         QComboBox::drop-down {
@@ -237,7 +241,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QComboBox QAbstractItemView {
             background-color: %6;
             color: %1;
-            border: 1px solid %7;
+            border: 1px solid %15;
             selection-background-color: %11;
             selection-color: %1;
         }
@@ -256,7 +260,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
         QSlider::handle:horizontal {
             background: %7;
-            border: 1px solid %19;
+            border: 1px solid %6;
             width: 12px;
             margin: -5px 0;
             border-radius: 6px;
@@ -267,35 +271,35 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
 
         /* Slim Industrial ScrollBars */
         QScrollBar:vertical {
-            background: %15;
+            background: %14;
             width: 9px;
             margin: 0px;
         }
         QScrollBar::handle:vertical {
-            background: %16;
+            background: %15;
             min-height: 24px;
             border-radius: 4px;
             margin: 1px;
         }
         QScrollBar::handle:vertical:hover {
-            background: %17;
+            background: %16;
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
             height: 0px;
         }
         QScrollBar:horizontal {
-            background: %15;
+            background: %14;
             height: 9px;
             margin: 0px;
         }
         QScrollBar::handle:horizontal {
-            background: %16;
+            background: %15;
             min-width: 24px;
             border-radius: 4px;
             margin: 1px;
         }
         QScrollBar::handle:horizontal:hover {
-            background: %17;
+            background: %16;
         }
         QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
             width: 0px;
@@ -313,8 +317,8 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
             border-radius: 2px;
         }
         QMenu::item:selected {
-            background-color: %7;
-            color: %19;
+            background-color: %11;
+            color: %1;
         }
         QMenu::separator {
             height: 1px;
@@ -325,13 +329,13 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QToolTip {
             background-color: %6;
             color: %1;
-            border: 1px solid %7;
+            border: 1px solid %15;
             padding: 4px 6px;
         }
 
         /* Bottom Prompt & Coordinate Status Bar */
         QStatusBar {
-            background-color: %18;
+            background-color: %13;
             color: %1;
             border-top: 1px solid %3;
             min-height: 24px;
@@ -341,9 +345,8 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         }
     )")
         .arg(p.textPrimary.name(), p.window.name(), p.borderSubtle.name(), p.ribbon.name(), p.textSecondary.name(),
-             p.card.name(), p.accent.name(), p.accentHover.name(), p.input.name(), p.hover.name(), p.checked.name(),
-             p.pressed.name(), p.panel.name(), p.chrome.name(), p.ribbonTabBar.name(), p.borderStrong.name(),
-             p.textTertiary.name(), p.chrome.name(), p.textOnAccent.name());
+             p.card.name(), p.focusRing.name(), p.accentText.name(), p.input.name(), p.hover.name(), p.checked.name(),
+             p.pressed.name(), p.chrome.name(), p.ribbonTabBar.name(), p.borderStrong.name(), p.textTertiary.name());
 
     qss += QStringLiteral(R"(
         QMenuBar { background: %1; }
@@ -370,8 +373,8 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QToolButton[ribbonLarge="true"]:pressed, QToolButton[ribbonSmall="true"]:pressed { background: %9; }
         QScrollArea#RibbonScroller QScrollBar:horizontal { height: 0px; }
         QStatusBar QLabel { padding: 0 8px; }
-    )").arg(p.chrome.name(), p.hover.name(), p.ribbon.name(), p.borderSubtle.name(), p.ribbonTabBar.name(),
-            p.accent.name(), p.textTertiary.name(), p.divider.name(), p.pressed.name());
+    )").arg(p.ribbon.name(), p.hover.name(), p.ribbon.name(), p.borderSubtle.name(), p.ribbonTabBar.name(),
+            p.focusRing.name(), p.textTertiary.name(), p.divider.name(), p.pressed.name());
     qss += QStringLiteral(R"(
         QTabBar#UgDocTabs::scroller { width: 40px; }
         QTabBar#UgDocTabs QToolButton { background: %1; border: none; border-left: 1px solid %2; width: 20px; padding: 0; }
@@ -383,8 +386,9 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
     qss += QStringLiteral(R"(
         QTabBar#UgDocTabs::tab {
             height: 28px; max-width: 240px; padding: 0 10px; color: %1; border: none; border-top: 2px solid transparent;
+            border-bottom: none;
         }
-        QTabBar#UgDocTabs::tab:selected { background: %2; border-top: 2px solid %3; color: %4; font-weight: 600; }
+        QTabBar#UgDocTabs::tab:selected { background: %2; border-top: 2px solid %19; color: %4; font-weight: 600; }
         QTabBar#UgDocTabs::close-button { width: 16px; height: 16px; }
         QPushButton[primary="true"] { background: %3; border-color: %3; color: %5; font-weight: 600; }
         QPushButton[primary="true"]:hover { background: %6; }
@@ -399,14 +403,14 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QCheckBox::indicator {
             width: 14px; height: 14px; border: 1px solid %14; border-radius: 3px; background: %17;
         }
-        QCheckBox::indicator:hover { border-color: %3; }
-        QCheckBox::indicator:checked { background: %3; border-color: %3; image: url("%18"); }
+        QCheckBox::indicator:hover { border-color: %11; }
+        QCheckBox::indicator:checked { background: %11; border-color: %11; image: url("%18"); }
         QCheckBox::indicator:disabled { background: %15; border-color: %8; }
     )").arg(p.textSecondary.name(), p.card.name(), p.accent.name(), p.textPrimary.name(),
             p.textOnAccent.name(), p.accentHover.name(), p.accentPressed.name(), p.borderSubtle.name(),
             p.accentSubtle.name(), p.accentText.name(), p.focusRing.name(), p.error.name(),
             p.errorBg.name(), p.borderStrong.name(), p.inputDisabled.name(), p.textDisabled.name(),
-            p.input.name(), cacheCheckmark());
+            p.input.name(), cacheCheckmark(p.dark), p.focusRing.name());
     return qss;
 }
 
@@ -458,9 +462,9 @@ void HorizonTheme::applyToApplication(QApplication& app, ThemeMode mode) {
     pal.setColor(QPalette::Button, p.card);
     pal.setColor(QPalette::ButtonText, p.textPrimary);
     pal.setColor(QPalette::BrightText, p.textOnAccent);
-    pal.setColor(QPalette::Highlight, p.accent);
-    pal.setColor(QPalette::HighlightedText, p.textOnAccent);
-    pal.setColor(QPalette::Accent, p.accent);
+    pal.setColor(QPalette::Highlight, p.checked);
+    pal.setColor(QPalette::HighlightedText, p.textPrimary);
+    pal.setColor(QPalette::Accent, p.focusRing);
     pal.setColor(QPalette::Link, p.accentText);
     pal.setColor(QPalette::Disabled, QPalette::Base, p.inputDisabled);
     for (auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText})
@@ -491,17 +495,17 @@ struct IconPalette {
 
 IconPalette makeIconPalette(bool darkTheme) {
     IconPalette p;
-    p.outline      = darkTheme ? QColor("#DCE6F2") : QColor("#1F2D3D");
-    p.steelTop     = darkTheme ? QColor("#8EC5EA") : QColor("#9CC8E8");
-    p.steelLeft    = darkTheme ? QColor("#5896C8") : QColor("#619ED0");
-    p.steelRight   = darkTheme ? QColor("#366C9C") : QColor("#3D76A8");
-    p.orangeActive = darkTheme ? QColor("#FF9224") : QColor("#E87400");
-    p.orangeLight  = darkTheme ? QColor("#FFC069") : QColor("#FDBA74");
-    p.tealCurve    = darkTheme ? QColor("#29C5E6") : QColor("#007A99");
-    p.greenOk      = darkTheme ? QColor("#34D399") : QColor("#16A34A");
+    p.outline      = darkTheme ? QColor("#E6E3DA") : QColor("#2D302C");
+    p.steelTop     = darkTheme ? QColor("#CFCBC0") : QColor("#E6E2D8");
+    p.steelLeft    = darkTheme ? QColor("#A29E92") : QColor("#C4BFB2");
+    p.steelRight   = darkTheme ? QColor("#737067") : QColor("#969184");
+    p.orangeActive = darkTheme ? QColor("#F59E0B") : QColor("#D97706");
+    p.orangeLight  = darkTheme ? QColor("#E9C46A") : QColor("#F2CF66");
+    p.tealCurve    = darkTheme ? QColor("#6CCB98") : QColor("#2F855A");
+    p.greenOk      = darkTheme ? QColor("#4ADE80") : QColor("#1F9D55");
     p.redAlert     = darkTheme ? QColor("#F87171") : QColor("#DC2626");
-    p.paperBg      = darkTheme ? QColor("#2E3844") : QColor("#F8FAFC");
-    p.subtleGrid   = darkTheme ? QColor("#526378") : QColor("#94A3B8");
+    p.paperBg      = darkTheme ? QColor("#2A2C29") : QColor("#FFFDF8");
+    p.subtleGrid   = darkTheme ? QColor("#5E615B") : QColor("#B5B1A6");
     return p;
 }
 
@@ -597,6 +601,21 @@ void drawVertexDot(QPainter& p, const QPointF& pt, const QColor& fill, const QCo
     p.drawEllipse(pt, 2.3, 2.3);
 }
 
+void drawIconLabel(QPainter& p, const QRectF& area, const QString& text, const QFont& font, const QColor& ink) {
+    // Rasterize icon lettering as geometry so LCD subpixel fringes do not enter the cached pixmap.
+    QPainterPath letters;
+    letters.addText(QPointF(), font, text);
+    const QRectF bounds = letters.boundingRect();
+    if (bounds.isEmpty()) return;
+    const qreal scale = std::min({qreal(1), area.width() / bounds.width(), area.height() / bounds.height()});
+    p.save();
+    p.translate(area.center());
+    p.scale(scale, scale);
+    p.translate(-bounds.center());
+    p.fillPath(letters, ink);
+    p.restore();
+}
+
 void drawDocumentSheet(QPainter& p, const IconPalette& pal, const QString& badge, const QColor& badgeCol) {
     QPainterPath page;
     page.moveTo(6, 3);
@@ -624,9 +643,7 @@ void drawDocumentSheet(QPainter& p, const IconPalette& pal, const QString& badge
 
         QFont f(QStringLiteral("Segoe UI"), 6);
         f.setBold(true);
-        p.setFont(f);
-        p.setPen(Qt::white);
-        p.drawText(pill, Qt::AlignCenter, badge);
+        drawIconLabel(p, pill, badge, f, Qt::white);
     }
 }
 
@@ -642,7 +659,7 @@ void drawDrawingSheetFrame(QPainter& p, const IconPalette& pal) {
 void drawUiGlyph(QPainter& p, CadIconId id, bool dark) {
     using I = CadIconId;
     const auto pal = ds::palette(dark ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
-    const QColor ink = dark ? QColor("#D7E0EA") : pal.textSecondary;
+    const QColor ink = dark ? QColor("#E2E0D8") : pal.textSecondary;
     const QPen stroke(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     p.save();
     p.scale(32.0 / 20, 32.0 / 20);
@@ -694,12 +711,15 @@ void drawUiGlyph(QPainter& p, CadIconId id, bool dark) {
         break;
     }
     case I::VcCoordAxis:
-        p.setPen(QPen(pal.error,1.6));
+        p.setPen(QPen(pal.axisX,1.6));
         path({{8,12},{17,15},{15,12}});
-        p.setPen(QPen(pal.success,1.6));
+        p.setPen(QPen(pal.axisY,1.6));
         path({{8,12},{2,17},{5,17}});
-        p.setPen(QPen(pal.slot2,1.6));
+        p.setPen(QPen(pal.axisZ,1.6));
         path({{8,12},{8,2},{10,5}});
+        p.setPen(Qt::NoPen);
+        p.setBrush(ink);
+        p.drawEllipse(QPointF(8,12),1.8,1.8);
         break;
     case I::VcComponents:
         path({{4,3},{2,3},{2,17},{4,17}});
@@ -924,7 +944,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         break;
     }
     case CadIconId::AppLogo:
-        BrandArt::paintEmblemGrid(p, pxSize, BrandArt::Style::Full, darkTheme);
+        BrandArt::paintEmblem(p, QRectF(0, 0, 32, 32), BrandArt::Style::Full, darkTheme);
         break;
     case CadIconId::FileNew: {
         drawDocumentSheet(p, pal, QString(), QColor());
@@ -964,7 +984,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     }
     case CadIconId::ImportMesh:
     case CadIconId::ExportStep:
-        drawDocumentSheet(p, pal, QStringLiteral("STEP"), QColor("#006487"));
+        drawDocumentSheet(p, pal, QStringLiteral("STEP"), QColor("#4A4E48"));
         break;
     case CadIconId::SmdLaserDxf:
     case CadIconId::ExportDxf:
@@ -1567,10 +1587,11 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     }
     case CadIconId::WcsTriad:
     case CadIconId::DatumCsys: {
+        const auto axes = ds::palette(darkTheme ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
         const QPointF o(13, 19);
-        drawArrow(p, o, QPointF(27, 23), QColor("#DC2626"), 2.2, 5.0);
-        drawArrow(p, o, QPointF(5, 25), QColor("#16A34A"), 2.2, 5.0);
-        drawArrow(p, o, QPointF(13, 5), QColor("#2563EB"), 2.2, 5.0);
+        drawArrow(p, o, QPointF(27, 23), axes.axisX, 2.2, 5.0);
+        drawArrow(p, o, QPointF(5, 25), axes.axisY, 2.2, 5.0);
+        drawArrow(p, o, QPointF(13, 5), axes.axisZ, 2.2, 5.0);
         drawVertexDot(p, o, pal.orangeLight, pal.outline);
         break;
     }
@@ -1980,7 +2001,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.setClipPath(clipCircle);
         p.fillRect(QRectF(4, 4, 24, 24), Qt::white);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor("#18222D"));
+        p.setBrush(QColor("#1E201D"));
         for (int i = -2; i < 6; ++i) {
             QPolygonF stripe{
                 QPointF(2 + i * 6, 4), QPointF(5.2 + i * 6, 4),
@@ -2010,23 +2031,21 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     case CadIconId::InfoWindow:
     case CadIconId::Expressions: {
         p.setPen(Qt::NoPen);
-        p.setBrush(darkTheme ? QColor("#0086B3") : QColor("#006487"));
+        p.setBrush(darkTheme ? QColor("#4A4D47") : QColor("#2D302C"));
         p.drawRoundedRect(QRectF(4, 6, 24, 20), 4, 4);
         QFont f(QStringLiteral("Georgia"), 11);
         f.setItalic(true);
         f.setBold(true);
-        p.setFont(f);
-        p.setPen(Qt::white);
-        p.drawText(QRectF(4, 5, 24, 21), Qt::AlignCenter, QStringLiteral("fx"));
+        drawIconLabel(p, QRectF(4, 5, 24, 21), QStringLiteral("fx"), f, Qt::white);
         break;
     }
     case CadIconId::MaterialAssign: {
         QConicalGradient cg(QPointF(16, 16), 45.0);
-        cg.setColorAt(0.0, QColor("#E2E8F0"));
-        cg.setColorAt(0.25, QColor("#64748B"));
+        cg.setColorAt(0.0, QColor("#EEECE6"));
+        cg.setColorAt(0.25, QColor("#6F6B61"));
         cg.setColorAt(0.5, QColor("#F59E0B"));
-        cg.setColorAt(0.75, QColor("#94A3B8"));
-        cg.setColorAt(1.0, QColor("#E2E8F0"));
+        cg.setColorAt(0.75, QColor("#A9A598"));
+        cg.setColorAt(1.0, QColor("#EEECE6"));
         p.setPen(edgePen);
         p.setBrush(cg);
         p.drawEllipse(QPointF(16, 16), 11.0, 11.0);
@@ -2048,9 +2067,11 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     case CadIconId::AnalyzeCurvature:
     case CadIconId::AnalyzeDeviation: {
         QLinearGradient rainbow(5, 6, 27, 26);
-        rainbow.setColorAt(0.0, QColor("#2563EB"));
-        rainbow.setColorAt(0.25, QColor("#06B6D4"));
-        rainbow.setColorAt(0.5, QColor("#22C55E"));
+        rainbow.setColorAt(0.0, QColor("#8B3FA8"));
+        // Route the purple-to-green interpolation through warm platinum.
+        rainbow.setColorAt(0.125, pal.steelLeft);
+        rainbow.setColorAt(0.25, QColor("#2F855A"));
+        rainbow.setColorAt(0.5, QColor("#A3C93A"));
         rainbow.setColorAt(0.75, QColor("#EAB308"));
         rainbow.setColorAt(1.0, QColor("#EF4444"));
         p.setPen(edgePen);
@@ -2083,10 +2104,8 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(7.5, 13.3), QPointF(7.5, 18.7));
         QFont f(QStringLiteral("Segoe UI"), 6);
         f.setBold(true);
-        p.setFont(f);
-        p.setPen(pal.outline);
-        p.drawText(QRectF(11.5, 10, 10, 12), Qt::AlignCenter, QStringLiteral("0.02"));
-        p.drawText(QRectF(21.5, 10, 7, 12), Qt::AlignCenter, QStringLiteral("A"));
+        drawIconLabel(p, QRectF(11.5, 10, 10, 12), QStringLiteral("0.02"), f, pal.outline);
+        drawIconLabel(p, QRectF(21.5, 10, 7, 12), QStringLiteral("A"), f, pal.outline);
         break;
     }
 
@@ -2156,9 +2175,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawEllipse(QPointF(19, 12), 7.5, 7.5);
         QFont f(QStringLiteral("Segoe UI"), 8);
         f.setBold(true);
-        p.setFont(f);
-        p.setPen(pal.outline);
-        p.drawText(QRectF(11.5, 4.5, 15, 15), Qt::AlignCenter, QStringLiteral("1"));
+        drawIconLabel(p, QRectF(11.5, 4.5, 15, 15), QStringLiteral("1"), f, pal.outline);
         break;
     }
     case CadIconId::SmdBendTable:
@@ -2218,7 +2235,7 @@ QIcon VectorIcons::icon(CadIconId id, bool darkTheme) {
 }
 
 // ============================================================================
-// CommandRegistry Implementation (120+ Authentic Siemens Commands)
+// CommandRegistry Implementation (CAD commands)
 // ============================================================================
 
 namespace {
