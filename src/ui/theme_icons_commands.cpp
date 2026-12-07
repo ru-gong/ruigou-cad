@@ -79,7 +79,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
     const auto p = ds::palette(mode);
     QString qss = QStringLiteral(R"(
         QWidget {
-            font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+            font-family: "Segoe UI", "Microsoft YaHei UI", ".AppleSystemUIFont", "PingFang SC", sans-serif;
             font-size: 9pt;
             color: %1;
         }

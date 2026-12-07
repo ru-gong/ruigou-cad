@@ -141,7 +141,13 @@ inline UiPalette palette(ThemeMode mode) {
 
 inline QFont uiFont(qreal pointSize = type::body, int weight = QFont::Normal) {
     QFont f;
-    f.setFamilies({QStringLiteral("Segoe UI"), QStringLiteral("Microsoft YaHei UI")});
+#ifdef Q_OS_MACOS
+    f.setFamilies({QStringLiteral(".AppleSystemUIFont"), QStringLiteral("PingFang SC"),
+                   QStringLiteral("Helvetica Neue"), QStringLiteral("sans-serif")});
+#else
+    f.setFamilies({QStringLiteral("Segoe UI"), QStringLiteral("Microsoft YaHei UI"),
+                   QStringLiteral("PingFang SC"), QStringLiteral("sans-serif")});
+#endif
     f.setPointSizeF(pointSize);
     f.setWeight(static_cast<QFont::Weight>(weight));
     f.setStyleStrategy(QFont::PreferAntialias);
@@ -150,7 +156,9 @@ inline QFont uiFont(qreal pointSize = type::body, int weight = QFont::Normal) {
 
 inline QFont numericFont(qreal pointSize = type::body, int weight = QFont::Normal) {
     QFont f = uiFont(pointSize, weight);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     f.setFeature(QFont::Tag("tnum"), 1); // tabular digits (Qt >= 6.7)
+#endif
     return f;
 }
 

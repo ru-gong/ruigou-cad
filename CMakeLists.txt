@@ -5,7 +5,8 @@ endif()
 
 project(ug_nx_studio VERSION 4.2.1 LANGUAGES CXX)
 
-enable_language(RC)
+option(RG_MACOS_BUNDLE "Build RuiGouCAD as a macOS .app bundle" OFF)
+
 string(TIMESTAMP RG_BUILD_DATE "%Y%m%d" UTC)
 find_package(Git QUIET)
 if(Git_FOUND)
@@ -17,12 +18,20 @@ if(NOT RG_GIT_HASH)
     set(RG_GIT_HASH "local")
 endif()
 set(RG_BUILD_ID "RG-${PROJECT_VERSION}-${RG_BUILD_DATE}-${RG_GIT_HASH}")
-set(RG_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/apps/resources/ruigou_cad.ico")
-foreach(resource IN ITEMS ruigou_cad rgcad_cli)
-    configure_file(apps/resources/${resource}.rc.in generated/${resource}.rc @ONLY)
-    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/generated/${resource}.rc"
-        PROPERTIES OBJECT_DEPENDS "${RG_ICON_PATH}")
-endforeach()
+
+set(RG_APP_WIN_RESOURCES "")
+set(RG_CLI_WIN_RESOURCES "")
+if(WIN32)
+    enable_language(RC)
+    set(RG_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/apps/resources/ruigou_cad.ico")
+    foreach(resource IN ITEMS ruigou_cad rgcad_cli)
+        configure_file(apps/resources/${resource}.rc.in generated/${resource}.rc @ONLY)
+        set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/generated/${resource}.rc"
+            PROPERTIES OBJECT_DEPENDS "${RG_ICON_PATH}")
+    endforeach()
+    set(RG_APP_WIN_RESOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/ruigou_cad.rc")
+    set(RG_CLI_WIN_RESOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/rgcad_cli.rc")
+endif()
 configure_file(cmake/rg_build_info.h.in generated/rg_build_info.h @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -33,22 +42,15 @@ set(CMAKE_AUTOMOC ON)
 if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/EHsc;/MP;/W3;/wd4996;/wd4251;/wd4275;/wd26812>")
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES OCCT_NO_DEPRECATED _ENABLE_EXTENDED_ALIGNED_STORAGE)
+else()
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wno-unused-parameter;-Wno-deprecated-declarations;-Wno-missing-field-initializers>")
+    add_compile_definitions(_USE_MATH_DEFINES OCCT_NO_DEPRECATED)
+    if(APPLE)
+        add_compile_definitions(GL_SILENCE_DEPRECATION)
+    endif()
 endif()
 
-# External dependencies paths (all on Z: or read-only toolchain)
-set(UGNX_OCCT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/occt/opencascade-8.0.2-vc14-64" CACHE PATH "OCCT 8.0.2 root")
-set(UGNX_VCPKG_INSTALLED "Z:/Supply Chain/eric/new-ug/cad-dev/out/build-msvc-release/vcpkg_installed/x64-windows-static-md" CACHE PATH "vcpkg static headers root")
-set(UGNX_QT_ROOT "C:/Users/rea/Documents/rea/cad/tools/Qt/6.10.3/msvc2022_64" CACHE PATH "Qt 6.10.3 MSVC root")
-
-find_package(Qt6 6.10.3 EXACT CONFIG REQUIRED
-    COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Test
-    PATHS "${UGNX_QT_ROOT}"
-    NO_DEFAULT_PATH
-)
-
-# OpenCASCADE 8.0.2 libraries (lean industrial kernel + XCAF/STEP/IGES/HLR/Defeaturing/Helix/Fillet/Shell)
-set(OCCT_INCLUDE_DIR "${UGNX_OCCT_ROOT}/inc")
-set(OCCT_LIB_DIR "${UGNX_OCCT_ROOT}/win64/vc14/lib")
+# OpenCASCADE 8.x toolkits (lean industrial kernel + XCAF/STEP/IGES/HLR/Defeaturing/Helix/Fillet/Shell)
 set(OCCT_TOOLKITS
     TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep
     TKGeomAlgo TKTopAlgo TKPrim TKBO TKBool TKShHealing
@@ -56,10 +58,65 @@ set(OCCT_TOOLKITS
     TKDE TKXSBase TKDESTEP TKDEIGES TKDESTL TKDEOBJ TKRWMesh
     TKCDF TKLCAF TKCAF TKXCAF TKService
 )
-set(OCCT_IMPORT_LIBS "")
-foreach(tk IN LISTS OCCT_TOOLKITS)
-    list(APPEND OCCT_IMPORT_LIBS "${OCCT_LIB_DIR}/${tk}.lib")
-endforeach()
+
+find_package(Threads REQUIRED)
+
+if(WIN32)
+    # Windows pinned toolchain & prebuilt OCCT / vcpkg static dependencies
+    set(UGNX_OCCT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/occt/opencascade-8.0.2-vc14-64" CACHE PATH "OCCT 8.0.2 root")
+    set(UGNX_VCPKG_INSTALLED "Z:/Supply Chain/eric/new-ug/cad-dev/out/build-msvc-release/vcpkg_installed/x64-windows-static-md" CACHE PATH "vcpkg static headers root")
+    set(UGNX_QT_ROOT "C:/Users/rea/Documents/rea/cad/tools/Qt/6.10.3/msvc2022_64" CACHE PATH "Qt 6.10.3 MSVC root")
+
+    find_package(Qt6 6.10.3 EXACT CONFIG REQUIRED
+        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Test
+        PATHS "${UGNX_QT_ROOT}"
+        NO_DEFAULT_PATH
+    )
+
+    set(OCCT_INCLUDE_DIR "${UGNX_OCCT_ROOT}/inc")
+    set(OCCT_LIB_DIR "${UGNX_OCCT_ROOT}/win64/vc14/lib")
+    set(OCCT_IMPORT_LIBS "")
+    foreach(tk IN LISTS OCCT_TOOLKITS)
+        list(APPEND OCCT_IMPORT_LIBS "${OCCT_LIB_DIR}/${tk}.lib")
+    endforeach()
+    set(EXTRA_HEADER_DIRS "${OCCT_INCLUDE_DIR}" "${UGNX_VCPKG_INSTALLED}/include")
+    set(PLATFORM_GL_LIBS opengl32)
+    set(GTEST_LINK_LIBS "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib")
+else()
+    # macOS (Apple Silicon / Intel Homebrew) & Linux discovery
+    if(APPLE)
+        foreach(brew_root IN ITEMS "/opt/homebrew" "/usr/local")
+            foreach(pkg IN ITEMS "qt" "qt@6" "opencascade" "nlohmann-json" "googletest")
+                if(EXISTS "${brew_root}/opt/${pkg}")
+                    list(APPEND CMAKE_PREFIX_PATH "${brew_root}/opt/${pkg}")
+                endif()
+            endforeach()
+            if(EXISTS "${brew_root}/include")
+                list(APPEND EXTRA_HEADER_DIRS "${brew_root}/include")
+            endif()
+        endforeach()
+    endif()
+
+    find_package(Qt6 CONFIG REQUIRED
+        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Test
+    )
+    find_package(OpenCASCADE CONFIG REQUIRED)
+    list(APPEND EXTRA_HEADER_DIRS "${OpenCASCADE_INCLUDE_DIR}")
+    set(OCCT_IMPORT_LIBS ${OCCT_TOOLKITS})
+
+    find_package(nlohmann_json CONFIG QUIET)
+    find_package(OpenGL REQUIRED)
+    set(PLATFORM_GL_LIBS OpenGL::GL)
+
+    find_package(GTest CONFIG QUIET)
+    if(TARGET GTest::gtest)
+        set(GTEST_LINK_LIBS GTest::gtest)
+    else()
+        find_package(GTest REQUIRED)
+        set(GTEST_LINK_LIBS ${GTEST_LIBRARIES})
+        list(APPEND EXTRA_HEADER_DIRS ${GTEST_INCLUDE_DIRS})
+    endif()
+endif()
 
 # Core Headless CAD Engine Library (Core + Kernel + Sketch + FREC Feature + Assembly + Drafting)
 add_library(ugnx_engine STATIC
@@ -81,8 +138,7 @@ add_library(ugnx_engine STATIC
 
 target_include_directories(ugnx_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${OCCT_INCLUDE_DIR}"
-    "${UGNX_VCPKG_INSTALLED}/include"
+    ${EXTRA_HEADER_DIRS}
 )
 
 target_include_directories(ugnx_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -93,7 +149,11 @@ target_link_libraries(ugnx_engine PUBLIC
     Qt6::Gui
     Qt6::PrintSupport
     Qt6::Concurrent
+    Threads::Threads
 )
+if(TARGET nlohmann_json::nlohmann_json)
+    target_link_libraries(ugnx_engine PUBLIC nlohmann_json::nlohmann_json)
+endif()
 
 # Industrial UI Library (Theme + Vector Icons + Block UI + OpenGL 3.3 Viewport + 2D Drafting Canvas + MainWindow)
 add_library(ugnx_ui STATIC
@@ -131,21 +191,37 @@ target_link_libraries(ugnx_ui PUBLIC
     Qt6::Widgets
     Qt6::OpenGL
     Qt6::OpenGLWidgets
-    opengl32
+    ${PLATFORM_GL_LIBS}
 )
 
-# Desktop Application: RuiGou CAD (WIN32 GUI executable + CLI automation flags)
-add_executable(ug_nx_studio WIN32
+# Desktop Application: RuiGou CAD (WIN32 GUI executable / macOS app + CLI automation flags)
+set(RG_EXE_PLATFORM_FLAG "")
+if(WIN32)
+    set(RG_EXE_PLATFORM_FLAG WIN32)
+elseif(APPLE AND RG_MACOS_BUNDLE)
+    set(RG_EXE_PLATFORM_FLAG MACOSX_BUNDLE)
+endif()
+
+add_executable(ug_nx_studio ${RG_EXE_PLATFORM_FLAG}
     apps/ugnx_studio_main.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/ruigou_cad.rc"
+    ${RG_APP_WIN_RESOURCES}
 )
 set_target_properties(ug_nx_studio PROPERTIES OUTPUT_NAME RuiGouCAD)
+if(APPLE AND RG_MACOS_BUNDLE)
+    set_target_properties(ug_nx_studio PROPERTIES
+        MACOSX_BUNDLE_GUI_IDENTIFIER "studio.rugong.ruigoucad"
+        MACOSX_BUNDLE_BUNDLE_NAME "RuiGou CAD"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_COPYRIGHT "Copyright (C) 2026 RuGong Studio"
+    )
+endif()
 target_link_libraries(ug_nx_studio PRIVATE ugnx_ui)
 
 # Headless CLI & Journal Runner
 add_executable(ug_nx_cli
     apps/ugnx_cli_main.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/rgcad_cli.rc"
+    ${RG_CLI_WIN_RESOURCES}
 )
 add_executable(rg_icon_gen EXCLUDE_FROM_ALL apps/tools/rg_icon_gen.cpp)
 target_link_libraries(rg_icon_gen PRIVATE ugnx_ui)
@@ -155,15 +231,24 @@ target_link_libraries(ug_nx_cli PRIVATE ugnx_engine)
 
 # Full End-to-End Automated Test Suite (GTest / QtTest across M1-M8)
 enable_testing()
-add_test(NAME brand_static_gate COMMAND powershell -NoProfile -ExecutionPolicy Bypass
-    -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-brand.ps1" -Root "${CMAKE_CURRENT_SOURCE_DIR}" -Strict)
+if(WIN32)
+    add_test(NAME brand_static_gate COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+        -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-brand.ps1" -Root "${CMAKE_CURRENT_SOURCE_DIR}" -Strict)
+else()
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME brand_static_gate COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-brand.py" --root "${CMAKE_CURRENT_SOURCE_DIR}" --strict)
+    endif()
+endif()
+
 add_executable(ugnx_full_tests
     tests/ugnx_full_suite_test.cpp
 )
 target_link_libraries(ugnx_full_tests PRIVATE
     ugnx_ui
     Qt6::Test
-    "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib"
+    ${GTEST_LINK_LIBS}
 )
 add_test(NAME ugnx_full_tests COMMAND ugnx_full_tests)
 
@@ -179,10 +264,10 @@ add_executable(ugnx_ux_tests
 target_link_libraries(ugnx_ux_tests PRIVATE
     ugnx_ui
     Qt6::Test
-    "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib"
+    ${GTEST_LINK_LIBS}
 )
 add_test(NAME ugnx_ux_tests COMMAND ugnx_ux_tests)
 
 add_executable(ugnx_v42_tests tests/v42_perf_and_measure_test.cpp)
-target_link_libraries(ugnx_v42_tests PRIVATE ugnx_ui Qt6::Test "${UGNX_VCPKG_INSTALLED}/lib/gtest.lib")
+target_link_libraries(ugnx_v42_tests PRIVATE ugnx_ui Qt6::Test ${GTEST_LINK_LIBS})
 add_test(NAME ugnx_v42_tests COMMAND ugnx_v42_tests)

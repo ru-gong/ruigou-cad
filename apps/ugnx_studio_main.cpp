@@ -1,7 +1,9 @@
 #include "ugnx/ui/about_dialog.h"
 #include "ugnx/ui/brand_art.h"
 #include "ugnx/core/brand_identity.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/command_finder.h"
 #include "ugnx/ui/ribbon_bar.h"
@@ -982,6 +984,7 @@ int main(int argc, char* argv[]) {
     glFmt.setSamples(4);
     QSurfaceFormat::setDefaultFormat(glFmt);
 
+#ifdef _WIN32
     // Windows argv may be relative, PATH-resolved, or lossy for Unicode installation paths.
     std::wstring modulePath(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(), DWORD(modulePath.size()));
@@ -993,6 +996,8 @@ int main(int argc, char* argv[]) {
         qunsetenv("QT_QPA_PLATFORM_PLUGIN_PATH");
         qunsetenv("QML2_IMPORT_PATH");
     }
+#endif
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeMenuBar);
     QApplication app(argc, argv);
     app.setApplicationName("RuGongCAD"); // Keep the existing QStandardPaths and settings locations.
     app.setApplicationDisplayName(QString::fromUtf8(ugnx::brand::kProductZh));

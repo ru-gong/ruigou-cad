@@ -1,0 +1,37 @@
+# Normalize text files in Git index to prevent Windows <-> macOS CRLF/LF diff noise
+* text=auto
+
+# C++20 source, headers, CMake, shell & Python scripts: always LF
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.h   text eol=lf
+*.c   text eol=lf
+*.in  text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.sh  text eol=lf
+*.py  text eol=lf
+*.md  text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+
+# Windows batch & PowerShell scripts: always CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets & CAD models
+*.ico   binary
+*.icns  binary
+*.png   binary
+*.jpg   binary
+*.pdf   binary
+*.stp   binary
+*.step  binary
+*.igs   binary
+*.iges  binary
+*.brep  binary
+*.stl   binary
+*.rgcad binary
+*.ugnx  binary
+*.zip   binary

@@ -101,11 +101,15 @@ struct CadImportJob {
     std::atomic<bool> cancelFlag{false}, done{false};
     std::atomic<int> stage{0}, faces{0}, meshedFaces{0};
     QElapsedTimer elapsed;
-    std::jthread worker;
+    std::thread worker;
     std::shared_ptr<PartDocument> part;
     std::shared_ptr<AssemblyDocument> assembly;
     int bodyCount = 0;
     std::string error;
+
+    ~CadImportJob() {
+        if (worker.joinable()) worker.join();
+    }
 
     void prepare();
 };
@@ -1452,6 +1456,7 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
       assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")),
       recentRegistryPath_(std::move(recentRegistryPath)) {
     setWindowTitle(QStringLiteral("睿构三维 CAD %1 — 本地三维设计制造一体化平台").arg(brand::version()));
+    menuBar()->setNativeMenuBar(false);
     resize(1600, 960);
 
     openParts_.push_back(partDoc_);
@@ -11183,7 +11188,8 @@ void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart)
             }
         });
     }
-    job->worker=std::jthread([ptr=job.get()] {
+    if (job->worker.joinable()) job->worker.join();
+    job->worker=std::thread([ptr=job.get()] {
 #ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
