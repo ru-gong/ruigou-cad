@@ -690,7 +690,7 @@ protected:
             const bool selected = currentIndex() == i;
             if (selected) {
                 p.fillRect(r, pal.accentSubtle);
-                p.fillRect(r.left(), r.top(), 3, r.height(), pal.accent);
+                p.fillRect(r.left(), r.top(), 3, r.height(), pal.focusRing);
             } else if (underMouse() && r.contains(mapFromGlobal(QCursor::pos()))) {
                 p.fillRect(r, pal.hover);
             }
@@ -850,9 +850,9 @@ void NavigatorItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem&
     if (index.data(RollbackMarkerRole).toBool()) {
         const int bottom = opt.rect.bottom();
         const int rightEdge = opt.rect.right();
-        painter->fillRect(opt.rect.left(), bottom-1, opt.rect.width(), 2, pal.accent);
+        painter->fillRect(opt.rect.left(), bottom-1, opt.rect.width(), 2, pal.focusRing);
         painter->setPen(Qt::NoPen);
-        painter->setBrush(pal.accent);
+        painter->setBrush(pal.focusRing);
         painter->drawPolygon(QPolygon{{rightEdge-6,bottom},{rightEdge,bottom-6},{rightEdge,bottom}});
     }
     painter->restore();

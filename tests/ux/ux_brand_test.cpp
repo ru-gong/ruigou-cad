@@ -1,7 +1,10 @@
 #include "ugnx/core/brand_identity.h"
+#include "ugnx/core/workspace_archive.h"
 #include "ugnx/ui/about_dialog.h"
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/ui_widgets.h"
+#include "ugnx/ui/ui_design_tokens.h"
+#include "ugnx/ui/vector_icons.h"
 
 #include <gtest/gtest.h>
 #include "ugnx/kernel/cad_exchange.h"
@@ -11,6 +14,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QScopeGuard>
 #include <QToolButton>
@@ -37,13 +41,17 @@ TEST(BRAND_About, LegalNoticeFingerprintAndCopy) {
     auto* copy = dialog.findChild<QPushButton*>("RgCopyVersion");
     ASSERT_TRUE(legal && copy);
     EXPECT_EQ(dialog.size(), QSize(600, 560));
-    EXPECT_TRUE(legal->text().contains("软件著作权及知识产权归属：汝工"));
+    EXPECT_TRUE(legal->text().contains("著作权人：汝工"));
+    EXPECT_TRUE(legal->text().contains("RuGong Studio"));
     EXPECT_TRUE(legal->text().contains("第三方开源组件"));
     EXPECT_TRUE(brand::signatureIntact());
     EXPECT_TRUE(QString(brand::buildId()).startsWith("RG-4.2.0-"));
     copy->click();
-    EXPECT_TRUE(qApp->clipboard()->text().contains(brand::buildId()));
-    EXPECT_TRUE(qApp->clipboard()->text().contains("汝工"));
+    const QString copied = qApp->clipboard()->text();
+    EXPECT_TRUE(copied.contains(brand::buildId()));
+    EXPECT_TRUE(copied.contains("睿构三维 CAD"));
+    EXPECT_TRUE(copied.contains("RuGong Studio"));
+    EXPECT_TRUE(copied.contains("汝工"));
 }
 
 class BrandWindow : public ::testing::Test {
@@ -136,19 +144,24 @@ TEST_F(BRAND_Shell, CapsuleFitsLegacyBudgetAndCarriesCopyright) {
     ASSERT_NE(corner, nullptr);
     auto* capsule = corner->findChild<QPushButton*>("NxBrand");
     ASSERT_NE(capsule, nullptr);
-    EXPECT_EQ(capsule->text(), QStringLiteral("汝工三维"));
+    EXPECT_EQ(capsule->text(), QStringLiteral("睿构"));
     EXPECT_EQ(corner->findChildren<QToolButton*>().size(), 6);
-    EXPECT_TRUE(capsule->toolTip().contains("著作权人：汝工"));
-    EXPECT_TRUE(window->windowTitle().contains("汝工三维 CAD 4.2"));
-    for (int width : {1280, 1360, 1499, 1500, 1600}) {
-        window->setFixedSize(width, width == 1280 ? 800 : 960);
-        QApplication::processEvents();
-        EXPECT_LE(capsule->sizeHint().width(), 78);
-        EXPECT_EQ(capsule->width(), 78);
+    EXPECT_TRUE(capsule->toolTip().contains("RuGong Studio"));
+    EXPECT_TRUE(window->windowTitle().contains("睿构三维 CAD 4.2"));
+    for (const auto mode : {ThemeMode::HorizonLight, ThemeMode::HorizonDark}) {
+        window->setThemeMode(mode);
+        for (int width : {1280, 1360, 1499, 1500, 1600}) {
+            window->setFixedSize(width, width == 1280 ? 800 : 960);
+            QApplication::processEvents();
+            EXPECT_LE(capsule->sizeHint().width(), 78) << width;
+            EXPECT_EQ(capsule->width(), 78) << width;
+        }
     }
 }
 
-TEST_F(BRAND_Gateway, EmblemBadgeCopyrightWithoutScroll) {
+TEST_F(BRAND_Gateway, HeroCardAndCopyrightFitWithRecovery) {
+    WorkspaceArchive::recordRecentFile(registry.filePath("housing.rgcad").toStdString(), "RGCAD",
+                                       registry.filePath("recent.json").toStdString());
     window->setThemeMode(ThemeMode::HorizonLight);
     window->switchWorkbench(AppWorkbench::Gateway);
     auto* scroll = window->findChild<QScrollArea*>("GatewayScroll");
@@ -156,18 +169,35 @@ TEST_F(BRAND_Gateway, EmblemBadgeCopyrightWithoutScroll) {
     ASSERT_TRUE(scroll && banner);
     banner->show();
     QApplication::processEvents();
-    for (auto name : {"GatewayEmblem", "GatewayIpBadge", "GatewayCopyright"}) {
+    for (auto name : {"GatewayEmblem", "GatewayHeroCard", "GatewayCopyright"}) {
         auto* widget = scroll->findChild<QWidget*>(name);
         ASSERT_NE(widget, nullptr);
         EXPECT_TRUE(widget->isVisible());
     }
-    EXPECT_EQ(scroll->findChild<QLabel*>("GatewayHero")->text(), QStringLiteral("欢迎使用 汝工三维 CAD 4.2"));
-    EXPECT_TRUE(scroll->findChild<QLabel*>("GatewayIpMeta")->text().contains(brand::buildId()));
+    EXPECT_EQ(scroll->findChild<QWidget*>("GatewayIpBadge"), nullptr);
+    auto* heroCard = scroll->findChild<QFrame*>("GatewayHeroCard");
+    ASSERT_NE(heroCard, nullptr);
+    EXPECT_EQ(heroCard->height(), 84);
+    auto* hero = heroCard->findChild<QLabel*>("GatewayHero");
+    ASSERT_NE(hero, nullptr);
+    EXPECT_EQ(hero->text(), QStringLiteral("欢迎使用 睿构三维 CAD 4.2"));
+    auto* copyright = scroll->findChild<QLabel*>("GatewayCopyright");
+    ASSERT_NE(copyright, nullptr);
+    EXPECT_TRUE(copyright->text().contains("汝工数字工程工作室 (RuGong Studio)"));
+    auto* recent = scroll->findChild<QListWidget*>();
+    ASSERT_NE(recent, nullptr);
+    ASSERT_TRUE(recent->isVisible() && banner->isVisible());
+    EXPECT_EQ(recent->height(), 76);
     EXPECT_EQ(scroll->verticalScrollBar()->maximum(), 0);
     auto* emblem = scroll->findChild<QLabel*>("GatewayEmblem");
-    auto key = emblem->pixmap().cacheKey();
+    ASSERT_NE(emblem, nullptr);
+    const auto key = emblem->pixmap().cacheKey();
     window->setThemeMode(ThemeMode::HorizonDark);
+    banner->show();
+    QApplication::processEvents();
     EXPECT_NE(key, emblem->pixmap().cacheKey());
+    ASSERT_TRUE(recent->isVisible() && banner->isVisible());
+    EXPECT_EQ(scroll->verticalScrollBar()->maximum(), 0);
 }
 
 SafeTag addBlock(PartDocument& part) {
@@ -197,7 +227,7 @@ TEST_F(BRAND_Files, RgcadPrimaryAndLegacyUgnxRoundTrip) {
         ASSERT_TRUE(window->saveWorkspaceToFile(path.toStdString(), &error)) << error;
         const auto root = QJsonDocument::fromJson(contents(path)).object();
         EXPECT_EQ(root["format"].toString(), legacy ? "UGNX_STUDIO_WORKSPACE_V4" : "RGCAD_WORKSPACE_V4");
-        EXPECT_TRUE(root["generator"].toString().contains("汝工三维 CAD 4.2.0"));
+        EXPECT_TRUE(root["generator"].toString().contains("睿构三维 CAD 4.2.0"));
         for (auto part : root["parts"].toArray())
             if (!part.isNull()) EXPECT_EQ(part.toObject()["format"].toString(), legacy ? "UGNX_STUDIO_PART_V2" : "RGCAD_PART_V2");
         for (auto sheet : root["sheets"].toArray())
@@ -227,17 +257,18 @@ TEST_F(BRAND_Export, DrawingAndExchangeMetadata) {
     const auto svg = dir.filePath("drawing.svg"), dxf = dir.filePath("drawing.dxf");
     ASSERT_EQ(DraftingEngine::exportSheetToSvg(sheet, svg.toStdString()), ErrorCode::Ok);
     ASSERT_EQ(DraftingEngine::exportSheetToDxf(sheet, dxf.toStdString()), ErrorCode::Ok);
-    EXPECT_TRUE(contents(svg).contains("汝工三维 CAD 4.2.0"));
+    EXPECT_TRUE(contents(svg).contains("睿构三维 CAD 4.2.0"));
     EXPECT_TRUE(contents(dxf).replace("\r","").contains("$LASTSAVEDBY\n1\nRuGong"));
     const std::vector<ImportedStepItem> items{{"Block", part->primarySolidBody()->brep}};
     const auto obj = dir.filePath("sample.obj"), step = dir.filePath("sample.step"), iges = dir.filePath("sample.igs");
     ASSERT_EQ(CadExchange::exportObj(obj.toStdString(), items), ErrorCode::Ok);
-    EXPECT_TRUE(contents(obj).split('\n').first().contains("RuGong"));
+    const auto objHeader = contents(obj).split('\n').first();
+    EXPECT_TRUE(objHeader.contains("RuiGou CAD") || objHeader.contains("RuGong"));
     ASSERT_EQ(CadExchange::exportStep(step.toStdString(), items), ErrorCode::Ok);
     EXPECT_TRUE(contents(step).contains("'RuGong'"));
-    EXPECT_TRUE(contents(step).contains("RuGong 3D CAD 4.2.0"));
+    EXPECT_TRUE(contents(step).contains("RuiGou CAD 4.2.0"));
     ASSERT_EQ(CadExchange::exportIges(iges.toStdString(), items), ErrorCode::Ok);
-    EXPECT_TRUE(contents(iges).contains("RuGong 3D CAD 4.2.0"));
+    EXPECT_TRUE(contents(iges).contains("RuiGou CAD 4.2.0"));
 }
 
 TEST_F(BRAND_Export, RenderStampAndPngMetadata) {
@@ -263,6 +294,7 @@ TEST_F(BRAND_Export, RenderStampAndPngMetadata) {
     QImage stamped(path);
     ASSERT_EQ(stamped.size(), clean.size());
     EXPECT_TRUE(stamped.text("Copyright").contains("汝工"));
+    EXPECT_TRUE(stamped.text("Copyright").contains("RuGong Studio"));
     EXPECT_TRUE(stamped.text("Description").contains(brand::buildId()));
     EXPECT_TRUE(clean.text("Copyright").isEmpty());
     const int w = clean.width(), h = clean.height();
@@ -270,6 +302,46 @@ TEST_F(BRAND_Export, RenderStampAndPngMetadata) {
     EXPECT_NE(clean.copy(plaque).convertToFormat(QImage::Format_RGB32), stamped.copy(plaque).convertToFormat(QImage::Format_RGB32));
     EXPECT_EQ(clean.copy(0, 0, w, h - 90).convertToFormat(QImage::Format_RGB32),
               stamped.copy(0, 0, w, h - 90).convertToFormat(QImage::Format_RGB32));
+}
+
+bool isBlue(const QColor& color) {
+    if (color.alpha() < 24) return false;
+    const QColor hsv = color.toHsv();
+    const double hue = hsv.hsvHueF() * 360.0;
+    return hsv.hsvSaturationF() >= 0.12 && hue >= 180.0 && hue <= 260.0;
+}
+
+TEST(BRAND_Palette, ZeroBlueTokens) {
+    for (auto mode : {ThemeMode::HorizonLight, ThemeMode::HorizonDark}) {
+        const auto p = ds::palette(mode);
+        for (const QColor* color : {
+                 &p.window, &p.chrome, &p.ribbon, &p.ribbonTabBar, &p.panel, &p.card, &p.input, &p.inputDisabled,
+                 &p.borderSubtle, &p.borderStrong, &p.divider, &p.textPrimary, &p.textSecondary, &p.textTertiary,
+                 &p.textDisabled, &p.textOnAccent, &p.accent, &p.accentHover, &p.accentPressed, &p.accentSubtle,
+                 &p.accentText, &p.focusRing, &p.hover, &p.pressed, &p.checked, &p.slot1, &p.slot1Bg, &p.slot2,
+                 &p.slot2Bg, &p.preselect, &p.success, &p.successBg, &p.warning, &p.warningBg, &p.error, &p.errorBg,
+                 &p.info, &p.infoBg, &p.hudBg, &p.hudBorder, &p.hudText, &p.hudTextDim, &p.hudShadow, &p.keycapBg,
+                 &p.keycapBorder, &p.keycapText, &p.viewportTop, &p.viewportBottom, &p.deskTop, &p.deskBottom,
+                 &p.axisX, &p.axisY, &p.axisZ}) {
+            EXPECT_FALSE(isBlue(*color)) << color->name().toStdString() << (p.dark ? " dark" : " light");
+        }
+    }
+}
+
+TEST(BRAND_Icons, ZeroBluePixels) {
+    for (bool dark : {false, true}) {
+        for (int i = int(CadIconId::AppLogo); i <= int(CadIconId::UiCopy); ++i) {
+            const QImage img = VectorIcons::pixmap(static_cast<CadIconId>(i), 32, 1.0, dark).toImage();
+            ASSERT_FALSE(img.isNull()) << "icon " << i;
+            int blue = 0;
+            for (int y = 0; y < img.height(); ++y) {
+                for (int x = 0; x < img.width(); ++x) {
+                    if (isBlue(img.pixelColor(x, y))) ++blue;
+                }
+            }
+            EXPECT_EQ(blue, 0) << "icon " << i << (dark ? " dark" : " light");
+        }
+    }
 }
 
 TEST(BRAND_Viewport, WatermarkNeverBlocksInput) {

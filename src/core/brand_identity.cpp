@@ -21,7 +21,12 @@ constexpr std::uint64_t digest(std::string_view text) {
     for (unsigned char c : text) hash = (hash ^ c) * 1099511628211ull;
     return hash;
 }
-constexpr auto signature = digest(kAuthorZh) ^ (digest(kCopyrightLine) << 1) ^ (digest(kProductZh) << 2);
+constexpr std::uint64_t signatureFor(std::string_view author, std::string_view studio,
+                                     std::string_view copyright, std::string_view product) {
+    return digest(author) ^ (digest(studio) << 1) ^ (digest(copyright) << 2) ^ (digest(product) << 3);
+}
+constexpr auto signature = signatureFor(kAuthorZh, kStudioEn, kCopyrightLine, kProductZh);
+
 std::string readBytes(const volatile char* data) {
     std::string text;
     while (const char byte = *data++) text += byte;
@@ -46,7 +51,7 @@ bool acceptsTag(Fmt format, std::string_view tag) {
 const char* version() { return RG_VERSION; }
 const char* buildId() { return RG_BUILD_ID; }
 bool signatureIntact() {
-    return (digest(readBytes(kAuthorZh)) ^ (digest(readBytes(kCopyrightLine)) << 1)
-            ^ (digest(readBytes(kProductZh)) << 2)) == signature;
+    return signatureFor(readBytes(kAuthorZh), readBytes(kStudioEn),
+                        readBytes(kCopyrightLine), readBytes(kProductZh)) == signature;
 }
 }

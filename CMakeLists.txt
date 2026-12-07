@@ -17,8 +17,8 @@ if(NOT RG_GIT_HASH)
     set(RG_GIT_HASH "local")
 endif()
 set(RG_BUILD_ID "RG-${PROJECT_VERSION}-${RG_BUILD_DATE}-${RG_GIT_HASH}")
-set(RG_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/apps/resources/rugong_cad.ico")
-foreach(resource IN ITEMS rugong_cad rgcad_cli)
+set(RG_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/apps/resources/ruigou_cad.ico")
+foreach(resource IN ITEMS ruigou_cad rgcad_cli)
     configure_file(apps/resources/${resource}.rc.in generated/${resource}.rc @ONLY)
     set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/generated/${resource}.rc"
         PROPERTIES OBJECT_DEPENDS "${RG_ICON_PATH}")
@@ -95,7 +95,7 @@ target_link_libraries(ugnx_engine PUBLIC
     Qt6::Concurrent
 )
 
-# UG Horizon Industrial UI Library (Theme + Vector Icons + Block UI + OpenGL 3.3 Viewport + 2D Drafting Canvas + MainWindow)
+# Industrial UI Library (Theme + Vector Icons + Block UI + OpenGL 3.3 Viewport + 2D Drafting Canvas + MainWindow)
 add_library(ugnx_ui STATIC
     include/ugnx/ui/horizon_theme.h
     include/ugnx/ui/vector_icons.h
@@ -134,12 +134,12 @@ target_link_libraries(ugnx_ui PUBLIC
     opengl32
 )
 
-# Desktop Application: RuGong 3D CAD (WIN32 GUI executable + CLI automation flags)
+# Desktop Application: RuiGou CAD (WIN32 GUI executable + CLI automation flags)
 add_executable(ug_nx_studio WIN32
     apps/ugnx_studio_main.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/rugong_cad.rc"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ruigou_cad.rc"
 )
-set_target_properties(ug_nx_studio PROPERTIES OUTPUT_NAME RuGongCAD)
+set_target_properties(ug_nx_studio PROPERTIES OUTPUT_NAME RuiGouCAD)
 target_link_libraries(ug_nx_studio PRIVATE ugnx_ui)
 
 # Headless CLI & Journal Runner

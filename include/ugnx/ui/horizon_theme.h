@@ -9,13 +9,13 @@ class QApplication;
 namespace ugnx::ui {
 
 enum class ThemeMode {
-    HorizonLight, // Authentic Siemens NX Horizon Light Gray-Blue Industrial UI
-    HorizonDark,  // Siemens NX Dark Engineering Studio UI
+    HorizonLight, // Warm white and graphite
+    HorizonDark,  // Warm charcoal and champagne
 };
 
 enum class UiLanguage {
-    ZhCN, // 西门子 UG/NX 官方简体中文术语
-    EnUS, // Siemens NX English terminology
+    ZhCN, // 简体中文工程术语
+    EnUS, // English engineering terminology
 };
 
 struct ThemeTokens {
@@ -28,10 +28,10 @@ struct ThemeTokens {
     QColor borderSubtle;
     QColor textPrimary;
     QColor textSecondary;
-    QColor accentPrimary;       // Siemens Teal-Blue #006487
+    QColor accentPrimary;       // Primary accent (graphite / champagne)
     QColor accentHover;
-    QColor collectorActiveBg;   // NX Selection Intent Orange tint
-    QColor collectorActiveBorder; // #E87400
+    QColor collectorActiveBg;   // Selection slot background
+    QColor collectorActiveBorder; // Selection slot border
     QColor viewportTopGrad;
     QColor viewportBottomGrad;
     QColor successGreen;

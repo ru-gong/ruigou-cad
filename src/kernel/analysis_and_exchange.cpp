@@ -3570,10 +3570,10 @@ ErrorCode CadExchange::exportStep(
             const auto model = writer.Model();
             APIHeaderSection_MakeHeader header(model);
             header.SetAuthorValue(1, new TCollection_HAsciiString("RuGong"));
-            header.SetOrganizationValue(1, new TCollection_HAsciiString("RuGong"));
-            const auto product = std::string("RuGong 3D CAD ") + brand::version();
+            header.SetOrganizationValue(1, new TCollection_HAsciiString(brand::kStudioEn));
+            const auto product = std::string(brand::kProductEn) + " " + brand::version();
             header.SetOriginatingSystem(new TCollection_HAsciiString(product.c_str()));
-            header.SetAuthorisation(new TCollection_HAsciiString("Copyright (C) 2026 RuGong. All rights reserved."));
+            header.SetAuthorisation(new TCollection_HAsciiString("Copyright (C) 2026 RuGong Studio. All rights reserved."));
             header.Apply(model);
         };
         bool cafOk = cafWriter.Transfer(doc, stepParams, STEPControl_AsIs);
@@ -3680,9 +3680,11 @@ ErrorCode CadExchange::exportIges(
         IGESControl_Writer writer("MM", 1);
         auto& header = writer.Model()->ChangeGlobalSection();
         header.SetAuthorName(new TCollection_HAsciiString("RuGong"));
-        header.SetCompanyName(new TCollection_HAsciiString("RuGong"));
-        const auto product = std::string("RuGong 3D CAD ") + brand::version();
-        header.SetSendName(new TCollection_HAsciiString(product.c_str()));
+        header.SetCompanyName(new TCollection_HAsciiString(brand::kStudioEn));
+        const auto product = std::string(brand::kProductEn) + " " + brand::version();
+        const occ::handle<TCollection_HAsciiString> system = new TCollection_HAsciiString(product.c_str());
+        header.SetSendName(system);
+        header.SetSystemId(system);
         int addedCount = 0;
 
         for (const ImportedStepItem& item : items) {
@@ -4354,11 +4356,12 @@ ErrorCode CadExchange::exportObj(
         objOut << std::fixed << std::setprecision(6);
         mtlOut << std::fixed << std::setprecision(4);
 
-        const char* copyright = "# Copyright (C) 2026 RuGong (汝工). All rights reserved.\n";
-        objOut << "# 汝工三维 CAD " << brand::version() << " (RuGong 3D CAD) · Wavefront OBJ Export\n"
+        const std::string copyright = std::string("# ") + brand::kCopyrightLine + "\n";
+        objOut << "# " << brand::kProductZh << " " << brand::version() << " (" << brand::kProductEn
+               << ") · " << brand::kStudioEn << " · Wavefront OBJ Export\n"
                << copyright << "# Build " << brand::buildId() << '\n';
         objOut << "mtllib " << mtlFileName << "\n\n";
-        mtlOut << "# 汝工三维 CAD " << brand::version() << " · Material Library\n" << copyright;
+        mtlOut << "# " << brand::kProductZh << " " << brand::version() << " · Material Library\n" << copyright;
 
         TessellationOptions tessOpts;
         tessOpts.linearDeflectionMm = std::max(1e-3, linearDeflectionMm);

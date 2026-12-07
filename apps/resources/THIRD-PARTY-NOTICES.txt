@@ -1,4 +1,4 @@
-RuGong 3D CAD 4.2.0 — Third-party notices
+睿构三维 CAD (RuiGou CAD) 4.2.0 — Third-party notices
 
 OpenCASCADE and Qt are dynamically linked. Their respective licenses permit replacing the libraries and debugging those modifications.
 

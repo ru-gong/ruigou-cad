@@ -245,7 +245,7 @@ void flashButton(QWidget* target, ThemeMode mode) {
     frame->setObjectName(QStringLiteral("RibbonFlash"));
     frame->setAttribute(Qt::WA_TransparentForMouseEvents);
     frame->setStyleSheet(QStringLiteral("QFrame#RibbonFlash {background:transparent;border:2px solid %1;border-radius:4px;}")
-                             .arg(ds::css(ds::palette(mode).accent)));
+                             .arg(ds::css(ds::palette(mode).focusRing)));
     frame->setGeometry(target->rect());
     frame->show();
     if (!animate(target)) {
