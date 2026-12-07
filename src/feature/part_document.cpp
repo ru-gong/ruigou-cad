@@ -530,6 +530,96 @@ void PartDocument::resetNewPart(const std::string& name, bool createDefaultDatum
     }
 }
 
+BoundingBox3D PartDocument::computeGeometryBounds() const {
+    auto accumulate = [this](bool solidsOnly) {
+        BoundingBox3D box;
+        for (const auto& b : activeBodies_) {
+            if (b.brep.isNull()) continue;
+            if (solidsOnly && (b.isSheet || b.isCurve)) continue;
+            const BoundingBox3D bb = b.mesh.bounds.valid() ? b.mesh.bounds : b.brep.boundingBox();
+            if (bb.valid()) box.expand(bb);
+        }
+        return box;
+    };
+    BoundingBox3D box = accumulate(true);
+    if (!box.valid()) box = accumulate(false);
+    return box;
+}
+
+std::optional<Vec3> PartDocument::computeGeometryCenter() const {
+    const BoundingBox3D box = computeGeometryBounds();
+    if (!box.valid()) return std::nullopt;
+    return box.center();
+}
+
+bool PartDocument::setPrimaryDatumCsysFrame(const CoordinateSystem& csys) {
+    FeatureRecord* targetRec = nullptr;
+    for (auto& f : features_) {
+        if (f.kind == FeatureKind::DatumCsys && !f.suppressed) {
+            targetRec = &f;
+            break;
+        }
+    }
+    if (!targetRec) {
+        FeatureRecord csysRec;
+        csysRec.tag = allocateTag();
+        csysRec.timestampOrder = 0;
+        csysRec.kind = FeatureKind::DatumCsys;
+        csysRec.name = "基准坐标系 (0)";
+        csysRec.paramsJson = nlohmann::json{{"csys", csysToJson(csys)}}.dump();
+        features_.insert(features_.begin(), std::move(csysRec));
+        for (std::size_t i = 0; i < features_.size(); ++i) {
+            features_[i].timestampOrder = static_cast<int>(i);
+        }
+        if (rollbackIndex_ >= 0) ++rollbackIndex_;
+        DatumObject d;
+        d.featureTag = features_.front().tag;
+        d.kind = FeatureKind::DatumCsys;
+        d.name = features_.front().name;
+        d.csys = csys;
+        activeDatums_.insert(activeDatums_.begin(), d);
+    } else {
+        auto pj = nlohmann::json::parse(targetRec->paramsJson, nullptr, false);
+        if (!pj.is_object()) pj = nlohmann::json::object();
+        if (pj.contains("csys")) pj["csys"] = csysToJson(csys);
+        else pj = csysToJson(csys);
+        targetRec->paramsJson = pj.dump();
+        bool updatedActive = false;
+        for (auto& d : activeDatums_) {
+            if (d.featureTag == targetRec->tag) {
+                d.csys = csys;
+                updatedActive = true;
+                break;
+            }
+        }
+        if (!updatedActive) {
+            DatumObject d;
+            d.featureTag = targetRec->tag;
+            d.kind = FeatureKind::DatumCsys;
+            d.name = targetRec->name;
+            d.csys = csys;
+            activeDatums_.insert(activeDatums_.begin(), d);
+        }
+    }
+    wcs_ = csys;
+    return true;
+}
+
+bool PartDocument::recenterDefaultDatumCsysToGeometry(bool onlyIfUntouchedOrigin) {
+    const auto center = computeGeometryCenter();
+    if (!center) return false;
+    CoordinateSystem frame = CoordinateSystem::worldXY();
+    for (const auto& d : activeDatums_) {
+        if (d.kind == FeatureKind::DatumCsys) {
+            if (onlyIfUntouchedOrigin && d.csys.origin.lengthSq() > 1e-9) return false;
+            frame = d.csys;
+            break;
+        }
+    }
+    frame.origin = *center;
+    return setPrimaryDatumCsysFrame(frame);
+}
+
 SafeTag PartDocument::addFeature(FeatureRecord rec, bool regenerateNow) {
     if (rec.tag == kNullTag) rec.tag = allocateTag();
     rec.timestampOrder = static_cast<int>(features_.size());

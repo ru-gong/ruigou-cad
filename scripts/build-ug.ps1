@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$RunTests,
     [switch]$PackageRelease,
     [string]$ToolchainRoot = 'C:\Users\rea\Documents\rea\cad'
@@ -135,11 +135,23 @@ if ($PackageRelease) {
     $pkgName = 'RuiGouCAD-4.2.0-win64'
     $pkgDir = Join-Path $outRoot $pkgName
     New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-    $packageExecutables = @((Join-Path $pkgDir 'RuiGouCAD.exe'), (Join-Path $pkgDir 'rgcad-cli.exe'))
     Get-Process -Name RuiGouCAD, rgcad-cli -ErrorAction SilentlyContinue |
-        Where-Object { $packageExecutables -contains $_.Path } | Stop-Process -Force
-    foreach ($exe in 'RuiGouCAD.exe', 'rgcad-cli.exe') {
-        Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
+        Where-Object { $_.Path -like "*\$pkgName\*" } | Stop-Process -Force
+    $usedFallbackStage = $false
+    $stageCleanupRoot = $null
+    try {
+        foreach ($exe in 'RuiGouCAD.exe', 'rgcad-cli.exe') {
+            Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
+        }
+    } catch {
+        Write-Warning "Primary folder $pkgDir has an executable open on SMB; staging clean archive and $pkgName-latest folder."
+        $usedFallbackStage = $true
+        $stageCleanupRoot = Join-Path $tmpDir ("pkg-" + [guid]::NewGuid())
+        $pkgDir = Join-Path $stageCleanupRoot $pkgName
+        New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+        foreach ($exe in 'RuiGouCAD.exe', 'rgcad-cli.exe') {
+            Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
+        }
     }
     Stage-RuntimeDlls $pkgDir
     Deploy-QtRuntime $pkgDir
@@ -162,11 +174,11 @@ if ($PackageRelease) {
         ')',
         'popd >nul 2>&1'
     ) -join "`r`n"
-    $launcherZh = [regex]::Unescape('\u542F\u52A8') + " $productZh.bat" # 启动 睿构三维 CAD.bat
+    $launcherZh = [regex]::Unescape('\u542F\u52A8') + " $productZh.bat"
     foreach ($name in 'Launch-RuiGou-CAD.bat', $launcherZh) {
         [IO.File]::WriteAllText((Join-Path $pkgDir $name), $launcher + "`r`n", [Text.Encoding]::ASCII)
     }
-    $legalNotice = [regex]::Unescape('\u7248\u6743\u4E0E\u8BB8\u53EF\u58F0\u660E.txt') # 版权与许可声明.txt
+    $legalNotice = [regex]::Unescape('\u7248\u6743\u4E0E\u8BB8\u53EF\u58F0\u660E.txt')
     foreach ($notice in $legalNotice, 'THIRD-PARTY-NOTICES.txt') {
         Copy-Item -LiteralPath (Join-Path $projRoot "apps/resources/$notice") -Destination $pkgDir -Force
     }
@@ -179,8 +191,17 @@ if ($PackageRelease) {
         [IO.Compression.ZipFile]::CreateFromDirectory($pkgDir, $stagedZip,
             [IO.Compression.CompressionLevel]::Optimal, $true, [Text.Encoding]::UTF8)
         Move-Item -LiteralPath $stagedZip -Destination $zipPath -Force
+        if ($usedFallbackStage) {
+            $latestDir = Join-Path $outRoot "$pkgName-latest"
+            if (Test-Path -LiteralPath $latestDir) { Remove-Item -LiteralPath $latestDir -Recurse -Force }
+            Copy-Item -LiteralPath $pkgDir -Destination $latestDir -Recurse -Force
+            Write-Host "=== Staged live unlocked directory: $latestDir ==="
+        }
     } finally {
         if (Test-Path -LiteralPath $stagedZip) { Remove-Item -LiteralPath $stagedZip -Force }
+        if ($stageCleanupRoot -and (Test-Path -LiteralPath $stageCleanupRoot)) {
+            Remove-Item -LiteralPath $stageCleanupRoot -Recurse -Force
+        }
     }
     Write-Host "=== Packaged $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB) ==="
 }

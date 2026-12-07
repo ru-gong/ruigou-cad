@@ -194,6 +194,10 @@ public:
     [[nodiscard]] SceneBodyObject* findBodyMut(SafeTag bodyTag);
     [[nodiscard]] const SceneBodyObject* primarySolidBody() const;
     [[nodiscard]] const std::vector<DatumObject>& activeDatums() const noexcept { return activeDatums_; }
+    [[nodiscard]] BoundingBox3D computeGeometryBounds() const;
+    [[nodiscard]] std::optional<Vec3> computeGeometryCenter() const;
+    bool recenterDefaultDatumCsysToGeometry(bool onlyIfUntouchedOrigin = false);
+    bool setPrimaryDatumCsysFrame(const CoordinateSystem& csys);
 
     // 3D PMI Annotations
     std::vector<PmiAnnotation3D>& pmiAnnotations() noexcept { return pmiAnnotations_; }

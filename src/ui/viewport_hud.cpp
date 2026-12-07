@@ -86,7 +86,7 @@ HeadsUpViewToolbar::HeadsUpViewToolbar(Viewport3D* host)
     auto* orientation = menuButton(QStringLiteral("ViewOrientation"), CadIconId::Block, QStringLiteral("视图方位"));
     for (const char* id : {"UG_VIEW_FRONT", "UG_VIEW_BACK", "UG_VIEW_LEFT", "UG_VIEW_RIGHT",
                            "UG_VIEW_TOP", "UG_VIEW_BOTTOM", "UG_VIEW_TRIMETRIC", "UG_VIEW_ISOMETRIC",
-                           "UG_VIEW_SET_TO_WCS", "UG_VIEW_PROJECTION"}) {
+                           "UG_VIEW_SET_TO_WCS", "UG_DATUM_CSYS", "UG_VIEW_PROJECTION"}) {
         addCommand(orientation->menu(), QString::fromLatin1(id));
     }
     addSeparator();

@@ -43,6 +43,8 @@ public:
     // Document & Demo Accessors (also used by automated end-to-end visual & functional test suites!)
     [[nodiscard]] PartDocument& partDoc() noexcept { return *partDoc_; }
     [[nodiscard]] AssemblyDocument& assyDoc() noexcept { return *assyDoc_; }
+    [[nodiscard]] bool isInContextWorkPart() const noexcept { return parentPartDoc_ != nullptr; }
+    [[nodiscard]] SafeTag resolveEditableLeafComponent(SafeTag tagOrSubAssy) const;
     [[nodiscard]] DrawingSheet& activeSheet() noexcept;
     [[nodiscard]] Viewport3D* viewport3D() const noexcept { return viewport3D_; }
     [[nodiscard]] DraftingCanvas* draftingCanvas() const noexcept { return draftingCanvas_; }
@@ -123,6 +125,7 @@ private:
     void leaveDocument();
     void activateWorkPart(SafeTag tag);
     void finishWorkPart();
+    void openComponentOrSubAssemblyInNewPartTab(SafeTag instTag);
     SafeTag selectedComponentTag() const;
     void configureAssemblyPanel(const QString& command, const std::vector<TopoRef>& selection);
     bool applyAssemblyPanel(const QString& command);

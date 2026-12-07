@@ -73,7 +73,7 @@ bool validDirection(const Vec3& v) noexcept {
 
 // A bounded path also protects readers of the public mutable component list.
 struct ComponentPath {
-    std::array<const AssemblyComponent*, 17> nodes{};
+    std::array<const AssemblyComponent*, 64> nodes{};
     size_t size = 0;
     bool valid = true;
     bool suppressed = false;
@@ -1419,6 +1419,43 @@ RigidTransform AssemblyDocument::effectiveTransform(const AssemblyComponent& com
     return ComponentPath(*this, comp).world(explodedActive_);
 }
 
+BoundingBox3D AssemblyDocument::computeWorldBoundingBox() const {
+    auto accumulate = [this](bool solidsOnly) {
+        BoundingBox3D box;
+        for (const auto& comp : components_) {
+            if (!comp.part || comp.isSubAssemblyNode) continue;
+            const ComponentPath path(*this, comp);
+            if (!path.valid || path.suppressed || !path.visible) continue;
+            const RigidTransform xf = path.world(false);
+            for (const auto& b : comp.part->activeBodies()) {
+                if (b.brep.isNull()) continue;
+                if (solidsOnly && (b.isSheet || b.isCurve)) continue;
+                const BoundingBox3D lb = b.mesh.bounds.valid() ? b.mesh.bounds : b.brep.boundingBox();
+                if (!lb.valid()) continue;
+                for (int mask = 0; mask < 8; ++mask) {
+                    const Vec3 corner{
+                        (mask & 1) ? lb.maxPt.x : lb.minPt.x,
+                        (mask & 2) ? lb.maxPt.y : lb.minPt.y,
+                        (mask & 4) ? lb.maxPt.z : lb.minPt.z,
+                    };
+                    box.expand(xf.applyPoint(corner));
+                }
+            }
+        }
+        return box;
+    };
+    BoundingBox3D box = accumulate(true);
+    if (!box.valid()) box = accumulate(false);
+    return box;
+}
+
+bool AssemblyDocument::recenterReferenceCsysToGeometry() {
+    const BoundingBox3D box = computeWorldBoundingBox();
+    if (!box.valid()) return false;
+    referenceCsys_.origin = box.center();
+    return true;
+}
+
 void AssemblyDocument::clearExplosion() {
     for (auto& comp : components_) {
         comp.explosionOffset = {0.0, 0.0, 0.0};
@@ -2081,6 +2118,12 @@ std::string AssemblyDocument::serializeToJsonString() const {
     root["nextTag"] = nextTag_;
     root["explodedActive"] = explodedActive_;
     root["activeWorkComponentTag"] = activeWorkCompTag_;
+    root["referenceCsys"] = {
+        {"origin", {referenceCsys_.origin.x, referenceCsys_.origin.y, referenceCsys_.origin.z}},
+        {"xAxis", {referenceCsys_.xAxis.x, referenceCsys_.xAxis.y, referenceCsys_.xAxis.z}},
+        {"yAxis", {referenceCsys_.yAxis.x, referenceCsys_.yAxis.y, referenceCsys_.yAxis.z}},
+        {"zAxis", {referenceCsys_.zAxis.x, referenceCsys_.zAxis.y, referenceCsys_.zAxis.z}},
+    };
 
     nlohmann::json compsJson = nlohmann::json::array();
     std::unordered_map<const PartDocument*, SafeTag> prototypes;
@@ -2265,6 +2308,21 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
         std::vector<size_t> order;
         if (!orderWaveLinks(loaded, loaded.waveLinks_, order)) throw std::invalid_argument("Invalid inter-part link dependency graph");
         loaded.setActiveWorkComponent(root.value("activeWorkComponentTag", kNullTag));
+        if (root.contains("referenceCsys") && root["referenceCsys"].is_object()) {
+            const auto& rc = root["referenceCsys"];
+            auto rd = [&](const char* k, Vec3 def) {
+                if (rc.contains(k) && rc[k].is_array() && rc[k].size() == 3) {
+                    return Vec3{rc[k][0].get<double>(), rc[k][1].get<double>(), rc[k][2].get<double>()};
+                }
+                return def;
+            };
+            loaded.referenceCsys_.origin = rd("origin", {0, 0, 0});
+            loaded.referenceCsys_.xAxis = rd("xAxis", {1, 0, 0}).normalized();
+            loaded.referenceCsys_.yAxis = rd("yAxis", {0, 1, 0}).normalized();
+            loaded.referenceCsys_.zAxis = rd("zAxis", {0, 0, 1}).normalized();
+        } else {
+            loaded.recenterReferenceCsysToGeometry();
+        }
         *this = std::move(loaded);
         return true;
     } catch (const std::exception& e) {

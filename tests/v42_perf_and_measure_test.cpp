@@ -793,6 +793,290 @@ TEST_F(V42, RealCustomerHousingStep_EndToEndPerformanceAndZeroFreezeGate) {
     EXPECT_GE(ov().arrows.size(),2u);
     EXPECT_FALSE(ov().arcs.empty());
 }
+
+bool writeOffOriginCreoStyleStepAssembly(const QString& path) {
+    // Off-origin product around (7000, 400, 100) + a Creo-style suppressed empty prototype!
+    auto baseBlock = ModelingOps::makeBlock({7000.0, 400.0, 100.0}, 80.0, 60.0, 20.0);
+    auto pinCyl = ModelingOps::makeCylinder(
+        CoordinateSystem{{7040.0, 430.0, 120.0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, 12.0, 10.0);
+    if (!baseBlock.ok() || !pinCyl.ok()) return false;
+
+    auto app = XCAFApp_Application::GetApplication();
+    occ::handle<TDocStd_Document> doc;
+    app->NewDocument("MDTV-XCAF", doc);
+    auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+
+    const auto root = shapes->NewShape();
+    const auto subModule = shapes->NewShape();
+    const auto emptySubAssy = shapes->NewShape();
+    const auto baseLbl = shapes->AddShape(baseBlock.value->shape(), false);
+    const auto pinLbl = shapes->AddShape(pinCyl.value->shape(), false);
+
+    // Geometryless empty compound prototype (simulates Creo's AXIS2_PLACEMENT_3D-only suppressed part)
+    TopoDS_Compound emptyComp;
+    BRep_Builder builder;
+    builder.MakeCompound(emptyComp);
+    const auto suppressedProto = shapes->NewShape();
+    shapes->SetShape(suppressedProto, emptyComp);
+
+    TDataStd_Name::Set(root, "LCD_ROOT_ASSY");
+    TDataStd_Name::Set(subModule, "MIN_LEAF_SUBASSY");
+    TDataStd_Name::Set(emptySubAssy, "EMPTY_SUPPRESSED_SUBASSY");
+    TDataStd_Name::Set(baseLbl, "LCD_FRAME");
+    TDataStd_Name::Set(pinLbl, "LCD_PIN");
+    TDataStd_Name::Set(suppressedProto, "COF_ZHEWAN_SUPPRESSED");
+
+    shapes->AddComponent(root, baseLbl, TopLoc_Location());
+    shapes->AddComponent(root, subModule, TopLoc_Location());
+    shapes->AddComponent(subModule, pinLbl, TopLoc_Location());
+    shapes->AddComponent(root, suppressedProto, TopLoc_Location());
+    shapes->AddComponent(root, emptySubAssy, TopLoc_Location());
+    shapes->AddComponent(emptySubAssy, suppressedProto, TopLoc_Location());
+    shapes->UpdateAssemblies();
+
+    STEPCAFControl_Writer writer;
+    writer.SetNameMode(true);
+    const bool ok = writer.Transfer(doc, STEPControl_AsIs) &&
+                    writer.Write(path.toStdString().c_str()) == IFSelect_RetDone;
+    app->Close(doc);
+    return ok;
+}
+
+TEST_F(V42, StepOpenAndImport_CreoEmptyPrototypesSkippedAndDatumCsysAutoCentered) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString stepPath = dir.filePath("off_origin_creo_assy.stp");
+    ASSERT_TRUE(writeOffOriginCreoStyleStepAssembly(stepPath));
+
+    // 1. Open STEP as Assembly: skips empty prototypes & centers assembly reference CSYS on [7000..7080, 400..460, 100..130]
+    window.openDocumentPath(stepPath, false);
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    const Vec3 expectedCenter{7040.0, 430.0, 115.0};
+    const Vec3 assyCsysOrigin = window.assyDoc().referenceCsys().origin;
+    EXPECT_NEAR(assyCsysOrigin.x, expectedCenter.x, 1.0);
+    EXPECT_NEAR(assyCsysOrigin.y, expectedCenter.y, 1.0);
+    EXPECT_NEAR(assyCsysOrigin.z, expectedCenter.z, 1.0);
+    EXPECT_NEAR((window.viewport3D()->wcsFrame().origin - assyCsysOrigin).length(), 0.0, 1e-6);
+
+    // 2. Import STEP into empty Part tab: merges bodies and centers primary Datum CSYS (0) & WCS!
+    const int partTab = window.createNewPartTab("OffOriginImportPart");
+    ASSERT_EQ(window.activeDocumentTabIndex(), partTab);
+    ASSERT_TRUE(window.partDoc().activeBodies().empty());
+    window.openDocumentPath(stepPath, true);
+    ASSERT_EQ(window.partDoc().activeBodies().size(), 2u);
+    ASSERT_FALSE(window.partDoc().activeDatums().empty());
+    const Vec3 datumOrigin = window.partDoc().activeDatums().front().csys.origin;
+    EXPECT_NEAR(datumOrigin.x, expectedCenter.x, 1.0);
+    EXPECT_NEAR(datumOrigin.y, expectedCenter.y, 1.0);
+    EXPECT_NEAR(datumOrigin.z, expectedCenter.z, 1.0);
+    EXPECT_NEAR((window.viewport3D()->wcsFrame().origin - datumOrigin).length(), 0.0, 1e-6);
+
+    // Undo cleanly restores empty part & original origin CSYS
+    ASSERT_TRUE(window.partDoc().performUndo());
+    EXPECT_TRUE(window.partDoc().activeBodies().empty());
+    EXPECT_NEAR(window.partDoc().activeDatums().front().csys.origin.length(), 0.0, 1e-6);
+}
+
+TEST_F(V42, DatumCsys_MultiMethodResetPointNormalTwoLinesThreePlanesAndDynamicSync) {
+    // Build an off-origin block [500..600] x [200..260] x [40..70]
+    auto blk = ModelingOps::makeBlock({500.0, 200.0, 40.0}, 100.0, 60.0, 30.0);
+    ASSERT_TRUE(blk.ok());
+    add(*blk.value);
+    ASSERT_EQ(window.partDoc().activeBodies().size(), 1u);
+    const SceneBodyObject& b = window.partDoc().activeBodies().front();
+    const std::size_t initialFeatureCount = window.partDoc().features().size();
+
+    // Open UG_DATUM_CSYS and check zero elision at 330 px across all 6 methods
+    window.executeCommand("UG_DATUM_CSYS");
+    auto* p = window.blockUiPanel();
+    ASSERT_EQ(p->activeCommandId(), "UG_DATUM_CSYS");
+    p->setFixedWidth(330);
+    for (int m = 0; m < 6; ++m) {
+        p->setEnumIndex("csysMethod", m);
+        QApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        for (auto* c : p->findChildren<QComboBox*>()) {
+            if (!c->isVisible()) continue;
+            QStyleOptionComboBox opt;
+            opt.initFrom(c);
+            auto rect = c->style()->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxEditField, c);
+            EXPECT_LE(c->fontMetrics().horizontalAdvance(c->currentText()), rect.width()) << c->currentText().toStdString();
+        }
+    }
+
+    // Mode 0: Dynamic 3D WCS triad drag syncs live to ox/oy/oz and resets primary Datum CSYS in-place
+    p->setEnumIndex("csysTarget", 0); // Reset primary Datum CSYS
+    p->setEnumIndex("csysMethod", 0);
+    CoordinateSystem dragged = CoordinateSystem::worldXY();
+    dragged.origin = {550.0, 230.0, 55.0};
+    emit window.viewport3D()->wcsFrameChanged(dragged);
+    EXPECT_NEAR(p->evalDouble("ox", window.partDoc().expressions()), 550.0, 1e-3);
+    EXPECT_NEAR(p->evalDouble("oy", window.partDoc().expressions()), 230.0, 1e-3);
+    EXPECT_NEAR(p->evalDouble("oz", window.partDoc().expressions()), 55.0, 1e-3);
+    emit p->okRequested();
+    EXPECT_EQ(window.partDoc().features().size(), initialFeatureCount);
+    EXPECT_NEAR((window.partDoc().activeDatums().front().csys.origin - Vec3{550.0, 230.0, 55.0}).length(), 0.0, 1e-4);
+
+    // Find top (+Z), +X, and +Y planar faces, and two perpendicular top edges meeting at (600, 260, 70)
+    int topFace = 0, posXFace = 0, posYFace = 0;
+    for (int fi = 1; fi <= b.brep.faceCount(); ++fi) {
+        const auto info = b.brep.inspectFace(fi);
+        if (info.outwardNormal.z > 0.95) topFace = fi;
+        else if (info.outwardNormal.x > 0.95) posXFace = fi;
+        else if (info.outwardNormal.y > 0.95) posYFace = fi;
+    }
+    ASSERT_GT(topFace, 0);
+    ASSERT_GT(posXFace, 0);
+    ASSERT_GT(posYFace, 0);
+
+    int topEdgeAlongX = 0, topEdgeAlongY = 0;
+    for (int ei = 1; ei <= b.brep.edgeCount(); ++ei) {
+        const auto info = b.brep.inspectEdge(ei);
+        if (std::abs(info.midPt.z - 70.0) < 1e-3) {
+            if (std::abs(info.midPt.y - 200.0) < 1e-3 && std::abs(info.midTangent.x) > 0.95) topEdgeAlongX = ei;
+            if (std::abs(info.midPt.x - 500.0) < 1e-3 && std::abs(info.midTangent.y) > 0.95) topEdgeAlongY = ei;
+        }
+    }
+    ASSERT_GT(topEdgeAlongX, 0);
+    ASSERT_GT(topEdgeAlongY, 0);
+
+    // Mode 1: Point + Normal (top face normal +Z, custom point (512, 218, 70))
+    window.executeCommand("UG_DATUM_CSYS");
+    p->setEnumIndex("csysTarget", 0);
+    p->setEnumIndex("csysMethod", 1);
+    for (auto* c : p->findChildren<SelectionCollectorWidget*>()) {
+        if (c->slotKey() == "csysZRef") c->setSelectedRefs({faceRef(b, topFace)});
+        if (c->slotKey() == "csysOriginRef") c->setSelectedRefs({point({512.0, 218.0, 70.0})});
+    }
+    emit p->okRequested();
+    const auto d1 = window.partDoc().activeDatums().front().csys;
+    EXPECT_NEAR((d1.origin - Vec3{512.0, 218.0, 70.0}).length(), 0.0, 1e-4);
+    EXPECT_NEAR(d1.zAxis.z, 1.0, 1e-6);
+
+    // Mode 2: Two Lines (topEdgeAlongX & topEdgeAlongY meeting at corner (500, 200, 70))
+    window.executeCommand("UG_DATUM_CSYS");
+    p->setEnumIndex("csysTarget", 0);
+    p->setEnumIndex("csysMethod", 2);
+    for (auto* c : p->findChildren<SelectionCollectorWidget*>()) {
+        if (c->slotKey() == "csysLine1Ref") c->setSelectedRefs({edgeRef(b, topEdgeAlongX)});
+        if (c->slotKey() == "csysLine2Ref") c->setSelectedRefs({edgeRef(b, topEdgeAlongY)});
+    }
+    emit p->okRequested();
+    const auto d2 = window.partDoc().activeDatums().front().csys;
+    EXPECT_NEAR((d2.origin - Vec3{500.0, 200.0, 70.0}).length(), 0.0, 1e-4);
+    EXPECT_NEAR(d2.xAxis.x, 1.0, 1e-5);
+    EXPECT_NEAR(d2.yAxis.y, 1.0, 1e-5);
+    EXPECT_NEAR(d2.zAxis.z, 1.0, 1e-5);
+
+    // Mode 3: Three Planes Corner Intersection (+Z=70, +X=600, +Y=260 -> corner (600, 260, 70))
+    window.executeCommand("UG_DATUM_CSYS");
+    p->setEnumIndex("csysTarget", 0);
+    p->setEnumIndex("csysMethod", 3);
+    for (auto* c : p->findChildren<SelectionCollectorWidget*>()) {
+        if (c->slotKey() == "csysTriRefs") {
+            c->setSelectedRefs({faceRef(b, topFace), faceRef(b, posXFace), faceRef(b, posYFace)});
+        }
+    }
+    emit p->okRequested();
+    const auto d3 = window.partDoc().activeDatums().front().csys;
+    EXPECT_NEAR((d3.origin - Vec3{600.0, 260.0, 70.0}).length(), 0.0, 1e-4);
+    EXPECT_NEAR(d3.xAxis.cross(d3.yAxis).dot(d3.zAxis), 1.0, 1e-6);
+}
+
+TEST_F(V42, AssemblyToModeling_DoubleClickSubAssemblyAndWorkbenchSwitchEnterInContextWorkPart) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString stepPath = dir.filePath("subassy_switch.stp");
+    ASSERT_TRUE(writeOffOriginCreoStyleStepAssembly(stepPath));
+
+    window.openDocumentPath(stepPath, false);
+    const int assyTabIdx = window.activeDocumentTabIndex();
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    ASSERT_FALSE(window.isInContextWorkPart());
+
+    auto* assyTree = window.findChild<QTreeWidget*>("UgAssemblyNavigator");
+    ASSERT_NE(assyTree, nullptr);
+    QTreeWidgetItem* subAssyItem = nullptr;
+    for (QTreeWidgetItemIterator it(assyTree); *it; ++it) {
+        const SafeTag tag = (*it)->data(0, Qt::UserRole).toULongLong();
+        if (const auto* comp = window.assyDoc().findComponent(tag); comp && comp->isSubAssemblyNode) {
+            subAssyItem = *it;
+            break;
+        }
+    }
+    ASSERT_NE(subAssyItem, nullptr);
+
+    // 1. Double-clicking a minimal sub-assembly activates its leaf component into In-Context Modeling!
+    emit assyTree->itemDoubleClicked(subAssyItem, 0);
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+    EXPECT_TRUE(window.isInContextWorkPart());
+    EXPECT_EQ(window.activeDocumentTabIndex(), assyTabIdx);
+    EXPECT_FALSE(window.partDoc().activeBodies().empty());
+    auto* retBtn = window.findChild<QPushButton*>("ReturnToAssemblyNavBtn");
+    ASSERT_NE(retBtn, nullptr);
+    EXPECT_FALSE(retBtn->isHidden());
+
+    // 2. Return to parent assembly cleanly
+    window.executeCommand("UG_ASSY_RETURN_PARENT");
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    EXPECT_FALSE(window.isInContextWorkPart());
+    EXPECT_TRUE(retBtn->isHidden());
+
+    // 3. Clicking Modeling workbench button directly while viewing a loaded Assembly tab stays on that tab in-context!
+    window.switchWorkbench(AppWorkbench::Modeling);
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+    EXPECT_TRUE(window.isInContextWorkPart());
+    EXPECT_EQ(window.activeDocumentTabIndex(), assyTabIdx);
+
+    window.executeCommand("UG_ASSY_RETURN_PARENT");
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    EXPECT_FALSE(window.isInContextWorkPart());
+}
+
+TEST_F(V42, RealCustomerLcdAssemblyStep_OpensCleanlyCentersCsysAndEntersWorkPartModeling) {
+    const QString lcdStep = QStringLiteral("Z:/Supply Chain/eric/yg2601_lcd_assy_261111.stp");
+    if (!QFileInfo::exists(lcdStep)) GTEST_SKIP() << "Read-only customer LCD assembly fixture is unavailable";
+
+    window.openDocumentPathAsync(lcdStep, false);
+    ASSERT_TRUE(window.waitForPendingImport(180000));
+    EXPECT_FALSE(window.viewport3D()->importProgressState().failed)
+        << window.viewport3D()->importProgressState().detailError.toStdString();
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    EXPECT_GE(window.assyDoc().components().size(), 25u);
+
+    const BoundingBox3D worldBb = window.assyDoc().computeWorldBoundingBox();
+    ASSERT_TRUE(worldBb.valid());
+    EXPECT_NEAR((window.assyDoc().referenceCsys().origin - worldBb.center()).length(), 0.0, 1e-3);
+
+    // Find a minimal sub-assembly node (e.g. BC_ASM_6_ASM / TP_PCBA_ASSY_ASM) and activate in-context modeling
+    SafeTag subAssyTag = kNullTag;
+    for (const auto& c : window.assyDoc().components()) {
+        if (c.isSubAssemblyNode && window.resolveEditableLeafComponent(c.instanceTag) != kNullTag) {
+            subAssyTag = c.instanceTag;
+            break;
+        }
+    }
+    ASSERT_NE(subAssyTag, kNullTag);
+    auto* assyTree = window.findChild<QTreeWidget*>("UgAssemblyNavigator");
+    ASSERT_NE(assyTree, nullptr);
+    QTreeWidgetItem* subItem = nullptr;
+    for (QTreeWidgetItemIterator it(assyTree); *it; ++it) {
+        if ((*it)->data(0, Qt::UserRole).toULongLong() == subAssyTag) {
+            subItem = *it;
+            break;
+        }
+    }
+    ASSERT_NE(subItem, nullptr);
+    const int assyTabIdx = window.activeDocumentTabIndex();
+    emit assyTree->itemDoubleClicked(subItem, 0);
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+    EXPECT_TRUE(window.isInContextWorkPart());
+    EXPECT_EQ(window.activeDocumentTabIndex(), assyTabIdx);
+    EXPECT_FALSE(window.partDoc().activeBodies().empty());
+
+    window.executeCommand("UG_ASSY_RETURN_PARENT");
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    EXPECT_FALSE(window.isInContextWorkPart());
+}
 } // namespace
 
 int main(int argc,char** argv) {

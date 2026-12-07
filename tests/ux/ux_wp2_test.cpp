@@ -89,7 +89,7 @@ TEST_F(UX_WP2, ToolbarDispatchesCommandsAndMirrorsHostState) {
     auto* orientation = button(QStringLiteral("ViewOrientation"));
     ASSERT_NE(orientation, nullptr);
     ASSERT_NE(orientation->menu(), nullptr);
-    EXPECT_EQ(orientation->menu()->actions().size(), 10);
+    EXPECT_EQ(orientation->menu()->actions().size(), 11);
     for (auto* action : orientation->menu()->actions()) {
         action->trigger();
         ASSERT_EQ(commands.size(), 1);
