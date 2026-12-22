@@ -61,7 +61,7 @@ QString normalized(QString text) {
 }
 
 QStringList recentCommands() {
-    return QSettings(QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"))
+    return QSettings(QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"))
         .value(QStringLiteral("finder/recent")).toStringList();
 }
 
@@ -280,7 +280,7 @@ void CommandFinderPopup::noteCommandUsed(const QString& id) {
     auto recent = recentCommands();
     recent.removeAll(cmd->id);
     recent.prepend(cmd->id);
-    QSettings(QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"))
+    QSettings(QSettings::defaultFormat(), QSettings::UserScope, QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"))
         .setValue(QStringLiteral("finder/recent"), recent.mid(0, 8));
     if (isVisible()) refreshResults();
 }

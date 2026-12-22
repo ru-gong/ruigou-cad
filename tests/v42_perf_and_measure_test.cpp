@@ -1033,7 +1033,12 @@ TEST_F(V42, AssemblyToModeling_DoubleClickSubAssemblyAndWorkbenchSwitchEnterInCo
 }
 
 TEST_F(V42, RealCustomerLcdAssemblyStep_OpensCleanlyCentersCsysAndEntersWorkPartModeling) {
-    const QString lcdStep = QStringLiteral("Z:/Supply Chain/eric/yg2601_lcd_assy_261111.stp");
+    QString lcdStep = QStringLiteral("C:/Users/rea/Documents/rea/new-ug/test-fixtures/yg2601_lcd_assy_261111.stp");
+    if (!QFileInfo::exists(lcdStep)) {
+        const QString relCandidate = QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("../../../test-fixtures/yg2601_lcd_assy_261111.stp"));
+        if (QFileInfo::exists(relCandidate)) lcdStep = QFileInfo(relCandidate).absoluteFilePath();
+    }
     if (!QFileInfo::exists(lcdStep)) GTEST_SKIP() << "Read-only customer LCD assembly fixture is unavailable";
 
     window.openDocumentPathAsync(lcdStep, false);

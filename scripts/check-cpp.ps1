@@ -14,11 +14,16 @@ $env:TMP = $tmpDir
 
 $qtInc = Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\include'
 $occtInc = Join-Path $projRoot 'deps\occt\opencascade-8.0.2-vc14-64\inc'
-$vcpkgInc = 'Z:\Supply Chain\eric\new-ug\cad-dev\out\build-msvc-release\vcpkg_installed\x64-windows-static-md\include'
+$vcpkgInc = Join-Path $projRoot 'deps\vcpkg_installed\x64-windows-static-md\include'
+if (-not (Test-Path -LiteralPath $vcpkgInc)) {
+    $vcpkgInc = Join-Path (Split-Path -Parent $projRoot) 'cad-dev\out\build-msvc-release\vcpkg_installed\x64-windows-static-md\include'
+}
 $projInc = Join-Path $projRoot 'include'
+$genInc  = Join-Path $projRoot 'out\build-release\generated'
 
 $incArgs = @(
     "/I$projInc",
+    "/I$genInc",
     "/I$occtInc",
     "/I$vcpkgInc",
     "/I$qtInc",

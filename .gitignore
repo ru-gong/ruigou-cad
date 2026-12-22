@@ -1,4 +1,4 @@
-# Build & dependency artifacts (stored locally or on Z:, never in Git)
+# Build & dependency artifacts (stored locally, never in Git)
 out/
 build/
 build-*/

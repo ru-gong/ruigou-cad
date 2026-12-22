@@ -21,7 +21,8 @@ class UX_WP3 : public ::testing::Test {
 protected:
     DrawingSheet sheet;
     DraftingCanvas canvas;
-    QSettings settings{QStringLiteral("UGNXStudio"), QStringLiteral("Studio4")};
+    QSettings settings{QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("UGNXStudio"), QStringLiteral("Studio4")};
     const QString hintKey = QStringLiteral("drafting/hoverHintCount");
     QVariant savedHintCount;
 
@@ -310,6 +311,7 @@ TEST_F(UX_WP3, SectionAndDetailStartOnTheSelectedView) {
 TEST_F(UX_WP3, HoverHintsStopAfterThreeEntriesAndPanningRepositionsTheActionBar) {
     addView(1, Orientation::Front, {160, 185});
     settings.setValue(hintKey, 0);
+    settings.sync();
     auto move = [&](Vec2 mm) {
         const QPoint pos = paper(mm.x, mm.y);
         QMouseEvent event(QEvent::MouseMove, pos, canvas.mapToGlobal(pos), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
@@ -319,6 +321,7 @@ TEST_F(UX_WP3, HoverHintsStopAfterThreeEntriesAndPanningRepositionsTheActionBar)
         move({60, 220});
         move({160, 185});
         move({161, 185});
+        settings.sync();
         EXPECT_EQ(settings.value(hintKey).toInt(), std::min(i + 1, 3));
     }
     click({160, 185});

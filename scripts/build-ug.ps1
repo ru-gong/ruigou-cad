@@ -18,7 +18,7 @@ $origTemp = $env:TEMP
 $origTmp = $env:TMP
 . (Join-Path $ToolchainRoot 'build\v143-17.14.45\local-v143-env.ps1')
 
-# Redirect compiler/linker temp files onto Z: so C: disk space is preserved
+# Keep compiler/linker temp files isolated inside project out\tmp
 $env:TEMP = $tmpDir
 $env:TMP = $tmpDir
 
@@ -43,10 +43,10 @@ $tpBins  = @(
     (Join-Path $tpRoot 'draco-1.4.1-vc14-64\bin')
 )
 
-Write-Host "=== Configuring $productZh (RuiGou CAD) (Release) on Z: ==="
+Write-Host "=== Configuring $productZh (RuiGou CAD) (Release) in $buildDir ==="
 & $cmakeExe -S $projRoot -B $buildDir -G Ninja `
     -DCMAKE_MAKE_PROGRAM="$($ninjaExe.Replace('\','/'))" `
-    "-DCMAKE_RC_COMPILER=$((Get-Command rc.exe -ErrorAction Stop).Source)" `
+    "-DCMAKE_RC_COMPILER=$(((Get-Command rc.exe -ErrorAction Stop).Source).Replace('\','/'))" `
     -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
@@ -115,8 +115,9 @@ Copy-Item (Join-Path $ToolchainRoot 'tools\Qt\6.10.3\msvc2022_64\bin\Qt6Test.dll
 
 if ($RunTests) {
     Write-Host "=== Running UX Acceptance Test Suite ==="
-    $env:TEMP = $origTemp
-    $env:TMP = $origTmp
+    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    $env:TEMP = $tmpDir
+    $env:TMP = $tmpDir
     $env:QT_QPA_PLATFORM = 'windows'
     & (Join-Path $buildDir 'ugnx_ux_tests.exe')
     if ($LASTEXITCODE -ne 0) { throw "UX test suite failed ($LASTEXITCODE)" }

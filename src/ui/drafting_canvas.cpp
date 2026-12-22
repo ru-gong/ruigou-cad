@@ -3908,7 +3908,8 @@ void DraftingCanvas::updateViewHover(int index) {
     hoveredViewIndex_ = index;
     showHoverHint_ = false;
     if (index < 0) return;
-    QSettings settings(QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"));
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope,
+                       QStringLiteral("UGNXStudio"), QStringLiteral("Studio4"));
     const QString key = QStringLiteral("drafting/hoverHintCount");
     const int count = settings.value(key, 0).toInt();
     if (count < 3) {

@@ -23,6 +23,8 @@
 
 #include <QApplication>
 #include <QMenuBar>
+#include <QSettings>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <filesystem>
 #include <fstream>
@@ -1057,6 +1059,11 @@ TEST(V4_Stage4_AssemblyDraftingAndDiagnostics, MakeWorkPartBoltPatternWaveDofDra
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    QTemporaryDir settingsDir;
+    if (!settingsDir.isValid()) return 2;
+    QStandardPaths::setTestModeEnabled(true);
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

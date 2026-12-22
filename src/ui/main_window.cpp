@@ -1469,7 +1469,7 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
     docTabs_.push_back({"drawing_0", sheet.sheetName, WorkspaceTabKind::Drawing, 0, -1, 0});
 
     recentFileWrites_.setMaxThreadCount(1);
-    QSettings prefs("UGNXStudio", "Studio4");
+    QSettings prefs(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4");
     themeMode_ = prefs.value("ui/darkTheme", false).toBool() ? ThemeMode::HorizonDark : ThemeMode::HorizonLight;
     defaultUnits_ = prefs.value("model/inchUnits", false).toBool() ? UnitSystem::InchPoundSecond : UnitSystem::MillimeterGramSecond;
     gridSpacingMm_ = prefs.value("model/moveGridMm", 0.0).toDouble();
@@ -10702,7 +10702,7 @@ void MainWindow::editPreferences(bool visualization) {
     form.addRow("视觉样式", &style);
     QCheckBox rotate("绕光标旋转"), invert("反转滚轮缩放方向"), ortho("平行正交投影"), section("默认启用动态截面");
     QCheckBox cursorBadge(QStringLiteral("显示光标旁的选择提示"));
-    cursorBadge.setChecked(QSettings("UGNXStudio", "Studio4").value("ui/cursorBadge", true).toBool());
+    cursorBadge.setChecked(QSettings(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4").value("ui/cursorBadge", true).toBool());
     rotate.setChecked(viewport3D_->rotateAboutCursor());
     invert.setChecked(viewport3D_->isWheelZoomInverted());
     ortho.setChecked(viewport3D_->isOrthographicProjection());
@@ -10741,7 +10741,7 @@ void MainWindow::editPreferences(bool visualization) {
     sectionCheck_->setChecked(defaultSection_);
     viewport3D_->setDynamicSectionEnabled(defaultSection_, viewport3D_->sectionPlane());
     if (!suppressPromptsForTests_) {
-        QSettings prefs("UGNXStudio", "Studio4");
+        QSettings prefs(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4");
         prefs.setValue("ui/darkTheme", themeMode_ == ThemeMode::HorizonDark);
         prefs.setValue("ui/cursorBadge", cursorBadge.isChecked());
         prefs.setValue("mouse/rotateAboutCursor", rotate.isChecked());

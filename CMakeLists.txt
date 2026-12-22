@@ -62,9 +62,13 @@ set(OCCT_TOOLKITS
 find_package(Threads REQUIRED)
 
 if(WIN32)
-    # Windows pinned toolchain & prebuilt OCCT / vcpkg static dependencies
+    # Windows pinned toolchain & prebuilt OCCT / vcpkg static dependencies (100% local self-contained)
     set(UGNX_OCCT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/deps/occt/opencascade-8.0.2-vc14-64" CACHE PATH "OCCT 8.0.2 root")
-    set(UGNX_VCPKG_INSTALLED "Z:/Supply Chain/eric/new-ug/cad-dev/out/build-msvc-release/vcpkg_installed/x64-windows-static-md" CACHE PATH "vcpkg static headers root")
+    set(_UGNX_DEFAULT_VCPKG "${CMAKE_CURRENT_SOURCE_DIR}/deps/vcpkg_installed/x64-windows-static-md")
+    if(NOT EXISTS "${_UGNX_DEFAULT_VCPKG}/include")
+        set(_UGNX_DEFAULT_VCPKG "${CMAKE_CURRENT_SOURCE_DIR}/../cad-dev/out/build-msvc-release/vcpkg_installed/x64-windows-static-md")
+    endif()
+    set(UGNX_VCPKG_INSTALLED "${_UGNX_DEFAULT_VCPKG}" CACHE PATH "vcpkg static headers root")
     set(UGNX_QT_ROOT "C:/Users/rea/Documents/rea/cad/tools/Qt/6.10.3/msvc2022_64" CACHE PATH "Qt 6.10.3 MSVC root")
 
     find_package(Qt6 6.10.3 EXACT CONFIG REQUIRED

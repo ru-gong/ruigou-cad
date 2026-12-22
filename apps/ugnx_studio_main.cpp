@@ -904,7 +904,7 @@ void captureV41UxSuite(MainWindow& win, const QDir& dir) {
     win.setInteractivePromptsSuppressed(true);
     auto restore = qScopeGuard([&] { win.setInteractivePromptsSuppressed(previous); });
 
-    if (QSettings("UGNXStudio", "Studio4").value("ui/darkTheme", false).toBool())
+    if (QSettings(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4").value("ui/darkTheme", false).toBool())
         trigger(win, "UG_UI_THEME_TOGGLE");
     win.switchWorkbench(AppWorkbench::Gateway);
     settle(150);

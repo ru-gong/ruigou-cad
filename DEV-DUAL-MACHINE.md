@@ -33,10 +33,12 @@ cd ruigou-cad
 
 ---
 
-## 二、在 Windows 主机编译与打包离线分发包
+## 二、在 Windows 主机本机编译与打包离线分发包
 
-在 Windows PowerShell 中执行：
+本机工程根目录位于 `C:\Users\rea\Documents\rea\new-ug\ug-nx-studio`。在 Windows PowerShell 中执行：
 ```powershell
+cd C:\Users\rea\Documents\rea\new-ug\ug-nx-studio
+
 # 编译 Release + 跑全套测试 + 生成免安装离线包 out\RuiGouCAD-<版本>-win64.zip
 powershell -ExecutionPolicy Bypass -File .\scripts\build-ug.ps1 -RunTests -PackageRelease
 
