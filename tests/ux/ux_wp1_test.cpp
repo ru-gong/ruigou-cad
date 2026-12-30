@@ -226,6 +226,7 @@ TEST(UX_WP1, KeyboardAndExpressionMenuUseCurrentContext) {
         group,QStringLiteral("count"),QStringLiteral("复制数量 (1–20)"),QStringLiteral("19"),{}));
     ASSERT_NE(count,nullptr);
     panel.activateWindow();
+    if (!panel.isActiveWindow()) QApplication::setActiveWindow(&panel);
     QApplication::processEvents();
     count->setFocus();
     QTest::keyClick(count,Qt::Key_Up,Qt::ShiftModifier);
@@ -256,6 +257,7 @@ TEST(UX_WP1, WheelRequiresFocusAndScrubbingKeepsSubstepMotion) {
     auto* label = edit->parentWidget()->findChild<ScrubLabel*>();
     ASSERT_NE(label,nullptr);
     panel.activateWindow();
+    if (!panel.isActiveWindow()) QApplication::setActiveWindow(&panel);
     QApplication::processEvents();
     panel.setFocus();
     auto wheel = [&](int delta) {

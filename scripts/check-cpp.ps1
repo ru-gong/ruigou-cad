@@ -44,13 +44,17 @@ $defArgs = @(
     '/D_USE_MATH_DEFINES',
     '/DOCCT_NO_DEPRECATED',
     '/D_ENABLE_EXTENDED_ALIGNED_STORAGE',
+    '/DNDEBUG',
     '/DQT_NO_DEBUG'
 )
 
 foreach ($src in $SourceFiles) {
     $fullPath = if ([System.IO.Path]::IsPathRooted($src)) { $src } else { Join-Path $projRoot $src }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        throw "C++ input file not found: $fullPath"
+    }
     Write-Host "=== Type-checking $fullPath ==="
-    & cl.exe /nologo /Zs /std:c++20 /Zc:__cplusplus /permissive- /utf-8 /EHsc /MD /W3 /wd4996 /wd4251 /wd4275 /wd26812 @defArgs @incArgs $fullPath
+    & cl.exe /nologo /Zs /TP /std:c++20 /Zc:__cplusplus /permissive- /utf-8 /EHsc /MD /W3 /wd4996 /wd4251 /wd4275 /wd26812 @defArgs @incArgs $fullPath
     if ($LASTEXITCODE -ne 0) {
         throw "Syntax/type check failed for $fullPath (exit $LASTEXITCODE)"
     }

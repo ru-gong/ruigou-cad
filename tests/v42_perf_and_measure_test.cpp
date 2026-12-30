@@ -13,6 +13,7 @@
 #include <Quantity_Color.hxx>
 #include <QToolButton>
 #include <QApplication>
+#include <QSurfaceFormat>
 #include <QFileInfo>
 #include <QSettings>
 #include <QSignalSpy>
@@ -129,6 +130,7 @@ protected:
         window.resize(1400,950);
         window.show();
         window.activateWindow();
+        if (!window.isActiveWindow()) QApplication::setActiveWindow(&window);
         QApplication::processEvents();
         QSettings().setValue("measure/lastMode",0);
         controller=window.measureController();
@@ -310,10 +312,16 @@ TEST_F(V42, VectorConstructor_All7MethodsReverseAndAutoAdvance) {
     EXPECT_TRUE(second->isExpanded());
     second->setMethod(VectorMethod::Components);
     auto components=second->findChildren<ExpressionSpinEdit*>();
-    for (auto* field:components) if (field->property("vectorComponent").toBool())
-        field->setText(field->accessibleName()=="I"?"1":"0");
-    ASSERT_FALSE(components.empty());
-    emit components.front()->editingFinished();
+    ExpressionSpinEdit* iField=nullptr;
+    for (auto* field:components) if (field->property("vectorComponent").toBool()) {
+        if (field->accessibleName()=="I") iField=field;
+        field->setText(field->accessibleName()=="I"?"2 * 3":"0");
+    }
+    ASSERT_NE(iField,nullptr);
+    emit iField->editingFinished();
+    EXPECT_EQ(iField->text(),"2 * 3");
+    EXPECT_DOUBLE_EQ(second->componentsIJK().x,6);
+    EXPECT_NEAR(second->result().dir.x,1,1e-8);
     const double before=ov().primaryValueMm;
     EXPECT_NEAR(before,63.4349488,1e-5);
     emit window.viewport3D()->vectorArrowDoubleClicked("ang.v1");
@@ -344,6 +352,54 @@ TEST_F(V42, VectorConstructor_All7MethodsReverseAndAutoAdvance) {
     EXPECT_GT(a->result().dir.z,.999);
 }
 
+
+TEST_F(V42, CylindricalFaces_SameSolidWallAndPerpendicularAxes) {
+    const auto cylinder=ModelingOps::makeCylinder({},10,20);
+    ASSERT_TRUE(cylinder.ok());
+    HoleParams bore;
+    bore.diameterMm=6;
+    bore.centers={{0,0,20}};
+    bore.throughAll=true;
+    const auto tube=ModelingOps::makeHoles(*cylinder.value,bore);
+    ASSERT_TRUE(tube.ok()) << tube.message;
+    const auto tubeTag=add(*tube.value);
+    // Rotate around X so the two outer faces have parallel normals at
+    // their mid-UV samples, while their axes are perpendicular.
+    auto rotation=RigidTransform::axisAngle({}, {1,0,0},pi/2);
+    rotation.trans={30,0,0};
+    const auto crossTag=add(cylinder.value->transformed(rotation));
+    const auto* sleeve=window.partDoc().findBody(tubeTag);
+    const auto* cross=window.partDoc().findBody(crossTag);
+    ASSERT_NE(sleeve,nullptr);
+    ASSERT_NE(cross,nullptr);
+    int inner=0,outer=0;
+    for (int i=1;i<=sleeve->brep.faceCount();++i) {
+        const auto info=sleeve->brep.inspectFaceFast(i);
+        if (info.kind!=AnalyticSurfaceKind::Cylinder) continue;
+        if (std::abs(info.radius-3)<1e-6) inner=i;
+        if (std::abs(info.radius-5)<1e-6) outer=i;
+    }
+    const int side=faceOfKind(*cross,AnalyticSurfaceKind::Cylinder);
+    ASSERT_GT(inner,0);
+    ASSERT_GT(outer,0);
+    ASSERT_GT(side,0);
+    const auto outside=faceRef(*sleeve,outer);
+    const auto inside=faceRef(*sleeve,inner);
+    const auto transverse=faceRef(*cross,side);
+    open();
+    panel->setEnumIndex("dist.method",3);
+    set("dist.obj1",{outside});
+    set("dist.obj2",{inside});
+    expectValue(0);
+    EXPECT_TRUE(std::any_of(ov().labels.begin(),ov().labels.end(),[](const auto& l){
+        return l.main.contains("最小壁厚 2.00");
+    }));
+    controller->switchMode(M::Angle);
+    panel->setEnumIndex("ang.method",2);
+    set("ang.obj1",{outside});
+    set("ang.obj2",{transverse});
+    expectValue(90);
+}
 
 TEST_F(V42, SixMeasureModes_AccuracyAndViewportOverlayV2Primitives) {
     auto box=ModelingOps::makeBlock({0,0,0},10,20,30);
@@ -382,7 +438,7 @@ TEST_F(V42, SixMeasureModes_AccuracyAndViewportOverlayV2Primitives) {
     EXPECT_TRUE(ov().hasCenterAxis);
     EXPECT_NEAR((ov().centerA-ov().centerB).length(),20,1e-6);
     ASSERT_FALSE(ov().labels.empty());
-    EXPECT_TRUE(std::any_of(ov().labels.begin(),ov().labels.end(),[](const auto& l){return l.main.contains("最小壁厚 10.00");}));
+    EXPECT_TRUE(std::any_of(ov().labels.begin(),ov().labels.end(),[](const auto& l){return l.main.contains("最小间隙 10.00");}));
     const auto plane=faceRef(block,1);
     panel->setEnumIndex("dist.method",4);
     set("dist.obj1",{point(plane.exactPickPoint+plane.direction*7)});set("dist.obj2",{plane});
@@ -1085,6 +1141,14 @@ TEST_F(V42, RealCustomerLcdAssemblyStep_OpensCleanlyCentersCsysAndEntersWorkPart
 } // namespace
 
 int main(int argc,char** argv) {
+    QSurfaceFormat glFmt;
+    glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+    glFmt.setVersion(3, 3);
+    glFmt.setProfile(QSurfaceFormat::CoreProfile);
+    glFmt.setDepthBufferSize(24);
+    glFmt.setStencilBufferSize(8);
+    glFmt.setSamples(4);
+    QSurfaceFormat::setDefaultFormat(glFmt);
     QApplication app(argc,argv);
     QTemporaryDir settings;
     if (!settings.isValid()) return 2;

@@ -138,6 +138,7 @@ TEST_F(UX_WP5, MenuCornersKeepAllFourteenActionsReachableAndChromeCompact) {
 
 TEST_F(UX_WP5, FinderShortcutAndQuestionMarkRespectTextFocus) {
     window->activateWindow();
+    if (!window->isActiveWindow()) QApplication::setActiveWindow(window.get());
     window->viewport3D()->setFocus();
     QApplication::processEvents();
     auto* edit = window->classicMenuBar()->cornerWidget(Qt::TopRightCorner)->findChild<QLineEdit*>();
@@ -298,7 +299,7 @@ TEST_F(UX_WP5, DuplicateNamesSurviveSaveAndDirtyStateFollowsEdits) {
     EXPECT_TRUE(tabs->tabToolTip(second).contains(path));
     WorkspaceBundle archive;
     ASSERT_TRUE(WorkspaceArchive::loadBundleFromFile(path.toStdString(), archive, &error)) << error;
-    ASSERT_EQ(archive.tabs.size(), tabs->count());
+    ASSERT_EQ(archive.tabs.size(), static_cast<std::size_t>(tabs->count()));
     EXPECT_EQ(archive.tabs[first].title, "dup");
     EXPECT_EQ(archive.tabs[second].title, "dup");
     ASSERT_TRUE(window->loadWorkspaceFromFile(path.toStdString(), &error)) << error;

@@ -128,7 +128,12 @@ if ($RunTests) {
     Write-Host "=== Running v4.2 Measurement and Performance Tests ==="
     & (Join-Path $buildDir 'ugnx_v42_tests.exe')
     if ($LASTEXITCODE) { throw "v4.2 suite failed ($LASTEXITCODE)" }
-    & $ctestExe --test-dir $buildDir --output-on-failure
+    Write-Host "=== Running Business Scenario Tests ==="
+    & (Join-Path $buildDir 'ugnx_business_tests.exe')
+    if ($LASTEXITCODE -ne 0) { throw "Business scenario suite failed ($LASTEXITCODE)" }
+
+    # Run the static brand gate and any other registered tests exactly once.
+    & $ctestExe --test-dir $buildDir --output-on-failure --no-tests=error -E '^ugnx_(ux|full|v42|business)_tests$'
     if ($LASTEXITCODE) { throw "CTest failed ($LASTEXITCODE)" }
 }
 

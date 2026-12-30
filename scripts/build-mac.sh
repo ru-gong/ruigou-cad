@@ -42,7 +42,7 @@ fi
 
 BREW_PREFIX="$(brew --prefix)"
 MISSING_PKGS=()
-for formula in cmake ninja qt opencascade nlohmann-json googletest; do
+for formula in cmake ninja qt opencascade eigen nlohmann-json googletest; do
     if [[ ! -d "${BREW_PREFIX}/opt/${formula}" ]]; then
         MISSING_PKGS+=("$formula")
     fi
@@ -51,6 +51,11 @@ done
 if (( ${#MISSING_PKGS[@]} > 0 )); then
     echo "=== Installing missing Homebrew dependencies: ${MISSING_PKGS[*]} ==="
     brew install "${MISSING_PKGS[@]}"
+fi
+
+if [[ ! -e "${BREW_PREFIX}/opt/opencascade/lib/libTKHelix.dylib" ]]; then
+    echo "=== Upgrading OpenCASCADE to 8.x (TKHelix required) ==="
+    brew upgrade opencascade
 fi
 
 python3 "${SCRIPT_DIR}/check-brand.py" --root "${PROJ_ROOT}" --strict

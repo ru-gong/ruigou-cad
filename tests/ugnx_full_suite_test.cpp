@@ -22,12 +22,14 @@
 #include "ugnx/ui/main_window.h"
 
 #include <QApplication>
+#include <QSurfaceFormat>
 #include <QMenuBar>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <nlohmann/json.hpp>
 
 using namespace ugnx;
@@ -174,6 +176,13 @@ TEST(M3_ParametricFrecModeling, FullFeatureChainRegenerationRollbackAndPersisten
     FeatureRecord holeRec;
     holeRec.kind = FeatureKind::Hole;
     holeRec.name = "沉头孔(3)";
+    // The saved center defines the drill axis. The entry plane must follow the extrusion.
+    const auto& stock = *part.primarySolidBody();
+    for (int i = 1; i <= stock.brep.faceCount(); ++i) {
+        if (stock.brep.inspectFace(i).outwardNormal.z > 0.999)
+            holeRec.topoRefs.push_back(stock.brep.makeFaceRef(i, stock.ownerFeatureTag));
+    }
+    ASSERT_EQ(holeRec.topoRefs.size(), 1u);
     holeRec.paramsJson = nlohmann::json{
         {"holeType", static_cast<int>(HoleType::Counterbore)},
         {"diameterMm", 16.0}, {"depthMm", 50.0}, {"throughAll", true},
@@ -181,24 +190,32 @@ TEST(M3_ParametricFrecModeling, FullFeatureChainRegenerationRollbackAndPersisten
         {"centers", {{0.0, 0.0, 40.0}}}, {"axisDirection", {0.0, 0.0, -1.0}}
     }.dump();
     part.addFeature(std::move(holeRec), true);
-    const double volWithHole = AnalysisOps::computeMassProperties(part.primarySolidBody()->brep).volumeMm3;
-    EXPECT_LT(volWithHole, volBefore - 3000.0);
+    auto checkCounterbore = [](const PartDocument& doc, double height) {
+        ASSERT_NE(doc.primarySolidBody(), nullptr);
+        const double removedHoleVolume = std::numbers::pi * (13 * 13 * 8 + 8 * 8 * (height - 8));
+        EXPECT_NEAR(AnalysisOps::computeMassProperties(doc.primarySolidBody()->brep).volumeMm3,
+                    100 * 60 * height - removedHoleVolume, 0.01);
+    };
+    ASSERT_NO_FATAL_FAILURE(checkCounterbore(part, 40));
 
     part.pushUndoMark("修改高度表达式");
     ASSERT_TRUE(part.expressions().setExpression("box_h", "60").ok());
-    EXPECT_EQ(part.regenerateAll(nullptr), ErrorCode::Ok);
+    ASSERT_EQ(part.regenerateAll(nullptr), ErrorCode::Ok);
+    ASSERT_NO_FATAL_FAILURE(checkCounterbore(part, 60));
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 60.0, 1e-2);
 
     ASSERT_TRUE(part.performUndo());
+    ASSERT_NO_FATAL_FAILURE(checkCounterbore(part, 40));
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 40.0, 1e-2);
     ASSERT_TRUE(part.performRedo());
+    ASSERT_NO_FATAL_FAILURE(checkCounterbore(part, 60));
     EXPECT_NEAR(part.primarySolidBody()->brep.boundingBox().maxPt.z, 60.0, 1e-2);
 
     const std::string savedJson = part.serializeToJsonString();
     PartDocument reopened;
     std::string err;
     ASSERT_TRUE(reopened.deserializeFromJsonString(savedJson, &err)) << err;
-    ASSERT_NE(reopened.primarySolidBody(), nullptr);
+    ASSERT_NO_FATAL_FAILURE(checkCounterbore(reopened, 60));
     EXPECT_NEAR(reopened.primarySolidBody()->brep.boundingBox().maxPt.z, 60.0, 1e-2);
 }
 
@@ -262,8 +279,8 @@ TEST(M5_SheetMetalSmd, FormedEnclosureAndUnfoldedFlatPattern) {
     auto flat = SheetMetalOps::generateFlatPattern(sm);
     ASSERT_TRUE(flat.ok()) << flat.message;
     EXPECT_GE(flat.value->bendLines.size(), 2u);
-    EXPECT_GT(flat.value->blankWidthMm, 95.0);
-    EXPECT_GT(flat.value->blankHeightMm, 70.0);
+    EXPECT_NEAR(flat.value->blankWidthMm, 100.0, 0.05);
+    EXPECT_NEAR(flat.value->blankHeightMm, 103.047787, 0.05);
 }
 
 // ============================================================================
@@ -1058,6 +1075,14 @@ TEST(V4_Stage4_AssemblyDraftingAndDiagnostics, MakeWorkPartBoltPatternWaveDofDra
 }
 
 int main(int argc, char** argv) {
+    QSurfaceFormat glFmt;
+    glFmt.setRenderableType(QSurfaceFormat::OpenGL);
+    glFmt.setVersion(3, 3);
+    glFmt.setProfile(QSurfaceFormat::CoreProfile);
+    glFmt.setDepthBufferSize(24);
+    glFmt.setStencilBufferSize(8);
+    glFmt.setSamples(4);
+    QSurfaceFormat::setDefaultFormat(glFmt);
     QApplication app(argc, argv);
     QTemporaryDir settingsDir;
     if (!settingsDir.isValid()) return 2;

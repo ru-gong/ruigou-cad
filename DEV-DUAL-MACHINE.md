@@ -8,7 +8,7 @@
 
 ### 1. 安装 Homebrew 基础依赖（终端执行一次）
 ```bash
-brew install cmake ninja qt opencascade nlohmann-json googletest
+brew install cmake ninja qt opencascade eigen nlohmann-json googletest
 ```
 
 ### 2. 克隆您的 GitHub 私有仓库到 Mac 本机 SSD
