@@ -6,6 +6,7 @@
 #include "ugnx/drafting/pmi_gdt.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/sheet_metal_ops.h"
+#include <memory>
 #include <string>
 #include <optional>
 #include <vector>
@@ -14,6 +15,8 @@ class QPainter;
 class QTransform;
 
 namespace ugnx {
+
+namespace drafting_detail { struct ProjectionKey; }
 
 enum class DrawingSheetSize {
     A4_Landscape, // 297 x 210 mm
@@ -65,7 +68,12 @@ struct ProjectedLine2D {
     double endAngleRad = 0.0;
     // Original straight edge crossing both break planes, in projected model coordinates.
     std::optional<std::pair<Vec2, Vec2>> unbrokenModelEndpoints;
+    SafeTag sourceBodyTag = kNullTag;
+    SafeTag sourceCompTag = kNullTag;
+    int sourceEdgeIndex = 0;
+    double trueEdgeLengthMm = 0.0;
 };
+using ProjectedCurve2D = ProjectedLine2D;
 
 // GB/T 4457.4 Material-Specific Section Hatch Patterns
 enum class HatchPatternKind {
@@ -114,6 +122,8 @@ struct DraftingView {
     double breakVisualGapPaperMm = 6.0;
     bool breakAlongY = false; // Evaluated before shortening the projection
     bool useMaterialHatch = true;
+    // Runtime only. The projection itself lives in lines/localBounds2D.
+    std::shared_ptr<const drafting_detail::ProjectionKey> projectionKey;
     [[nodiscard]] Vec2 sheetToModelPoint(Vec2 sheetPoint) const;
     [[nodiscard]] Vec2 modelToSheetPoint(Vec2 modelPoint) const;
 };
@@ -145,7 +155,16 @@ struct DraftingDimension2D {
     std::string lowerTol;           // e.g. "0" or "-0.021"
     std::string overrideText;
     Vec2 angularVertexSheetMm{0.0, 0.0};
+    SafeTag anchorBodyTag = kNullTag;
+    SafeTag anchorComponentTag = kNullTag;
+    int anchorEdgeIndex = 0;
+    int anchorFaceIndexA = 0;
+    int anchorFaceIndexB = 0;
+    double trueModelValueMm = 0.0;
+    bool hasTrueModelAnchor = false;
+    bool isOrphaned = false;
 };
+using DrawingDimension = DraftingDimension2D;
 
 enum class DraftingSymbolKind {
     FeatureControlFrame, // 形位公差框格
@@ -166,6 +185,8 @@ struct DraftingSymbol2D {
     int balloonNumber = 1;
     FeatureControlFrame fcf;
     bool weldVGroove = false;
+    std::string balloonPrototypeKey;
+    bool autoBalloon = false;
 };
 
 struct TitleBlockInfo {
@@ -177,7 +198,7 @@ struct TitleBlockInfo {
     std::string scaleText = "1:1";
     std::string designer = "汝工";
     std::string checker = "—";
-    std::string dateText = "2026-12-06";
+    std::string dateText; // Legacy explicit date. Empty uses the sheet issue date.
     std::vector<std::string> technicalRequirements{
         "1. 未注线性尺寸公差按 GB/T 1804-m 级执行；",
         "2. 未注形位公差按 GB/T 1184-K 级执行；",
@@ -193,6 +214,11 @@ struct BomRow {
     int quantity = 1;
     double unitMassKg = 0.0;
     double totalMassKg = 0.0;
+    std::string prototypeKey;
+    std::string blankSizeMm;
+    double unitVolumeMm3 = 0.0;
+    double unitAreaMm2 = 0.0;
+    std::vector<SafeTag> componentTags;
 };
 
 struct DrawingSheet {
@@ -206,6 +232,12 @@ struct DrawingSheet {
     std::vector<DraftingDimension2D> dimensions;
     std::vector<DraftingSymbol2D> symbols;
     std::vector<BomRow> bomRows;
+    std::string sourceDocumentUuid;
+    std::string sourceDocumentName;
+    bool isAssemblySheet = false;
+    std::string stageCode = "S";
+    std::string issueDateIso;
+    bool thirdAngleProjection = false;
 
     [[nodiscard]] Vec2 paperDimensionsMm() const noexcept;
     [[nodiscard]] std::string serializeToJsonString(bool legacy = false) const;
@@ -215,12 +247,18 @@ struct DrawingSheet {
 class DraftingEngine {
 public:
     static std::string buildHoleAndThreadCalloutText(const PartDocument* part, double pickedRadiusModelMm);
+    // A confirmed unthreaded external rim has no hole callout. An unresolved
+    // rim gets only its measured diameter, never an inferred hole quantity.
+    static std::string buildHoleAndThreadCalloutText(const PartDocument* part, const DraftingView& view,
+                                                     const ProjectedLine2D& picked);
     static ErrorCode exportBomToCsv(const DrawingSheet& sheet, const std::string& filePath,
                                     std::string* errorOut = nullptr);
     static ErrorCode exportMultiSheetToPdf(const std::vector<DrawingSheet>& sheets, const std::string& filePath,
                                            std::string* errorOut = nullptr);
     static ErrorCode computeAssemblyViewProjection(DraftingView& view, const AssemblyDocument& assy,
                                                    const DraftingView* parentView = nullptr);
+    static ErrorCode computePartViewProjection(DraftingView& view, const PartDocument& part,
+                                               const DraftingView* parentView = nullptr);
     // Exact OCCT HLRBRep_Algo + BRepAlgoAPI_Section + Auto Circle/Cylinder Centerline Projection!
     static ErrorCode computeViewProjection(
         DraftingView& viewInOut,
@@ -252,12 +290,22 @@ public:
     // Production Vector Exports
     static ErrorCode exportSheetToDxf(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);
     static ErrorCode exportFlatPatternLaserDxf(const FlatPatternResult& flat, const std::string& filePath, std::string* errorOut = nullptr);
+    static ErrorCode exportFlatPatternToLaserDxf(const FlatPatternResult& flat, const std::string& filePath,
+                                                 std::string* errorOut = nullptr, bool pureCuttingOnly = false);
     static ErrorCode exportSheetToSvg(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);
     static ErrorCode exportSheetToPdf(const DrawingSheet& sheet, const std::string& filePath, std::string* errorOut = nullptr);
 };
 
 // The canvas and vector exporters use the same paper-space construction geometry.
 namespace drafting_detail {
+void bindSource(DrawingSheet& sheet, const PartDocument& part);
+void bindSource(DrawingSheet& sheet, const AssemblyDocument& assembly);
+std::string formatScaleRatio(double scale);
+std::string formatDimensionLabel(const DraftingDimension2D& dimension);
+std::string stageText(const DrawingSheet& sheet);
+std::string issueDate(const DrawingSheet& sheet);
+std::vector<BrepBody> assemblyBodies(const AssemblyDocument& assembly);
+bool anchorDimension(DraftingDimension2D& dimension, const DraftingView& view, const ProjectedLine2D& line);
 struct AnnotationGeometry {
     std::vector<std::vector<Vec2>> strokes;
     std::vector<std::pair<Vec2, std::string>> labels;

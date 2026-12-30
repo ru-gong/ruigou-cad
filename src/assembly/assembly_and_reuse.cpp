@@ -4,6 +4,7 @@
 #include "ugnx/core/standards_db.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/analysis_ops.h"
+#include "ugnx/kernel/cad_exchange.h"
 #include "ugnx/kernel/modeling_ops.h"
 #include "ugnx/kernel/tessellator.h"
 
@@ -20,6 +21,9 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
@@ -51,7 +55,9 @@
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -110,6 +116,17 @@ struct ComponentPath {
     }
 };
 
+BoundingBox3D worldBounds(const BoundingBox3D& local, const RigidTransform& pose) {
+    BoundingBox3D world;
+    if (!local.valid()) return world;
+    for (int mask = 0; mask < 8; ++mask) {
+        world.expand(pose.applyPoint({mask & 1 ? local.maxPt.x : local.minPt.x,
+                                     mask & 2 ? local.maxPt.y : local.minPt.y,
+                                     mask & 4 ? local.maxPt.z : local.minPt.z}));
+    }
+    return world;
+}
+
 bool canAddChild(const AssemblyDocument& doc, SafeTag parentTag) {
     if (!parentTag) return true;
     const auto* parent = doc.findComponent(parentTag);
@@ -126,9 +143,7 @@ bool availablePart(const AssemblyDocument& doc, const AssemblyComponent* comp) {
 
 RigidTransform localPlacement(const AssemblyDocument& doc, const AssemblyComponent& comp,
                               RigidTransform desiredWorld) {
-    if (doc.isExplodedViewActive()) desiredWorld.trans = desiredWorld.trans - comp.explosionOffset;
-    const auto* parent = doc.findComponent(comp.parentComponentTag);
-    return parent ? doc.effectiveTransform(*parent).inverse().compose(desiredWorld) : desiredWorld;
+    return doc.parentDesignWorldTransform(comp).inverse().compose(desiredWorld);
 }
 
 SafeTag copyOccurrence(AssemblyDocument& doc, const AssemblyComponent& seed,
@@ -346,231 +361,119 @@ struct PreparedMate {
     ResolvedMateAnchor anchorB;
 };
 
-int residualDimensionForMate(const AssemblyMate& m) noexcept {
-    switch (m.kind) {
-    case AssemblyMateKind::Fix: return 0;
-    case AssemblyMateKind::Touch: return 4;        // 3 normal/axis + 1 coplanar/tangent
-    case AssemblyMateKind::Align: return 6;        // 3 normal/axis + up to 3 collinear/coplanar
-    case AssemblyMateKind::Concentric: return 6;   // 3 axis + 3 perpendicular offset
-    case AssemblyMateKind::Distance: return 4;     // 3 normal + 1 signed distance
-    case AssemblyMateKind::Parallel: return 3;     // 3 normal/axis alignment
-    case AssemblyMateKind::Perpendicular: return 1;// nA . nB = 0
-    case AssemblyMateKind::Angle: return std::abs(std::sin(m.valueMmOrDeg * kPi / 180)) < 1e-10 ? 3 : 1;
-    case AssemblyMateKind::Center: return 6;       // 3 normal/axis + 3 center coincidence
-    }
-    return 0;
-}
+struct MateError {
+    double linearMm = 0.0;
+    double angularRad = 0.0;
 
-// Appends weighted residuals for LM and returns unweighted geometric max residual error
-double appendMateResiduals(
-    const AssemblyMate& mate,
-    const PreparedMate& pm,
-    const std::vector<RigidTransform>& xfs,
-    std::vector<double>* outResiduals) {
-    if (mate.kind == AssemblyMateKind::Fix || pm.compAIdx < 0 || pm.compBIdx < 0) {
-        return 0.0;
+    bool satisfied() const noexcept {
+        return std::abs(linearMm) <= 1e-3 && std::abs(angularRad) <= 1e-4;
     }
 
-    constexpr double kAngWeight = 45.0; // Balances radians (~1) with millimeters (~45 mm)
+    double maximum() const noexcept {
+        if (!std::isfinite(linearMm) || !std::isfinite(angularRad)) return std::numeric_limits<double>::max();
+        return std::max(std::abs(linearMm), std::abs(angularRad));
+    }
+};
 
-    const RigidTransform& xfA = xfs[static_cast<std::size_t>(pm.compAIdx)];
-    const RigidTransform& xfB = xfs[static_cast<std::size_t>(pm.compBIdx)];
-
+// LM uses scaled rows, while the acceptance test uses physical units.
+MateError appendMateResiduals(const AssemblyMate& mate, const PreparedMate& pm,
+                              const std::vector<RigidTransform>& xfs, std::vector<double>* rows) {
+    const auto& xfA = xfs[pm.compAIdx];
+    const auto& xfB = xfs[pm.compBIdx];
     const Vec3 pA = xfA.applyPoint(pm.anchorA.localPoint);
-    const Vec3 nA = xfA.applyVector(pm.anchorA.localDir).normalized();
     const Vec3 pB = xfB.applyPoint(pm.anchorB.localPoint);
+    const Vec3 nA = xfA.applyVector(pm.anchorA.localDir).normalized();
     const Vec3 nB = xfB.applyVector(pm.anchorB.localDir).normalized();
     const Vec3 dp = pB - pA;
-
+    MateError error;
+    auto vectorRows = [&](const Vec3& v) {
+        if (rows) rows->insert(rows->end(), {v.x, v.y, v.z});
+    };
+    auto linear = [&](double mm) {
+        error.linearMm = mm;
+        if (rows) rows->push_back(mm);
+    };
+    auto position = [&](const Vec3& delta) {
+        error.linearMm = delta.length();
+        vectorRows(delta);
+    };
+    auto angle = [&](double targetRad) {
+        constexpr double weight = 45.0;
+        const Vec3 cross = nA.cross(nB);
+        const double sine = cross.length();
+        error.angularRad = std::atan2(sine, nA.dot(nB)) - targetRad;
+        if (!rows) return;
+        if (targetRad == 0 || targetRad == kPi) {
+            // Parallelism constrains two angular DOFs. Resolve the angle along the
+            // rotation axis to keep both derivatives at a coincident/antipodal solution.
+            const Vec3 axis = sine > 1e-15 ? cross / sine : perpendicularUnit(nA);
+            vectorRows(axis * (weight * error.angularRad));
+        } else {
+            rows->push_back(weight * error.angularRad);
+        }
+    };
+    const double aligned = mate.flipAlignment ? kPi : 0.0;
+    const double opposing = mate.flipAlignment ? 0.0 : kPi;
+    const Vec3 transverse = dp - nA * dp.dot(nA);
     switch (mate.kind) {
     case AssemblyMateKind::Fix:
-        return 0.0;
-
+        break;
     case AssemblyMateKind::Touch: {
-        // Cylinder-to-Cylinder tangent touch
-        if (pm.anchorA.isCylindricalFace && pm.anchorB.isCylindricalFace &&
-            pm.anchorA.radius > 1e-6 && pm.anchorB.radius > 1e-6) {
-            const double s = mate.flipAlignment ? -1.0 : 1.0;
-            const Vec3 axisDiff = nB - nA * s;
-            const Vec3 perp = dp - nA * dp.dot(nA);
-            const double targetDist = mate.flipAlignment
-                                          ? std::abs(pm.anchorA.radius - pm.anchorB.radius)
-                                          : (pm.anchorA.radius + pm.anchorB.radius);
-            const double tangErr = perp.length() - targetDist;
-            if (outResiduals) {
-                outResiduals->push_back(kAngWeight * axisDiff.x);
-                outResiduals->push_back(kAngWeight * axisDiff.y);
-                outResiduals->push_back(kAngWeight * axisDiff.z);
-                if (targetDist == 0.0) {
-                    outResiduals->insert(outResiduals->end(), {perp.x, perp.y, perp.z});
-                } else {
-                    outResiduals->push_back(tangErr);
-                }
-            }
-            return std::max(axisDiff.length(), std::abs(tangErr));
-        }
-        // Cylinder-to-Plane tangent touch
-        if ((pm.anchorA.isCylindricalFace && pm.anchorA.radius > 1e-6 && pm.anchorB.isPlanarFace) ||
-            (pm.anchorB.isCylindricalFace && pm.anchorB.radius > 1e-6 && pm.anchorA.isPlanarFace)) {
-            const bool aIsCyl = pm.anchorA.isCylindricalFace;
-            const Vec3& axis = aIsCyl ? nA : nB;
-            const Vec3& pCyl = aIsCyl ? pA : pB;
-            const Vec3& nPln = aIsCyl ? nB : nA;
-            const Vec3& pPln = aIsCyl ? pB : pA;
-            const double rCyl = aIsCyl ? pm.anchorA.radius : pm.anchorB.radius;
-            const double perpDot = axis.dot(nPln);
-            const double signedTarget = mate.flipAlignment ? -rCyl : rCyl;
-            const double tangErr = (pCyl - pPln).dot(nPln) - signedTarget;
-            if (outResiduals) {
-                outResiduals->push_back(kAngWeight * perpDot);
-                outResiduals->push_back(0.0);
-                outResiduals->push_back(0.0);
-                outResiduals->push_back(tangErr);
-            }
-            return std::max(std::abs(perpDot), std::abs(tangErr));
-        }
-        // Planar faces opposing normals nA + nB = 0 (or codirectional if flipAlignment) & coplanar
-        const Vec3 nSum = mate.flipAlignment ? (nB - nA) : (nA + nB);
-        const double planeErr = dp.dot(nA);
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * nSum.x);
-            outResiduals->push_back(kAngWeight * nSum.y);
-            outResiduals->push_back(kAngWeight * nSum.z);
-            outResiduals->push_back(planeErr);
-        }
-        return std::max(nSum.length(), std::abs(planeErr));
-    }
-
-    case AssemblyMateKind::Align: {
-        // Codirectional normals/axes (or flipped if flipAlignment)
-        const double s = mate.flipAlignment ? -1.0 : 1.0;
-        const Vec3 nDiff = nB - nA * s;
-        if (pm.anchorA.isAxisGeometry && pm.anchorB.isAxisGeometry) {
-            const Vec3 perp = dp - nA * dp.dot(nA);
-            if (outResiduals) {
-                outResiduals->push_back(kAngWeight * nDiff.x);
-                outResiduals->push_back(kAngWeight * nDiff.y);
-                outResiduals->push_back(kAngWeight * nDiff.z);
-                outResiduals->push_back(perp.x);
-                outResiduals->push_back(perp.y);
-                outResiduals->push_back(perp.z);
-            }
-            return std::max(nDiff.length(), perp.length());
+        const bool cylA = pm.anchorA.isCylindricalFace && pm.anchorA.radius > 1e-6;
+        const bool cylB = pm.anchorB.isCylindricalFace && pm.anchorB.radius > 1e-6;
+        if (cylA && cylB) {
+            angle(aligned);
+            const double target = mate.flipAlignment ? std::abs(pm.anchorA.radius - pm.anchorB.radius)
+                                                     : pm.anchorA.radius + pm.anchorB.radius;
+            if (target == 0) position(transverse);
+            else linear(transverse.length() - target);
+        } else if ((cylA && pm.anchorB.isPlanarFace) || (cylB && pm.anchorA.isPlanarFace)) {
+            angle(kPi / 2);
+            const double radius = cylA ? pm.anchorA.radius : pm.anchorB.radius;
+            const double distance = cylA ? (-dp).dot(nB) : dp.dot(nA);
+            linear(distance - (mate.flipAlignment ? -radius : radius));
         } else {
-            const double planeErr = dp.dot(nA);
-            if (outResiduals) {
-                outResiduals->push_back(kAngWeight * nDiff.x);
-                outResiduals->push_back(kAngWeight * nDiff.y);
-                outResiduals->push_back(kAngWeight * nDiff.z);
-                outResiduals->push_back(planeErr);
-                outResiduals->push_back(0.0);
-                outResiduals->push_back(0.0);
-            }
-            return std::max(nDiff.length(), std::abs(planeErr));
+            angle(opposing);
+            linear(dp.dot(nA));
         }
+        break;
     }
-
-    case AssemblyMateKind::Concentric: {
-        // Deterministic axis sense honoring flipAlignment + zero perpendicular center offset
-        const double s = mate.flipAlignment ? -1.0 : 1.0;
-        const Vec3 axisDiff = nB - nA * s;
-        const Vec3 perpOffset = dp - nA * dp.dot(nA);
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * axisDiff.x);
-            outResiduals->push_back(kAngWeight * axisDiff.y);
-            outResiduals->push_back(kAngWeight * axisDiff.z);
-            outResiduals->push_back(perpOffset.x);
-            outResiduals->push_back(perpOffset.y);
-            outResiduals->push_back(perpOffset.z);
-        }
-        return std::max(axisDiff.length(), perpOffset.length());
-    }
-
-    case AssemblyMateKind::Distance: {
+    case AssemblyMateKind::Align:
+        angle(aligned);
+        if (pm.anchorA.isAxisGeometry && pm.anchorB.isAxisGeometry) position(transverse);
+        else linear(dp.dot(nA));
+        break;
+    case AssemblyMateKind::Concentric:
+        angle(aligned);
+        position(transverse);
+        break;
+    case AssemblyMateKind::Distance:
         if (pm.anchorA.isVertex && pm.anchorB.isVertex) {
-            const double distErr = dp.length() - std::abs(mate.valueMmOrDeg);
-            if (outResiduals) {
-                // A zero-distance point mate constrains all three coordinates.
-                if (mate.valueMmOrDeg == 0.0) outResiduals->insert(outResiduals->end(), {dp.x, dp.y, dp.z, 0.0});
-                else outResiduals->insert(outResiduals->end(), {0.0, 0.0, 0.0, distErr});
-            }
-            return std::abs(distErr);
+            if (mate.valueMmOrDeg == 0) position(dp);
+            else linear(dp.length() - std::abs(mate.valueMmOrDeg));
+        } else {
+            angle(opposing);
+            linear(dp.dot(nA) - (mate.flipAlignment ? -mate.valueMmOrDeg : mate.valueMmOrDeg));
         }
-        // Opposing planar normals (unless flipAlignment) + signed distance (pB - pA).nA - dist = 0
-        const Vec3 nTarget = mate.flipAlignment ? nA : -nA;
-        const Vec3 nDiff = nB - nTarget;
-        const double targetDist = mate.flipAlignment ? -mate.valueMmOrDeg : mate.valueMmOrDeg;
-        const double distErr = dp.dot(nA) - targetDist;
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * nDiff.x);
-            outResiduals->push_back(kAngWeight * nDiff.y);
-            outResiduals->push_back(kAngWeight * nDiff.z);
-            outResiduals->push_back(distErr);
-        }
-        return std::max(nDiff.length(), std::abs(distErr));
-    }
-
-    case AssemblyMateKind::Parallel: {
-        const double s = mate.flipAlignment ? -1.0 : 1.0;
-        const Vec3 nDiff = nB - nA * s;
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * nDiff.x);
-            outResiduals->push_back(kAngWeight * nDiff.y);
-            outResiduals->push_back(kAngWeight * nDiff.z);
-        }
-        return nDiff.length();
-    }
-
-    case AssemblyMateKind::Perpendicular: {
-        const double dotErr = nA.dot(nB);
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * dotErr);
-        }
-        return std::abs(dotErr);
-    }
-
+        break;
+    case AssemblyMateKind::Parallel:
+        angle(aligned);
+        break;
+    case AssemblyMateKind::Perpendicular:
+        angle(kPi / 2);
+        break;
     case AssemblyMateKind::Angle: {
-        const double thetaRad = mate.valueMmOrDeg * (kPi / 180.0);
-        const double cosTarget = mate.flipAlignment ? -std::cos(thetaRad) : std::cos(thetaRad);
-        if (std::abs(std::sin(thetaRad)) < 1e-10) {
-            const Vec3 diff = nB - nA * (cosTarget < 0 ? -1.0 : 1.0);
-            if (outResiduals) outResiduals->insert(outResiduals->end(),
-                {kAngWeight * diff.x, kAngWeight * diff.y, kAngWeight * diff.z});
-            return diff.length();
-        }
-        const double angErr = nA.dot(nB) - cosTarget;
-        if (outResiduals) {
-            outResiduals->push_back(kAngWeight * angErr);
-        }
-        return std::abs(angErr);
+        const double degrees = std::abs(std::remainder(mate.valueMmOrDeg, 360.0));
+        const double target = mate.flipAlignment ? 180.0 - degrees : degrees;
+        angle(target == 180.0 ? kPi : target * (kPi / 180.0));
+        break;
     }
-
-    case AssemblyMateKind::Center: {
-        if (!pm.anchorA.isVertex && !pm.anchorB.isVertex) {
-            const Vec3 nTarget = mate.flipAlignment ? nA : -nA;
-            const Vec3 nDiff = nB - nTarget;
-            if (outResiduals) {
-                outResiduals->push_back(kAngWeight * nDiff.x);
-                outResiduals->push_back(kAngWeight * nDiff.y);
-                outResiduals->push_back(kAngWeight * nDiff.z);
-                outResiduals->push_back(dp.x);
-                outResiduals->push_back(dp.y);
-                outResiduals->push_back(dp.z);
-            }
-            return std::max(nDiff.length(), dp.length());
-        }
-        if (outResiduals) {
-            outResiduals->push_back(0.0);
-            outResiduals->push_back(0.0);
-            outResiduals->push_back(0.0);
-            outResiduals->push_back(dp.x);
-            outResiduals->push_back(dp.y);
-            outResiduals->push_back(dp.z);
-        }
-        return dp.length();
+    case AssemblyMateKind::Center:
+        if (!pm.anchorA.isVertex && !pm.anchorB.isVertex) angle(opposing);
+        position(dp);
+        break;
     }
-    }
-    return 0.0;
+    return error;
 }
 
 nlohmann::json topoRefToJson(const TopoRef& r) {
@@ -707,14 +610,16 @@ bool isStandardOccurrence(const std::string& name, const PartDocument& part) {
 }
 
 MetricThreadSpec resolveFastenerThreadSpec(const StandardPartParams& params) {
-    if (!params.standardCode.empty()) {
-        const char c0 = params.standardCode.front();
+    const auto first = params.standardCode.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos) {
+        const char c0 = params.standardCode[first];
         if (c0 == 'M' || c0 == 'm' || c0 == 'G' || c0 == 'g') {
+            // findThread retains exact fine pitches before falling back to nearest coarse.
             return StandardsDb::findThread(params.standardCode);
         }
     }
-    const double dReq = std::max(1.6, params.nominalDiaMm);
-    MetricThreadSpec spec = StandardsDb::findClosestMetricCoarse(dReq);
+    const double dReq = std::isfinite(params.nominalDiaMm) ? std::max(1.0, params.nominalDiaMm) : 8.0;
+    MetricThreadSpec spec = StandardsDb::findNearestThread(dReq);
     if (std::abs(spec.nominalDiaMm - dReq) > 0.35) {
         // Scale proportionally for non-table custom nominal diameters
         const double scale = dReq / std::max(1.0, spec.nominalDiaMm);
@@ -733,6 +638,9 @@ MetricThreadSpec resolveFastenerThreadSpec(const StandardPartParams& params) {
         spec.hexHeadHeightMm = 0.65 * dReq;
         spec.nutThicknessMm = 0.84 * dReq;
         spec.socketHeadDiaMm = 1.5 * dReq;
+        spec.socketHeadHeightMm = dReq;
+        spec.countersunkHeadDiaMm = 0.0;
+        spec.countersunkHeadHeightMm = 0.0;
         spec.socketKeyAcrossFlatsMm = 0.75 * dReq;
         spec.washerOuterDiaMm = 2.0 * dReq;
         spec.washerThicknessMm = std::max(0.3, 0.2 * dReq);
@@ -882,10 +790,9 @@ bool AssemblyDocument::reparentComponent(SafeTag childTag, SafeTag parentTag) {
             const auto pos = std::find(path.nodes.begin(), end, child);
             if (pos != end && ancestors.size + (pos - path.nodes.begin()) + 1 > path.nodes.size()) return false;
         }
-        parentWorld = ancestors.world(false);
+        parentWorld = designWorldTransform(*parent);
     }
-    const ComponentPath before(*this, *child);
-    child->transform = parentWorld.inverse().compose(before.world(false));
+    child->transform = parentWorld.inverse().compose(designWorldTransform(*child));
     child->parentComponentTag = parentTag;
     return true;
 }
@@ -906,7 +813,7 @@ std::vector<SafeTag> AssemblyDocument::patternComponentLinear(
         (count1 > 1 && (!validDirection(dir1) || !std::isfinite(pitch1) || pitch1 == 0)) ||
         (count2 > 1 && (!validDirection(dir2) || !std::isfinite(pitch2) || pitch2 == 0))) return {};
     const AssemblyComponent seed = *source; // addComponent can reallocate components_.
-    const auto pose = effectiveTransform(seed);
+    const auto pose = designWorldTransform(seed);
     const Vec3 step1 = count1 > 1 ? dir1.normalized() * pitch1 : Vec3{};
     const Vec3 step2 = count2 > 1 ? dir2.normalized() * pitch2 : Vec3{};
     std::vector<SafeTag> tags;
@@ -927,7 +834,7 @@ std::vector<SafeTag> AssemblyDocument::patternComponentCircular(
     if (!availablePart(*this, source) || count < 2 || !validDirection(axis) || !finiteVector(origin) ||
         !std::isfinite(spanDeg) || spanDeg == 0 || std::abs(spanDeg) > 360.0) return {};
     const AssemblyComponent seed = *source;
-    const auto pose = effectiveTransform(seed);
+    const auto pose = designWorldTransform(seed);
     const bool closed = std::abs(std::abs(spanDeg) - 360.0) < 1e-9;
     const double step = spanDeg * (kPi / 180.0) / (closed ? count : count - 1);
     std::vector<SafeTag> tags;
@@ -944,8 +851,8 @@ std::vector<SafeTag> AssemblyDocument::patternComponentOnHostHoles(SafeTag faste
     if (hostTag == fastenerTag || !availablePart(*this, fastener) || !availablePart(*this, host)) return {};
     const AssemblyComponent seed = *fastener;
     const auto hostPart = host->part;
-    const auto hostWorld = effectiveTransform(*host);
-    const auto seedWorld = effectiveTransform(seed);
+    const auto hostWorld = designWorldTransform(*host);
+    const auto seedWorld = designWorldTransform(seed);
     const Vec3 seedAxis = seedWorld.applyVector(kWorldAxes[2]);
     struct Bore {
         Vec3 low, high, axis; // Endpoints in host coordinates
@@ -968,7 +875,7 @@ std::vector<SafeTag> AssemblyDocument::patternComponentOnHostHoles(SafeTag faste
             // Include adjoining drill tips and countersinks when finding the actual mouth.
             const auto frame = cylindrical ? surf.Cylinder().Position() : surf.Cone().Position();
             if (frame.Direct() != (face.Orientation() == TopAbs_REVERSED)) continue;
-            if (cylindrical && (surf.Cylinder().Radius() < 1.0 || surf.Cylinder().Radius() > 25.0)) continue;
+            if (cylindrical && (surf.Cylinder().Radius() < 0.35 - 1e-8 || surf.Cylinder().Radius() > 25.0)) continue;
             const auto& p = frame.Location();
             const auto& n = frame.Direction();
             const Vec3 origin{p.X(), p.Y(), p.Z()}, axis{n.X(), n.Y(), n.Z()};
@@ -1023,31 +930,75 @@ std::vector<SafeTag> AssemblyDocument::patternComponentOnHostHoles(SafeTag faste
         }
     }
     const Seat* occupied = nullptr;
-    double closest = 2.0;
+    double closest = std::numeric_limits<double>::infinity();
     double seedDepth = 0.0;
     for (const auto& seat : seats) {
         const auto delta = seedWorld.trans - seat.point;
         const double distance = delta.cross(seat.normal).length(), depth = -delta.dot(seat.normal);
-        if (distance <= closest && depth >= -2.0 && depth <= seat.length + 2.0) {
+        if (distance <= std::min(closest, seat.shankRadius + 1e-4) &&
+            depth >= -2.0 && depth <= seat.length + 2.0) {
             occupied = &seat;
             closest = distance;
             seedDepth = std::clamp(depth, 0.0, seat.length);
         }
     }
+    if (!occupied) return {}; // Do not guess a hole family for a seed away from the host.
+    // Standard fasteners use their insertion origin. Also check external cylinder
+    // spans for imported fasteners whose prototype origin is away from the shank.
+    struct Span { Vec3 a, b; };
+    std::vector<Span> existing;
+    std::unordered_map<const PartDocument*, std::vector<Span>> shanks;
+    for (const auto& comp : components_) {
+        if (comp.instanceTag == hostTag || !availablePart(*this, &comp)) continue;
+        const auto world = designWorldTransform(comp);
+        existing.push_back({world.trans, world.trans});
+        const auto [it, added] = shanks.try_emplace(comp.part.get());
+        if (added) {
+            for (const auto& body : comp.part->activeBodies()) {
+                if (body.brep.isNull() || !body.brep.solidCount()) continue;
+                for (int i = 1; i <= body.brep.faceCount(); ++i) {
+                    const auto& face = body.brep.faceAt(i);
+                    const BRepAdaptor_Surface surf(face, true);
+                    if (surf.GetType() != GeomAbs_Cylinder || surf.LastUParameter() - surf.FirstUParameter() < kPi - 1e-6)
+                        continue;
+                    const auto cylinder = surf.Cylinder();
+                    if (cylinder.Position().Direct() == (face.Orientation() == TopAbs_REVERSED) ||
+                        cylinder.Radius() > occupied->shankRadius + 0.5) continue;
+                    const auto& p = cylinder.Location();
+                    const auto& n = cylinder.Axis().Direction();
+                    const Vec3 origin{p.X(), p.Y(), p.Z()}, axis{n.X(), n.Y(), n.Z()};
+                    it->second.push_back({origin + axis * surf.FirstVParameter(),
+                                          origin + axis * surf.LastVParameter()});
+                }
+            }
+        }
+        for (const auto& span : it->second)
+            existing.push_back({world.applyPoint(span.a), world.applyPoint(span.b)});
+    }
     std::vector<SafeTag> tags;
     for (const auto& seat : seats) {
-        if (&seat == occupied) continue;
+        if (&seat == occupied || std::abs(seat.shankRadius - occupied->shankRadius) > 0.15 + 1e-8 ||
+            seat.normal.dot(occupied->normal) < 1.0 - 1e-8 ||
+            std::abs((seat.point - occupied->point).dot(occupied->normal)) > 1e-3) continue;
+        if (std::any_of(existing.begin(), existing.end(), [&](const Span& span) {
+                const auto a = span.a - seat.point, b = span.b - seat.point;
+                if (std::max(a.cross(seat.normal).length(), b.cross(seat.normal).length()) > seat.shankRadius + 1e-4)
+                    return false;
+                const double da = -a.dot(seat.normal), db = -b.dot(seat.normal);
+                return std::max(da, db) >= -1e-3 && std::min(da, db) <= seat.length + 1e-3;
+            })) continue;
         const Vec3 turnAxis = seedAxis.cross(seat.normal);
         const double angle = std::atan2(turnAxis.length(), seedAxis.dot(seat.normal));
         const auto align = RigidTransform::axisAngle({}, validDirection(turnAxis) ? turnAxis.normalized()
                                                                                  : perpendicularUnit(seedAxis), angle);
         auto pose = align.compose(seedWorld);
         // Transfer a recessed seed's seating depth to matching counterbores.
-        const bool sameRecess = occupied && seat.entryRadius > seat.shankRadius + 1e-4 &&
+        const bool sameRecess = seat.entryRadius > seat.shankRadius + 1e-4 &&
             std::abs(seat.entryRadius - occupied->entryRadius) < 1e-4 &&
             std::abs(seat.shankRadius - occupied->shankRadius) < 1e-4;
         pose.trans = seat.point - seat.normal * (sameRecess ? std::min(seedDepth, seat.length) : 0.0);
         tags.push_back(copyOccurrence(*this, seed, pose, seed.part));
+        existing.push_back({pose.trans, pose.trans});
     }
     return tags;
 }
@@ -1056,9 +1007,10 @@ SafeTag AssemblyDocument::mirrorComponent(SafeTag tag, const CoordinateSystem& p
     const auto* source = findComponent(tag);
     if (!availablePart(*this, source) || !validDirection(plane.zAxis) || !finiteVector(plane.origin)) return kNullTag;
     const AssemblyComponent seed = *source;
-    const auto world = effectiveTransform(seed);
+    const auto world = designWorldTransform(seed);
     auto mirrored = std::make_shared<PartDocument>(seed.part->partName() + "_镜像", seed.part->expressions().unitSystem());
     mirrored->setMaterialId(seed.part->materialId());
+    mirrored->setMaterialSource(seed.part->materialSource());
     for (const auto& body : seed.part->activeBodies()) {
         auto shape = ModelingOps::mirrorBody(body.brep, CoordinateSystem::worldYZ());
         if (!shape.ok()) return kNullTag;
@@ -1087,6 +1039,7 @@ std::vector<SafeTag> AssemblyDocument::createComponentsFromMultiBodyPart(const P
         auto part = std::make_shared<PartDocument>(master.partName() + "_" + std::to_string(body.bodyTag),
                                                    master.expressions().unitSystem());
         part->setMaterialId(master.materialId());
+        part->setMaterialSource(master.materialSource());
         FeatureRecord feature;
         feature.kind = FeatureKind::ImportedBody;
         feature.name = body.name;
@@ -1213,7 +1166,7 @@ Result<BrepBody> linkedGeometry(const AssemblyDocument& doc, const WaveGeometryL
         bound.hasExactPickPoint = ref.hasExactPickPoint;
         *boundRef = bound;
     }
-    const auto relative = doc.effectiveTransform(*dst).inverse().compose(doc.effectiveTransform(*src));
+    const auto relative = doc.designWorldTransform(*dst).inverse().compose(doc.designWorldTransform(*src));
     return transformForModeling(*extracted.value, relative);
 }
 
@@ -1296,6 +1249,9 @@ bool AssemblyDocument::replaceComponentPart(SafeTag tag, std::shared_ptr<PartDoc
     auto* comp = findComponent(tag);
     if (!comp || comp->isSubAssemblyNode || !replacement) return false;
     auto original = comp->part;
+    const auto previousMates = mates_;
+    std::vector<RigidTransform> previousTransforms;
+    for (const auto& c : components_) previousTransforms.push_back(c.transform);
     comp->part = replacement;
     const auto previousLinks = waveLinks_;
     const int rollback = replacement->rollbackIndex();
@@ -1309,8 +1265,11 @@ bool AssemblyDocument::replaceComponentPart(SafeTag tag, std::shared_ptr<PartDoc
         link.createdFeatureTagInTarget = insertWaveFeature(*replacement, link, std::move(*geometry.value));
         inserted.push_back(link.createdFeatureTagInTarget);
     }
+    // Solve before propagating geometry into any downstream prototype.
     if (!success || (!inserted.empty() && replacement->regenerateAll() != ErrorCode::Ok) ||
-        (linked && updateAllWaveLinks() != ErrorCode::Ok)) {
+        (solve && !solveMates().converged) || (linked && updateAllWaveLinks() != ErrorCode::Ok)) {
+        mates_ = previousMates;
+        for (size_t i = 0; i < components_.size(); ++i) components_[i].transform = previousTransforms[i];
         for (auto id : inserted) replacement->deleteFeature(id, false);
         if (!inserted.empty()) replacement->setRollbackIndex(rollback);
         waveLinks_ = previousLinks;
@@ -1318,7 +1277,6 @@ bool AssemblyDocument::replaceComponentPart(SafeTag tag, std::shared_ptr<PartDoc
         return false;
     }
     comp->isStandardFastenerOrShaft = isStandardOccurrence(comp->instanceName, *replacement);
-    if (solve) solveMates();
     return true;
 }
 
@@ -1337,15 +1295,15 @@ ErrorCode AssemblyDocument::applyAssemblyCut(const BrepBody& toolWorld, const st
         if (!unique.insert(tag).second) continue;
         auto* comp = findComponent(tag);
         if (!availablePart(*this, comp)) return ErrorCode::InvalidInput;
-        auto localTool = transformForModeling(toolWorld, effectiveTransform(*comp).inverse());
+        auto localTool = transformForModeling(toolWorld, designWorldTransform(*comp).inverse());
         if (!localTool.ok()) return localTool.code;
         Cut cut{comp, comp->part, std::move(*localTool.value), {}, {}, comp->part->rollbackIndex()};
         // Occurrences of one prototype can require different part-local cuts.
         if (std::any_of(components_.begin(), components_.end(), [&](const auto& other) {
                 return other.instanceTag != tag && other.part == cut.part;
             })) {
-            cut.part = std::make_shared<PartDocument>();
-            if (!cut.part->deserializeFromJsonString(comp->part->serializeToJsonString())) return ErrorCode::IoError;
+            cut.part = comp->part->cloneIndependentVariant();
+            if (!cut.part) return ErrorCode::IoError;
             cut.part->setPartName(comp->part->partName() + "_装配切除_" + std::to_string(tag));
         }
         for (const auto& body : cut.part->activeBodies())
@@ -1383,7 +1341,36 @@ ErrorCode AssemblyDocument::applyAssemblyCut(const BrepBody& toolWorld, const st
     return ErrorCode::Ok;
 }
 
+AssemblySolveReport AssemblyDocument::solveCandidate(const AssemblyMate& mate, AssemblyDocument& trial) const {
+    if (mate.mateTag && std::any_of(mates_.begin(), mates_.end(), [&](const auto& m) {
+            return m.mateTag == mate.mateTag;
+        })) return {false, 0, 1.0, 1, "约束标识重复"};
+    // Prototypes provide read-only anchors. Never copy their geometry or the undo stacks.
+    trial.nextTag_ = nextTag_;
+    trial.components_ = components_;
+    trial.mates_ = mates_;
+    trial.addMate(mate, false);
+    return trial.solveMates();
+}
+
+AssemblySolveReport AssemblyDocument::evaluateMateCandidate(const AssemblyMate& candidate) const {
+    AssemblyDocument trial;
+    return solveCandidate(candidate, trial);
+}
+
+Result<SafeTag> AssemblyDocument::tryAddMate(AssemblyMate mate) {
+    AssemblyDocument trial;
+    const auto report = solveCandidate(mate, trial);
+    if (!report.converged)
+        return Result<SafeTag>::failure(ErrorCode::AssemblyConflict, report.statusTextZh);
+    for (size_t i = 0; i < components_.size(); ++i) components_[i].transform = trial.components_[i].transform;
+    nextTag_ = trial.nextTag_;
+    mates_ = std::move(trial.mates_);
+    return Result<SafeTag>::success(mates_.back().mateTag);
+}
+
 SafeTag AssemblyDocument::addMate(AssemblyMate mate, bool solveNow) {
+    if (solveNow) return tryAddMate(std::move(mate)).value.value_or(kNullTag);
     if (mate.mateTag == kNullTag) {
         mate.mateTag = nextTag_++;
     } else if (mate.mateTag >= nextTag_) {
@@ -1394,9 +1381,6 @@ SafeTag AssemblyDocument::addMate(AssemblyMate mate, bool solveNow) {
     }
     const SafeTag assignedTag = mate.mateTag;
     mates_.push_back(std::move(mate));
-    if (solveNow) {
-        solveMates();
-    }
     return assignedTag;
 }
 
@@ -1415,8 +1399,31 @@ bool AssemblyDocument::removeMate(SafeTag mateTag, bool solveNow) {
     return true;
 }
 
-RigidTransform AssemblyDocument::effectiveTransform(const AssemblyComponent& comp) const noexcept {
+RigidTransform AssemblyDocument::designWorldTransform(const AssemblyComponent& comp) const noexcept {
+    return ComponentPath(*this, comp).world(false);
+}
+
+RigidTransform AssemblyDocument::displayWorldTransform(const AssemblyComponent& comp) const noexcept {
     return ComponentPath(*this, comp).world(explodedActive_);
+}
+
+RigidTransform AssemblyDocument::parentDesignWorldTransform(const AssemblyComponent& comp) const noexcept {
+    const auto* parent = findComponent(comp.parentComponentTag);
+    return parent ? designWorldTransform(*parent) : RigidTransform::identity();
+}
+
+bool AssemblyDocument::isEffectivelySuppressed(const AssemblyComponent& comp) const noexcept {
+    const ComponentPath path(*this, comp);
+    return !path.valid || path.suppressed;
+}
+
+bool AssemblyDocument::isEffectivelyVisible(const AssemblyComponent& comp) const noexcept {
+    const ComponentPath path(*this, comp);
+    return path.valid && !path.suppressed && path.visible;
+}
+
+RigidTransform AssemblyDocument::effectiveTransform(const AssemblyComponent& comp) const noexcept {
+    return displayWorldTransform(comp);
 }
 
 BoundingBox3D AssemblyDocument::computeWorldBoundingBox() const {
@@ -1426,20 +1433,12 @@ BoundingBox3D AssemblyDocument::computeWorldBoundingBox() const {
             if (!comp.part || comp.isSubAssemblyNode) continue;
             const ComponentPath path(*this, comp);
             if (!path.valid || path.suppressed || !path.visible) continue;
-            const RigidTransform xf = path.world(false);
+            const RigidTransform xf = designWorldTransform(comp);
             for (const auto& b : comp.part->activeBodies()) {
                 if (b.brep.isNull()) continue;
                 if (solidsOnly && (b.isSheet || b.isCurve)) continue;
                 const BoundingBox3D lb = b.mesh.bounds.valid() ? b.mesh.bounds : b.brep.boundingBox();
-                if (!lb.valid()) continue;
-                for (int mask = 0; mask < 8; ++mask) {
-                    const Vec3 corner{
-                        (mask & 1) ? lb.maxPt.x : lb.minPt.x,
-                        (mask & 2) ? lb.maxPt.y : lb.minPt.y,
-                        (mask & 4) ? lb.maxPt.z : lb.minPt.z,
-                    };
-                    box.expand(xf.applyPoint(corner));
-                }
+                if (lb.valid()) box.expand(worldBounds(lb, xf));
             }
         }
         return box;
@@ -1475,7 +1474,7 @@ void AssemblyDocument::saveArrangement(const std::string& name) {
     if (!name.empty()) saved.name = name;
     saved.exploded = explodedActive_;
     for (const auto& c : components_) {
-        saved.componentTransforms.emplace_back(c.instanceTag, ComponentPath(*this, c).world(false));
+        saved.componentTransforms.emplace_back(c.instanceTag, designWorldTransform(c));
         if (c.suppressed) saved.suppressedComponentTags.push_back(c.instanceTag);
     }
     const auto it = std::find_if(arrangements_.begin(), arrangements_.end(),
@@ -1499,8 +1498,7 @@ bool AssemblyDocument::activateArrangement(const std::string& name) {
     for (const auto& [tag, world] : poses) {
         auto* c = findComponent(tag);
         if (!c) continue;
-        const auto* parent = findComponent(c->parentComponentTag);
-        c->transform = parent ? ComponentPath(*this, *parent).world(false).inverse().compose(world) : world;
+        c->transform = localPlacement(*this, *c, world);
         c->suppressed = std::find(it->suppressedComponentTags.begin(), it->suppressedComponentTags.end(), tag)
                          != it->suppressedComponentTags.end();
     }
@@ -1519,7 +1517,7 @@ void AssemblyDocument::stepKinematicMotion(SafeTag driverTag, const Vec3& origin
                     !validDirection(drivenAxis) || !std::isfinite(ratio * degrees))) return;
     auto rotate = [&](AssemblyComponent& c, const Vec3& p, const Vec3& n, double angle) {
         const auto rotation = RigidTransform::axisAngle(p, n.normalized(), angle * (kPi / 180));
-        c.transform = localPlacement(*this, c, rotation.compose(effectiveTransform(c)));
+        c.transform = localPlacement(*this, c, rotation.compose(designWorldTransform(c)));
     };
     rotate(*driver, origin, axis, degrees);
     if (coupled) rotate(*driven, drivenOrigin, drivenAxis, -degrees * ratio);
@@ -1532,50 +1530,87 @@ ComponentDofInfo AssemblyDocument::analyzeComponentDof(SafeTag tag) const {
     const auto* comp = findComponent(tag);
     if (!comp) { info.summaryZh = "组件不存在"; return info; }
     const ComponentPath path(*this, *comp);
-    const auto pose = path.world(false);
+    const auto pose = designWorldTransform(*comp);
     info.originWorld = pose.trans;
     if (!path.valid || path.suppressed) { info.summaryZh = "组件未激活"; return info; }
-    bool fixed = comp->fixed;
-    std::vector<PreparedMate> prepared;
-    std::vector<RigidTransform> poses{pose};
+    std::unordered_set<SafeTag> fixed;
+    std::unordered_map<SafeTag, std::vector<size_t>> edges;
+    for (const auto& c : components_)
+        if (c.fixed || c.isSubAssemblyNode) fixed.insert(c.instanceTag);
     for (size_t i = 0; i < mates_.size(); ++i) {
         const auto& m = mates_[i];
-        if (m.suppressed || (m.compATag != tag && m.compBTag != tag)) continue;
+        if (m.suppressed) continue;
         if (m.kind == AssemblyMateKind::Fix) {
-            fixed |= (findComponent(m.compATag) ? m.compATag : m.compBTag) == tag;
+            fixed.insert(findComponent(m.compATag) ? m.compATag : m.compBTag);
             continue;
         }
         const auto* a = findComponent(m.compATag);
         const auto* b = findComponent(m.compBTag);
-        if (!a || !b || a == b) continue;
-        const bool movingA = a == comp;
-        const ComponentPath other(*this, movingA ? *b : *a);
-        if (!other.valid || other.suppressed) continue;
-        const int slot = static_cast<int>(poses.size());
-        poses.push_back(other.world(false));
-        prepared.push_back({i, movingA ? 0 : slot, movingA ? slot : 0, resolveLocalAnchor(*a, m.refA), resolveLocalAnchor(*b, m.refB)});
+        if (!a || !b || a == b || a->isSubAssemblyNode || b->isSubAssemblyNode ||
+            isEffectivelySuppressed(*a) || isEffectivelySuppressed(*b)) continue;
+        edges[m.compATag].push_back(i);
+        edges[m.compBTag].push_back(i);
     }
-    if (fixed) { info.summaryZh = "完全固定 (0 自由度)"; return info; }
+    if (fixed.contains(tag)) { info.summaryZh = "完全固定 (0 自由度)"; return info; }
+
+    // Traverse the active mechanism. Grounded occurrences supply anchors only.
+    std::vector<PreparedMate> prepared;
+    std::vector<RigidTransform> poses{pose};
+    std::unordered_map<SafeTag, int> index{{tag, 0}};
+    std::vector<SafeTag> movable{tag};
+    std::unordered_set<size_t> visited;
+    auto slot = [&](const AssemblyComponent& c) {
+        const auto [it, added] = index.try_emplace(c.instanceTag, static_cast<int>(poses.size()));
+        if (added) {
+            poses.push_back(designWorldTransform(c));
+            if (!fixed.contains(c.instanceTag)) movable.push_back(c.instanceTag);
+        }
+        return it->second;
+    };
+    for (size_t pos = 0; pos < movable.size(); ++pos) {
+        for (auto i : edges[movable[pos]]) {
+            if (!visited.insert(i).second) continue;
+            const auto& mate = mates_[i];
+            const auto& a = *findComponent(mate.compATag);
+            const auto& b = *findComponent(mate.compBTag);
+            prepared.push_back({i, slot(a), slot(b), resolveLocalAnchor(a, mate.refA), resolveLocalAnchor(b, mate.refB)});
+        }
+    }
     if (prepared.empty()) {
         info.freeTranslationAxesWorld.assign(kWorldAxes.begin(), kWorldAxes.end());
         info.freeRotationAxesWorld = info.freeTranslationAxesWorld;
     } else {
-        auto residual = [&](const RigidTransform& xf) -> Eigen::VectorXd {
-            poses[0] = xf;
+        auto residual = [&]() -> Eigen::VectorXd {
             std::vector<double> values;
+            values.reserve(prepared.size() * 6);
             for (const auto& pm : prepared) appendMateResiduals(mates_[pm.mateIndex], pm, poses, &values);
             return Eigen::Map<const Eigen::VectorXd>(values.data(), values.size());
         };
         constexpr double h = 1e-5;
-        Eigen::MatrixXd jacobian(residual(pose).size(), 6);
-        for (int col = 0; col < 6; ++col) {
+        Eigen::MatrixXd full(residual().size(), 6 * movable.size());
+        for (Eigen::Index col = 0; col < full.cols(); ++col) {
             const Vec3 axis = kWorldAxes[col % 3];
+            auto& current = poses[index.at(movable[col / 6])];
+            const auto initial = current;
             auto perturb = [&](double step) {
-                const auto delta = col < 3 ? RigidTransform::translation(axis * step)
-                                           : RigidTransform::axisAngle(pose.trans, axis, step);
-                return residual(delta.compose(pose));
+                const auto delta = col % 6 < 3 ? RigidTransform::translation(axis * step)
+                                               : RigidTransform::axisAngle(initial.trans, axis, step);
+                current = delta.compose(initial);
+                return residual();
             };
-            jacobian.col(col) = (perturb(h) - perturb(-h)) / (2 * h);
+            const auto plus = perturb(h);
+            full.col(col) = (plus - perturb(-h)) / (2 * h);
+            current = initial;
+        }
+        if (!full.allFinite()) { info.summaryZh = "约束雅可比矩阵存在非有限值"; return info; }
+        // A target twist v is feasible iff J_target*v is in the range of J_neighbors.
+        // Eliminate that range before splitting translation and rotation of this occurrence.
+        Eigen::MatrixXd jacobian = full.leftCols(6);
+        if (full.cols() > 6) {
+            Eigen::JacobiSVD<Eigen::MatrixXd> neighbors(full.rightCols(full.cols() - 6), Eigen::ComputeThinU);
+            const auto rank = (neighbors.singularValues().array() > 1e-7).count();
+            const auto range = neighbors.matrixU().leftCols(rank);
+            jacobian -= (range * (range.transpose() * jacobian)).eval();
         }
         // Jt*v + Jr*w = 0. Pure translations span ker(Jt). An angular velocity
         // is feasible if its residual lies in range(Jt), e.g. rotation about an offset pin.
@@ -1618,8 +1653,8 @@ std::vector<ExplosionTraceSegment> AssemblyDocument::computeExplosionTraceLines(
                 cog = box.center();
             }
         }
-        const Vec3 startWorld = path.world(false).applyPoint(cog);
-        const Vec3 endWorld = effectiveTransform(comp).applyPoint(cog);
+        const Vec3 startWorld = designWorldTransform(comp).applyPoint(cog);
+        const Vec3 endWorld = displayWorldTransform(comp).applyPoint(cog);
         if ((endWorld - startWorld).lengthSq() > 1e-6) {
             ExplosionTraceSegment seg;
             seg.startWorld = startWorld;
@@ -1633,7 +1668,7 @@ std::vector<ExplosionTraceSegment> AssemblyDocument::computeExplosionTraceLines(
 
 AssemblySolveReport AssemblyDocument::solveMates() {
     AssemblySolveReport report;
-    if (components_.empty() || mates_.empty()) {
+    if (mates_.empty()) {
         report.converged = true;
         report.statusTextZh = "装配体无活动约束，全部自由度保持当前位姿。";
         return report;
@@ -1683,8 +1718,8 @@ AssemblySolveReport AssemblyDocument::solveMates() {
                     anyExplicitlyFixed = true;
                 }
             }
-            mate.satisfied = true;
-            mate.residualError = 0.0;
+            mate.satisfied = itA != tagToCompIdx.end() || tagToCompIdx.contains(mate.compBTag);
+            mate.residualError = mate.satisfied ? 0.0 : 1.0;
         }
     }
     if (!anyExplicitlyFixed) {
@@ -1692,30 +1727,8 @@ AssemblySolveReport AssemblyDocument::solveMates() {
         if (first != inactive.end()) compFixed[first - inactive.begin()] = true;
     }
 
-    // Map movable components to 6-DOF blocks [tx, ty, tz, rx, ry, rz]
-    std::vector<int> movableCompIndices;
-    std::vector<int> compToMovableSlot(components_.size(), -1);
-    for (std::size_t i = 0; i < components_.size(); ++i) {
-        if (!compFixed[i]) {
-            compToMovableSlot[i] = static_cast<int>(movableCompIndices.size());
-            movableCompIndices.push_back(static_cast<int>(i));
-        }
-    }
-
-    // Compute local pivot centroids for numerically well-conditioned rotations
-    std::vector<Vec3> localCentroids(components_.size(), Vec3{0.0, 0.0, 0.0});
-    for (std::size_t i = 0; i < components_.size(); ++i) {
-        if (const BrepBody* b = findComponentBrep(components_[i])) {
-            const BoundingBox3D box = b->boundingBox();
-            if (box.valid()) {
-                localCentroids[i] = box.center();
-            }
-        }
-    }
-
     // Resolve part-local anchors for all active non-Fix mates
     std::vector<PreparedMate> activeMates;
-    int totalResidualDim = 0;
     for (std::size_t mIdx = 0; mIdx < mates_.size(); ++mIdx) {
         AssemblyMate& mate = mates_[mIdx];
         if (mate.suppressed || inactiveMate(mate) || mate.kind == AssemblyMateKind::Fix) {
@@ -1723,7 +1736,11 @@ AssemblySolveReport AssemblyDocument::solveMates() {
         }
         const auto itA = tagToCompIdx.find(mate.compATag);
         const auto itB = tagToCompIdx.find(mate.compBTag);
-        if (itA == tagToCompIdx.end() || itB == tagToCompIdx.end() || itA->second == itB->second) {
+        if (itA == tagToCompIdx.end() || itB == tagToCompIdx.end() || itA->second == itB->second ||
+            !std::isfinite(mate.valueMmOrDeg) || !finiteVector(mate.refA.direction) ||
+            !finiteVector(mate.refB.direction) || !finiteVector(mate.refA.centroid) ||
+            !finiteVector(mate.refB.centroid) || mate.kind < AssemblyMateKind::Fix ||
+            mate.kind > AssemblyMateKind::Center) {
             mate.satisfied = false;
             mate.residualError = 1.0;
             continue;
@@ -1735,14 +1752,37 @@ AssemblySolveReport AssemblyDocument::solveMates() {
         pm.compBIdx = itB->second;
         pm.anchorA = resolveLocalAnchor(components_[static_cast<std::size_t>(pm.compAIdx)], mate.refA);
         pm.anchorB = resolveLocalAnchor(components_[static_cast<std::size_t>(pm.compBIdx)], mate.refB);
-        totalResidualDim += residualDimensionForMate(mate);
         activeMates.push_back(pm);
     }
 
-    std::vector<RigidTransform> curXfs(components_.size());
-    for (std::size_t i = 0; i < components_.size(); ++i) {
-        curXfs[i] = orthonormalizeTransform(ComponentPath(*this, components_[i]).world(false));
+    // Allocate Jacobian blocks only for movable participants. A single new mate
+    // in a large assembly should not solve for thousands of unrelated occurrences.
+    std::vector<bool> participates(components_.size(), false);
+    for (const auto& pm : activeMates) participates[pm.compAIdx] = participates[pm.compBIdx] = true;
+    std::vector<int> movableCompIndices;
+    std::vector<Vec3> localCentroids(components_.size());
+    for (size_t i = 0; i < components_.size(); ++i) {
+        if (compFixed[i] || !participates[i]) continue;
+        movableCompIndices.push_back(static_cast<int>(i));
+        if (const auto* body = findComponentBrep(components_[i]))
+            localCentroids[i] = body->boundingBox().center();
     }
+
+    // Hold all candidate poses separately. The document stays at its original local
+    // transforms until every active constraint has passed both physical tolerances.
+    auto finitePose = [](const RigidTransform& xf) {
+        return finiteVector(xf.trans) && std::all_of(xf.rot.begin(), xf.rot.end(),
+                                                    [](double n) { return std::isfinite(n); });
+    };
+    std::vector<RigidTransform> originalWorld;
+    originalWorld.reserve(components_.size());
+    for (const auto& comp : components_) {
+        originalWorld.push_back(designWorldTransform(comp));
+        if (!finitePose(originalWorld.back()))
+            return {false, 0, std::numeric_limits<double>::max(), 1, "组件位姿存在非有限值，装配求解已取消"};
+    }
+    auto curXfs = originalWorld;
+    bool diverged = false;
 
     // Escape exact 180-deg / collinear antipodal stationary points (where nA x nB == 0
     // causes rotational gradient to vanish before LM starts)
@@ -1753,8 +1793,8 @@ AssemblySolveReport AssemblyDocument::solveMates() {
             const Vec3 nB = curXfs[static_cast<std::size_t>(pm.compBIdx)].applyVector(pm.anchorB.localDir).normalized();
             const double crossLen = nA.cross(nB).length();
             if (crossLen < 1e-4) {
-                const double initErr = appendMateResiduals(mate, pm, curXfs, nullptr);
-                if (initErr > 1e-2) {
+                const auto error = appendMateResiduals(mate, pm, curXfs, nullptr);
+                if (std::abs(error.angularRad) > 1e-4) {
                     const int movIdx = !compFixed[static_cast<std::size_t>(pm.compBIdx)]
                                            ? pm.compBIdx
                                            : (!compFixed[static_cast<std::size_t>(pm.compAIdx)] ? pm.compAIdx : -1);
@@ -1762,7 +1802,8 @@ AssemblySolveReport AssemblyDocument::solveMates() {
                         const Vec3 pivot = curXfs[static_cast<std::size_t>(movIdx)]
                                                .applyPoint(localCentroids[static_cast<std::size_t>(movIdx)]);
                         const Vec3 nudgeAxis = perpendicularUnit(nB);
-                        const RigidTransform nudge = RigidTransform::axisAngle(pivot, nudgeAxis, 0.12);
+                        const RigidTransform nudge = RigidTransform::axisAngle(
+                            pivot, nudgeAxis, std::min(0.12, std::abs(error.angularRad)));
                         curXfs[static_cast<std::size_t>(movIdx)] =
                             orthonormalizeTransform(nudge.compose(curXfs[static_cast<std::size_t>(movIdx)]));
                     }
@@ -1782,6 +1823,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
             const Vec3 trans{delta(base + 0), delta(base + 1), delta(base + 2)};
             const Vec3 rotVec{delta(base + 3), delta(base + 4), delta(base + 5)};
             const double angle = rotVec.length();
+            if (angle <= 1e-14 && trans.lengthSq() == 0) continue;
 
             const Vec3 pivot = baseXfs[static_cast<std::size_t>(compIdx)]
                                    .applyPoint(localCentroids[static_cast<std::size_t>(compIdx)]);
@@ -1797,7 +1839,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
 
     auto evalResidualVec = [&](const std::vector<RigidTransform>& xfs) -> Eigen::VectorXd {
         std::vector<double> rStd;
-        rStd.reserve(static_cast<std::size_t>(totalResidualDim));
+        rStd.reserve(activeMates.size() * 6);
         for (const PreparedMate& pm : activeMates) {
             appendMateResiduals(mates_[pm.mateIndex], pm, xfs, &rStd);
         }
@@ -1810,7 +1852,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
 
     // Damped Levenberg-Marquardt loop on SE(3)^N
     int iterUsed = 0;
-    if (numVars > 0 && totalResidualDim > 0) {
+    if (numVars > 0 && !activeMates.empty()) {
         constexpr int kMaxIters = 80;
         constexpr double kFdEps = 1e-7;
         double lambda = 1e-3;
@@ -1819,6 +1861,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
         double cost = 0.5 * r.squaredNorm();
 
         for (int iter = 0; iter < kMaxIters; ++iter) {
+            if (!std::isfinite(cost) || !r.allFinite()) { diverged = true; break; }
             if (r.lpNorm<Eigen::Infinity>() < 1e-8) {
                 break;
             }
@@ -1837,6 +1880,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
 
             const Eigen::MatrixXd JtJ = J.transpose() * J;
             const Eigen::VectorXd g = J.transpose() * r;
+            if (!JtJ.allFinite() || !g.allFinite()) { diverged = true; break; }
             if (g.lpNorm<Eigen::Infinity>() < 1e-10) {
                 break;
             }
@@ -1851,6 +1895,7 @@ AssemblySolveReport AssemblyDocument::solveMates() {
                                          ? ldlt.solve(-g).eval()
                                          : H.colPivHouseholderQr().solve(-g).eval();
 
+                if (!dx.allFinite()) { diverged = true; break; }
                 // Clamp per-iteration step for global stability
                 for (std::size_t m = 0; m < movableCompIndices.size(); ++m) {
                     const Eigen::Index b = static_cast<Eigen::Index>(m * 6);
@@ -1868,6 +1913,10 @@ AssemblySolveReport AssemblyDocument::solveMates() {
                 Eigen::VectorXd rCand = evalResidualVec(candXfs);
                 const double costCand = 0.5 * rCand.squaredNorm();
 
+                if (!std::isfinite(costCand) || !std::all_of(candXfs.begin(), candXfs.end(), finitePose)) {
+                    diverged = true;
+                    break;
+                }
                 if (costCand < cost) {
                     curXfs = std::move(candXfs);
                     r = std::move(rCand);
@@ -1888,50 +1937,44 @@ AssemblySolveReport AssemblyDocument::solveMates() {
         }
     }
 
-    for (std::size_t i = 0; i < components_.size(); ++i) {
-        if (compFixed[i]) continue;
-        const auto parent = tagToCompIdx.find(components_[i].parentComponentTag);
-        components_[i].transform = parent == tagToCompIdx.end() ? curXfs[i]
-                                   : curXfs[parent->second].inverse().compose(curXfs[i]);
-    }
-
-    // Evaluate final per-mate satisfaction & report metrics
-    double maxRes = 0.0;
-    int unsatisfied = 0;
-    int activeCount = 0;
-    for (const auto& m : mates_) {
-        if (!m.suppressed && !inactiveMate(m) && m.kind == AssemblyMateKind::Fix) {
-            ++activeCount;
+    auto measure = [&](const std::vector<RigidTransform>& poses) {
+        for (const auto& pm : activeMates) {
+            auto& mate = mates_[pm.mateIndex];
+            const auto error = appendMateResiduals(mate, pm, poses, nullptr);
+            mate.satisfied = error.satisfied();
+            mate.residualError = error.maximum();
         }
-    }
-    for (const PreparedMate& pm : activeMates) {
-        ++activeCount;
-        AssemblyMate& mate = mates_[pm.mateIndex];
-        mate.residualError = appendMateResiduals(mate, pm, curXfs, nullptr);
-        mate.satisfied = (mate.residualError <= 1e-3);
-        maxRes = std::max(maxRes, mate.residualError);
-        if (!mate.satisfied) {
-            ++unsatisfied;
+        report.maxResidual = 0;
+        report.unsatisfiedCount = 0;
+        int count = 0;
+        for (const auto& mate : mates_) {
+            if (mate.suppressed || inactiveMate(mate)) continue;
+            ++count;
+            if (!mate.satisfied) ++report.unsatisfiedCount;
+            report.maxResidual = std::max(report.maxResidual, mate.residualError);
         }
-    }
-    for (const auto& mate : mates_) {
-        if (!mate.suppressed && !inactiveMate(mate) && !mate.satisfied &&
-            std::find_if(activeMates.begin(), activeMates.end(), [&](const PreparedMate& pm) {
-                return pm.mateIndex == static_cast<std::size_t>(&mate - mates_.data());
-            }) == activeMates.end()) {
-            ++activeCount;
-            ++unsatisfied;
-            maxRes = std::max(maxRes, mate.residualError);
-        }
-    }
-
+        return count;
+    };
     report.iterations = iterUsed;
-    report.maxResidual = maxRes;
-    report.unsatisfiedCount = unsatisfied;
-    report.converged = (unsatisfied == 0);
+    const int activeCount = measure(curXfs);
+    report.converged = !diverged && report.unsatisfiedCount == 0;
+    if (report.converged) {
+        for (const int i : movableCompIndices) {
+            // Preserve unrelated occurrences and their exact local coordinates.
+            if (curXfs[i].rot == originalWorld[i].rot &&
+                (curXfs[i].trans - originalWorld[i].trans).lengthSq() == 0) continue;
+            components_[i].transform = localPlacement(*this, components_[i], curXfs[i]);
+        }
+    } else {
+        // Reject even an improved least-squares compromise on contradictory mates.
+        // Residuals shown to callers describe the actual retained assembly.
+        measure(originalWorld);
+    }
 
     std::ostringstream status;
-    if (report.converged) {
+    if (diverged) {
+        status << "装配求解出现非有限结果，已保留原位姿";
+    } else if (report.converged) {
         status << "装配约束求解成功：共 " << activeCount << " 项约束已全部满足（LM 迭代 "
                << report.iterations << " 次，最大残差 " << std::scientific << std::setprecision(2)
                << report.maxResidual << "）";
@@ -1959,7 +2002,7 @@ void AssemblyDocument::autoComputeRadialAxialExplosion(double explosionFactor) {
         const AssemblyComponent& comp = components_[i];
         const ComponentPath path(*this, comp);
         if (path.suppressed || comp.isSubAssemblyNode) continue;
-        const auto world = path.world(false);
+        const auto world = designWorldTransform(comp);
         if (const BrepBody* b = findComponentBrep(comp)) {
             const BoundingBox3D wb = b->transformed(world).boundingBox();
             if (wb.valid()) {
@@ -2009,7 +2052,7 @@ void AssemblyDocument::autoComputeRadialAxialExplosion(double explosionFactor) {
         const Vec3 deltaFromCenter = worldCenters[i] - assyCentroid;
 
         if (isAxialPart) {
-            Vec3 worldAxis = path.world(false).applyVector(bestCylAxisLocal).normalized();
+            Vec3 worldAxis = designWorldTransform(comp).applyVector(bestCylAxisLocal).normalized();
             if (deltaFromCenter.lengthSq() > 1e-4 && deltaFromCenter.dot(worldAxis) < 0.0) {
                 worldAxis = -worldAxis;
             }
@@ -2036,61 +2079,87 @@ void AssemblyDocument::autoComputeRadialAxialExplosion(double explosionFactor) {
 }
 
 std::vector<InterferencePair> AssemblyDocument::runInterferenceCheck() const {
-    struct TransformedCompBody {
-        SafeTag tag = kNullTag;
-        std::string name;
-        BrepBody worldBody;
-        BoundingBox3D worldBox;
+    return runInterferenceCheckWithClearance(0.0);
+}
+
+std::vector<InterferencePair> AssemblyDocument::runInterferenceCheckWithClearance(double requiredClearanceMm) const {
+    if (!std::isfinite(requiredClearanceMm) || requiredClearanceMm < 0)
+        throw std::invalid_argument("安全间隙必须为非负有限值");
+    struct Entry {
+        const AssemblyComponent& component;
+        const BrepBody& local;
+        RigidTransform pose;
+        BoundingBox3D bounds;
+        BrepBody world;
+
+        const TopoDS_Shape& shape() {
+            if (world.isNull()) {
+                auto transformed = transformForModeling(local, pose);
+                if (!transformed.ok()) throw std::runtime_error(component.instanceName + " " + transformed.message);
+                world = std::move(*transformed.value);
+            }
+            return world.shape();
+        }
     };
 
-    std::vector<TransformedCompBody> entries;
-    entries.reserve(components_.size());
-
+    std::vector<Entry> entries;
     for (const auto& comp : components_) {
-        const ComponentPath path(*this, comp);
-        if (!path.visible || path.suppressed || !comp.part) {
-            continue;
-        }
-        const BrepBody* srcBrep = findComponentBrep(comp);
-        if (!srcBrep || srcBrep->isNull()) {
-            continue;
-        }
-        TransformedCompBody entry;
-        entry.tag = comp.instanceTag;
-        entry.name = comp.instanceName;
-        entry.worldBody = srcBrep->transformed(effectiveTransform(comp));
-        entry.worldBox = entry.worldBody.boundingBox();
-        if (entry.worldBox.valid()) {
-            entries.push_back(std::move(entry));
+        if (!comp.part || comp.isSubAssemblyNode || isEffectivelySuppressed(comp)) continue;
+        const auto pose = designWorldTransform(comp);
+        for (const auto& body : comp.part->activeBodies()) {
+            if (body.brep.isNull() || body.brep.solidCount() == 0) continue;
+            const auto box = worldBounds(body.brep.boundingBox(), pose);
+            if (!box.valid() || !finiteVector(box.minPt) || !finiteVector(box.maxPt))
+                throw std::runtime_error("无法获取组件包围盒 " + comp.instanceName);
+            entries.push_back({comp, body.brep, pose, box, {}});
         }
     }
-
-    auto boxesOverlap = [](const BoundingBox3D& a, const BoundingBox3D& b) noexcept -> bool {
-        constexpr double kBroadphasePad = 0.02;
-        return (a.minPt.x <= b.maxPt.x + kBroadphasePad && a.maxPt.x >= b.minPt.x - kBroadphasePad) &&
-               (a.minPt.y <= b.maxPt.y + kBroadphasePad && a.maxPt.y >= b.minPt.y - kBroadphasePad) &&
-               (a.minPt.z <= b.maxPt.z + kBroadphasePad && a.maxPt.z >= b.minPt.z - kBroadphasePad);
+    const double pad = requiredClearanceMm + 0.02;
+    auto overlaps = [pad](const BoundingBox3D& a, const BoundingBox3D& b) {
+        return a.minPt.x <= b.maxPt.x + pad && a.maxPt.x >= b.minPt.x - pad &&
+               a.minPt.y <= b.maxPt.y + pad && a.maxPt.y >= b.minPt.y - pad &&
+               a.minPt.z <= b.maxPt.z + pad && a.maxPt.z >= b.minPt.z - pad;
     };
 
-    std::vector<InterferencePair> interferences;
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        for (std::size_t j = i + 1; j < entries.size(); ++j) {
-            if (!boxesOverlap(entries[i].worldBox, entries[j].worldBox)) {
-                continue;
-            }
-            InterferencePair pair = AnalysisOps::checkInterference(
-                entries[i].tag,
-                entries[i].name,
-                entries[i].worldBody,
-                entries[j].tag,
-                entries[j].name,
-                entries[j].worldBody);
-            if (pair.interferes) {
-                interferences.push_back(std::move(pair));
+    std::vector<InterferencePair> pairs;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto& a = entries[i];
+        for (size_t j = i + 1; j < entries.size(); ++j) {
+            auto& b = entries[j];
+            if (&a.component == &b.component || !overlaps(a.bounds, b.bounds)) continue;
+            InterferencePair pair;
+            pair.bodyATag = a.component.instanceTag;
+            pair.bodyBTag = b.component.instanceTag;
+            pair.bodyAName = a.component.instanceName;
+            pair.bodyBName = b.component.instanceName;
+            try {
+                BRepExtrema_DistShapeShape distance(a.shape(), b.shape());
+                if (!distance.IsDone() || !std::isfinite(distance.Value()))
+                    throw std::runtime_error("无法计算实体最短距离");
+                pair.minClearanceMm = distance.InnerSolution() ? 0.0 : std::max(0.0, distance.Value());
+                if (pair.minClearanceMm <= 1e-3) {
+                    BRepAlgoAPI_Common common(a.shape(), b.shape());
+                    if (!common.IsDone() || common.Shape().IsNull())
+                        throw std::runtime_error("无法计算实体交集");
+                    GProp_GProps props;
+                    BRepGProp::VolumeProperties(common.Shape(), props, false, true, false);
+                    if (!std::isfinite(props.Mass())) throw std::runtime_error("实体交集体积无效");
+                    if (std::abs(props.Mass()) > 1e-5) {
+                        pair.interferes = true;
+                        pair.minClearanceMm = 0;
+                        pair.interferenceVolumeMm3 = std::abs(props.Mass());
+                        pair.interferenceVolumeBody = BrepBody(common.Shape());
+                    }
+                }
+                if (pair.interferes || (pair.minClearanceMm > 0 && pair.minClearanceMm < requiredClearanceMm))
+                    pairs.push_back(std::move(pair));
+            } catch (const Standard_Failure& failure) {
+                throw std::runtime_error("干涉检查失败 " + pair.bodyAName + " / " + pair.bodyBName + " " +
+                                         (failure.GetMessageString() ? failure.GetMessageString() : ""));
             }
         }
     }
-    return interferences;
+    return pairs;
 }
 
 namespace {
@@ -2111,7 +2180,47 @@ RigidTransform readPose(const nlohmann::json& json) {
 
 } // namespace
 
+AssemblyDocument::HistoryEntry AssemblyDocument::snapshot(const std::string& label) const {
+    HistoryEntry entry;
+    entry.label = label;
+    entry.state = serializeWithPrototypes(entry.prototypes).dump();
+    return entry;
+}
+
+void AssemblyDocument::pushUndoMark(const std::string& label) {
+    undo_.push_back(snapshot(label));
+    if (undo_.size() > 100) undo_.erase(undo_.begin());
+    redo_.clear();
+}
+
+bool AssemblyDocument::restoreHistory(bool undo) {
+    auto& source = undo ? undo_ : redo_;
+    auto& destination = undo ? redo_ : undo_;
+    if (source.empty()) return false;
+    const auto& entry = source.back();
+    AssemblyDocument restored;
+    if (!restored.deserializeWithPrototypes(entry.state, entry.prototypes)) return false;
+    destination.push_back(snapshot(entry.label));
+    source.pop_back();
+    restored.undo_ = std::move(undo_);
+    restored.redo_ = std::move(redo_);
+    *this = std::move(restored);
+    return true;
+}
+
+bool AssemblyDocument::performUndo() { return restoreHistory(true); }
+bool AssemblyDocument::performRedo() { return restoreHistory(false); }
+
 std::string AssemblyDocument::serializeToJsonString() const {
+    PrototypeMap prototypes;
+    auto root = serializeWithPrototypes(prototypes);
+    auto& table = root["prototypeTable"] = nlohmann::json::object();
+    for (const auto& [uuid, part] : prototypes)
+        table[uuid] = nlohmann::json::parse(part->serializeToJsonString());
+    return root.dump(2);
+}
+
+nlohmann::json AssemblyDocument::serializeWithPrototypes(PrototypeMap& prototypes) const {
     nlohmann::json root;
     root["schema"] = "ugnx.assembly.v2";
     root["name"] = name_;
@@ -2126,7 +2235,6 @@ std::string AssemblyDocument::serializeToJsonString() const {
     };
 
     nlohmann::json compsJson = nlohmann::json::array();
-    std::unordered_map<const PartDocument*, SafeTag> prototypes;
     for (const auto& comp : components_) {
         auto cj = poseJson(comp.transform);
         cj["instanceTag"] = comp.instanceTag;
@@ -2146,9 +2254,13 @@ std::string AssemblyDocument::serializeToJsonString() const {
         cj["fixed"] = comp.fixed;
         cj["explosionOffset"] = {comp.explosionOffset.x, comp.explosionOffset.y, comp.explosionOffset.z};
         if (comp.part) {
-            cj["prototypeId"] = prototypes.try_emplace(comp.part.get(), comp.instanceTag).first->second;
-            const std::string partStr = comp.part->serializeToJsonString();
-            cj["partJson"] = partStr;
+            const auto& uuid = comp.part->prototypeUuid();
+            if (uuid.empty()) throw std::invalid_argument("Missing prototype UUID");
+            const auto [it, inserted] = prototypes.try_emplace(uuid, comp.part);
+            if (!inserted && it->second != comp.part &&
+                (!it->second || it->second->serializeToJsonString() != comp.part->serializeToJsonString()))
+                throw std::invalid_argument("Conflicting part data for prototype " + uuid);
+            cj["prototypeUuid"] = uuid;
         }
         compsJson.push_back(std::move(cj));
     }
@@ -2189,10 +2301,15 @@ std::string AssemblyDocument::serializeToJsonString() const {
         links.push_back({{"linkId", link.linkId}, {"sourceCompTag", link.sourceCompTag}, {"targetCompTag", link.targetCompTag},
                          {"sourceRef", topoRefToJson(link.sourceRef)}, {"createdFeatureTagInTarget", link.createdFeatureTagInTarget},
                          {"copyWholeBody", link.copyWholeBody}});
-    return root.dump(2);
+    return root;
 }
 
 bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, std::string* errorOut) {
+    return deserializeWithPrototypes(jsonText, {}, errorOut);
+}
+
+bool AssemblyDocument::deserializeWithPrototypes(const std::string& jsonText, const PrototypeMap& prototypes,
+                                                  std::string* errorOut) {
     try {
         const nlohmann::json root = nlohmann::json::parse(jsonText);
         if (!root.is_object()) {
@@ -2204,10 +2321,37 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
         loaded.name_ = root.value("name", std::string("assembly1"));
         loaded.nextTag_ = root.value("nextTag", SafeTag{1000});
         loaded.explodedActive_ = root.value("explodedActive", false);
-        std::unordered_map<SafeTag, std::shared_ptr<PartDocument>> prototypes;
         std::unordered_set<SafeTag> componentIds;
+        std::unordered_map<SafeTag, std::shared_ptr<PartDocument>> legacyParts;
+        std::unordered_map<SafeTag, std::string> legacyData;
+        PrototypeMap local;
+        auto readPart = [](const std::string& data) {
+            auto part = std::make_shared<PartDocument>();
+            std::string error;
+            if (!part->deserializeFromJsonString(data, &error))
+                throw std::invalid_argument("Nested part deserialize error: " + error);
+            return part;
+        };
+        if (root.contains("prototypeTable")) {
+            const auto& table = root.at("prototypeTable");
+            if (!table.is_object()) throw std::invalid_argument("Invalid assembly prototype table");
+            for (const auto& [uuid, record] : table.items()) {
+                auto part = readPart(record.is_string() ? record.get<std::string>() : record.dump());
+                if (uuid.empty() || uuid != part->prototypeUuid())
+                    throw std::invalid_argument("Assembly prototype UUID mismatch");
+                const auto it = prototypes.find(uuid);
+                if (it != prototypes.end() && (!it->second ||
+                    it->second->serializeToJsonString() != part->serializeToJsonString()))
+                    throw std::invalid_argument("Conflicting assembly prototype " + uuid);
+                local.emplace(uuid, std::move(part));
+            }
+        }
 
-        if (root.contains("components") && root["components"].is_array()) {
+        if (root.contains("components") && !root["components"].is_array())
+            throw std::invalid_argument("Invalid assembly components");
+        if (root.contains("mates") && !root["mates"].is_array())
+            throw std::invalid_argument("Invalid assembly mates");
+        if (root.contains("components")) {
             for (const auto& cj : root["components"]) {
                 AssemblyComponent comp;
                 comp.instanceTag = cj.value("instanceTag", loaded.nextTag_);
@@ -2240,18 +2384,36 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
                     };
                 }
 
+                const bool hasInlinePart = cj.contains("partJson") || cj.contains("part");
+                if ((cj.contains("partJson") && cj.contains("part")) ||
+                    (hasInlinePart && cj.contains("prototypeUuid")) ||
+                    (comp.isSubAssemblyNode && (hasInlinePart || cj.contains("prototypeUuid"))))
+                    throw std::invalid_argument("Ambiguous component prototype data");
                 if (!comp.isSubAssemblyNode) {
-                    const auto id = cj.value("prototypeId", comp.instanceTag);
-                    auto& prototype = prototypes[id];
-                    if (!prototype) {
-                        prototype = std::make_shared<PartDocument>(comp.instanceName);
-                        std::string partErr;
-                        if (cj.contains("partJson") && !prototype->deserializeFromJsonString(cj.at("partJson").get<std::string>(), &partErr))
-                            throw std::invalid_argument("Nested part deserialize error: " + partErr);
-                        if (!cj.contains("partJson") && cj.contains("part") && !prototype->deserializeFromJsonString(cj.at("part").dump(), &partErr))
-                            throw std::invalid_argument("Nested part deserialize error: " + partErr);
+                    if (cj.contains("prototypeUuid")) {
+                        const auto uuid = cj.at("prototypeUuid").get<std::string>();
+                        if (const auto it = prototypes.find(uuid); it != prototypes.end()) comp.part = it->second;
+                        else if (const auto nested = local.find(uuid); nested != local.end()) comp.part = nested->second;
+                        if (uuid.empty() || !comp.part || comp.part->prototypeUuid() != uuid)
+                            throw std::invalid_argument("Unresolved assembly prototype " + uuid);
+                    } else if (hasInlinePart || cj.contains("prototypeId")) {
+                        // Legacy numeric IDs are scoped to this assembly, never inferred from part names.
+                        const auto id = cj.value("prototypeId", comp.instanceTag);
+                        auto& part = legacyParts[id];
+                        if (hasInlinePart) {
+                            auto text = cj.contains("partJson") ? cj.at("partJson").get<std::string>()
+                                                               : cj.at("part").dump();
+                            if (part && text != legacyData.at(id) &&
+                                nlohmann::json::parse(text) != nlohmann::json::parse(legacyData.at(id)))
+                                throw std::invalid_argument("Conflicting legacy prototype data");
+                            if (!part) {
+                                part = readPart(text);
+                                legacyData.emplace(id, std::move(text));
+                            }
+                        }
+                        if (!part) throw std::invalid_argument("Missing legacy prototype");
+                        comp.part = part;
                     }
-                    comp.part = prototype;
                 }
                 comp.isStandardFastenerOrShaft = cj.contains("isStandardFastenerOrShaft") ? cj.at("isStandardFastenerOrShaft").get<bool>() :
                                                 comp.part && isStandardOccurrence(comp.instanceName, *comp.part);
@@ -2259,7 +2421,7 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
             }
         }
 
-        if (root.contains("mates") && root["mates"].is_array()) {
+        if (root.contains("mates")) {
             for (const auto& mj : root["mates"]) {
                 AssemblyMate mate;
                 mate.mateTag = mj.value("mateTag", loaded.nextTag_);
@@ -2324,7 +2486,11 @@ bool AssemblyDocument::deserializeFromJsonString(const std::string& jsonText, st
             loaded.recenterReferenceCsysToGeometry();
         }
         *this = std::move(loaded);
+        if (errorOut) errorOut->clear();
         return true;
+    } catch (const Standard_Failure& e) {
+        if (errorOut) *errorOut = e.GetMessageString() ? e.GetMessageString() : "Assembly geometry load failed";
+        return false;
     } catch (const std::exception& e) {
         if (errorOut) {
             *errorOut = std::string("Assembly JSON parse exception: ") + e.what();
@@ -2353,7 +2519,7 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
     case StandardPartKind::HexBolt_GB5783: {
         // GB/T 5783 Full-Thread Hex Head Bolt using StandardsDb exact dimensions
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double d = spec.nominalDiaMm;
         const double L = std::max(d * 1.2, params.lengthMm);
         const double s = spec.hexAcrossFlatsMm;
         const double k = spec.hexHeadHeightMm;
@@ -2400,16 +2566,17 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         metaJson["lengthMm"] = L;
         metaJson["acrossFlatsMm"] = s;
         metaJson["headHeightMm"] = k;
+        metaJson["pitchMm"] = spec.pitchMm;
         break;
     }
 
     case StandardPartKind::SocketCapScrew_GB70: {
         // GB/T 70.1 Hexagon Socket Head Cap Screw using StandardsDb exact dk & hex socket s
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double d = spec.nominalDiaMm;
         const double L = std::max(d * 1.2, params.lengthMm);
         const double dk = spec.socketHeadDiaMm;
-        const double k = d;
+        const double k = spec.socketHeadHeightMm > 0.0 ? spec.socketHeadHeightMm : d;
         const double sSocket = std::min(spec.socketKeyAcrossFlatsMm, 0.80 * dk);
         const double tSocket = 0.52 * k;
         const double headChamfer = 0.07 * d;
@@ -2442,13 +2609,16 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         metaJson["lengthMm"] = L;
+        metaJson["headDiameterMm"] = dk;
+        metaJson["headHeightMm"] = k;
+        metaJson["pitchMm"] = spec.pitchMm;
         break;
     }
 
     case StandardPartKind::HexNut_GB6170: {
         // GB/T 6170 Style-1 Hex Nut using StandardsDb exact s, m, and tapDrillDiaMm
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
+        const double d = spec.nominalDiaMm;
         const double s = spec.hexAcrossFlatsMm;
         const double m = spec.nutThicknessMm;
         const double rCircum = s / std::sqrt(3.0);
@@ -2484,16 +2654,17 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
 
         metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
+        metaJson["pitchMm"] = spec.pitchMm;
         break;
     }
 
     case StandardPartKind::FlatWasher_GB97: {
         // GB/T 97.1 Flat Washer using StandardsDb exact clearanceCloseMm, washerOuterDiaMm, washerThicknessMm
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
-        const double dIn = std::max(d + 0.1, spec.clearanceCloseMm);
-        const double dOut = std::max(dIn + 1.5, spec.washerOuterDiaMm);
-        const double h = std::max(0.3, spec.washerThicknessMm);
+        const double d = spec.nominalDiaMm;
+        const double dIn = spec.clearanceCloseMm;
+        const double dOut = spec.washerOuterDiaMm;
+        const double h = spec.washerThicknessMm;
 
         partName = "GB97_" + spec.designation;
         featureTitle = "平垫圈 GB/T 97.1";
@@ -2810,12 +2981,18 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
     case StandardPartKind::CountersunkScrew_GB70_3: {
         // GB/T 70.3 Hexagon Socket 90-deg Countersunk Flat-Head Screw
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
-        const double dk = std::max(1.6 * d, spec.csinkDia90Mm);
+        const double d = spec.nominalDiaMm;
+        // The mating recess includes clearance. For catalog rows without
+        // head dimensions use a nominal 2d envelope and flag the estimate.
+        const bool hasHeadDiameter = spec.countersunkHeadDiaMm > d;
+        const double dk = hasHeadDiameter ? spec.countersunkHeadDiaMm : 2.0 * d;
         const double rHead = 0.5 * dk;
         const double rShank = 0.5 * d;
-        const double rimH = 0.08 * d;
-        const double kHead = rimH + (rHead - rShank); // Exact 90-deg included cone angle (45-deg half-angle)
+        const double coneH = rHead - rShank; // 90-degree included angle
+        const double rimH = spec.countersunkHeadHeightMm > coneH
+            ? spec.countersunkHeadHeightMm - coneH : 0.08 * d;
+        const double kHead = rimH + coneH;
+        metaJson["headDimensionsEstimated"] = !hasHeadDiameter || spec.countersunkHeadHeightMm <= coneH;
         const double L = std::max(kHead + 0.9 * d, params.lengthMm);
         const double tipChamfer = std::min(0.11 * d, 0.25 * (L - kHead));
         const double rTip = std::max(0.2 * rShank, rShank - tipChamfer);
@@ -2846,17 +3023,20 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
         metaJson["designation"] = spec.designation;
         metaJson["nominalDiaMm"] = d;
         metaJson["lengthMm"] = L;
+        metaJson["headDiameterMm"] = dk;
+        metaJson["headHeightMm"] = kHead;
+        metaJson["pitchMm"] = spec.pitchMm;
         break;
     }
 
     case StandardPartKind::SpringWasher_GB93: {
         // GB/T 93 Single-Coil Helical Split Spring Lock Washer
         const MetricThreadSpec spec = resolveFastenerThreadSpec(params);
-        const double d = std::max(1.6, spec.nominalDiaMm);
-        const double rIn = 0.5 * std::max(d + 0.2, spec.clearanceCloseMm);
-        const double bWidth = std::max(0.6, 0.33 * d);
+        const double d = spec.nominalDiaMm;
+        const double rIn = 0.5 * spec.clearanceCloseMm;
+        const double bWidth = 0.33 * d;
         const double rOut = rIn + bWidth;
-        const double sThick = std::max(0.5, 0.25 * d);
+        const double sThick = 0.25 * d;
         const double helicalRise = 0.95 * sThick;
 
         partName = "GB93_" + spec.designation;
@@ -3131,6 +3311,97 @@ std::shared_ptr<PartDocument> ReuseLibrary::generateStandardPart(const StandardP
     }
 
     return doc;
+}
+
+// Shared by Studio and the batch converter. An assembly is a design export:
+// hiding or exploding a component changes only its presentation.
+std::pair<std::vector<StepExportPrototype>, std::vector<StepExportOccurrence>> buildStepHierarchy(
+    const std::vector<std::shared_ptr<AssemblyDocument>>& assemblies,
+    const std::vector<std::shared_ptr<PartDocument>>& parts, std::string& rootName) {
+    std::vector<StepExportPrototype> prototypes;
+    std::vector<StepExportOccurrence> occurrences;
+    std::unordered_set<std::string> defined;
+    auto ensurePrototype = [&](const PartDocument& part) {
+        if (defined.contains(part.prototypeUuid())) return true;
+        StepExportPrototype proto;
+        proto.prototypeId = part.prototypeUuid();
+        proto.partName = part.partName();
+        for (const auto& body : part.activeBodies()) {
+            if (body.brep.isNull()) continue;
+            const auto& layers = part.layers();
+            auto props = layers.objectProps(layers.allObjectProps().contains(body.bodyTag)
+                                            ? body.bodyTag : body.ownerFeatureTag);
+            const auto color = props.hasCustomColor ? props.color : part.material().baseColor;
+            if (proto.bodies.empty()) {
+                proto.baseColor = color;
+                proto.hasBaseColor = true;
+            } else if (color.r != proto.baseColor.r || color.g != proto.baseColor.g ||
+                       color.b != proto.baseColor.b || color.a != proto.baseColor.a) {
+                // XCAF has one base style per prototype. Fill other body styles
+                // on their unpainted faces without replacing individual paint.
+                for (int i = 1, n = body.brep.faceCount(); i <= n; ++i)
+                    props.faceColors.try_emplace(i, color);
+            }
+            proto.bodies.push_back(body.brep);
+            proto.bodyFaceColors.emplace_back(props.faceColors.begin(), props.faceColors.end());
+        }
+        if (proto.bodies.empty()) return false;
+        defined.insert(proto.prototypeId);
+        prototypes.push_back(std::move(proto));
+        return true;
+    };
+
+    // Preserve independent part tabs on batch conversion, without resurrecting
+    // suppressed instances or exporting an open prototype as an extra copy.
+    std::unordered_set<std::string> referenced;
+    for (const auto& assy : assemblies) {
+        if (!assy) continue;
+        for (const auto& comp : assy->components())
+            if (comp.part) referenced.insert(comp.part->prototypeUuid());
+    }
+    for (const auto& part : parts) {
+        if (!part || !referenced.insert(part->prototypeUuid()).second || !ensurePrototype(*part)) continue;
+        auto& occ = occurrences.emplace_back();
+        occ.instanceName = part->partName();
+        occ.prototypeId = part->prototypeUuid();
+    }
+    const bool groupAssemblies = assemblies.size() > 1 || !occurrences.empty();
+    for (const auto& assy : assemblies) {
+        if (!assy) continue;
+        int root = -1;
+        if (groupAssemblies) {
+            root = static_cast<int>(occurrences.size());
+            auto& group = occurrences.emplace_back();
+            group.instanceName = assy->name();
+            group.isSubAssembly = true;
+        } else rootName = assy->name();
+
+        // Build ancestor paths only for surviving leaves. This also handles
+        // reparenting to a later node, and prevents empty XCAF subassemblies.
+        std::unordered_map<SafeTag, int> indices;
+        auto append = [&](auto&& self, const AssemblyComponent& comp) -> int {
+            if (auto it = indices.find(comp.instanceTag); it != indices.end()) return it->second;
+            const auto* parent = comp.parentComponentTag ? assy->findComponent(comp.parentComponentTag) : nullptr;
+            const int parentIndex = parent ? self(self, *parent) : root;
+            const int index = static_cast<int>(occurrences.size());
+            auto& occ = occurrences.emplace_back();
+            occ.instanceName = comp.instanceName;
+            occ.parentOccurrenceIndex = parentIndex;
+            occ.isSubAssembly = comp.isSubAssemblyNode;
+            if (!occ.isSubAssembly) occ.prototypeId = comp.part->prototypeUuid();
+            occ.localTransform = comp.transform;
+            occ.hasOverrideColor = comp.useOverrideColor;
+            if (occ.hasOverrideColor) occ.overrideColor = comp.overrideColor;
+            indices.emplace(comp.instanceTag, index);
+            return index;
+        };
+        for (const auto& comp : assy->components()) {
+            if (comp.isSubAssemblyNode || !comp.part || assy->isEffectivelySuppressed(comp)) continue;
+            if (ensurePrototype(*comp.part)) append(append, comp);
+        }
+        if (groupAssemblies && indices.empty()) occurrences.pop_back();
+    }
+    return {std::move(prototypes), std::move(occurrences)};
 }
 
 } // namespace ugnx

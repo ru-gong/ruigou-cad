@@ -3,8 +3,10 @@
 #include "ugnx/core/types.h"
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/analysis_ops.h"
+#include <nlohmann/json_fwd.hpp>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -152,6 +154,8 @@ public:
         double teethRatioDriverOverDriven = 0.0);
 
     SafeTag addMate(AssemblyMate mate, bool solveNow = true);
+    [[nodiscard]] Result<SafeTag> tryAddMate(AssemblyMate mate);
+    [[nodiscard]] AssemblySolveReport evaluateMateCandidate(const AssemblyMate& candidate) const;
     bool removeMate(SafeTag mateTag, bool solveNow = true);
     [[nodiscard]] const std::vector<AssemblyMate>& mates() const noexcept { return mates_; }
     [[nodiscard]] std::vector<AssemblyMate>& matesMut() noexcept { return mates_; }
@@ -159,11 +163,23 @@ public:
     // 6-DOF Nonlinear Rigid-Body Assembly Constraint Solver (Euler-Rodrigues + Levenberg-Marquardt)
     AssemblySolveReport solveMates();
 
+    void pushUndoMark(const std::string& label);
+    bool performUndo();
+    bool performRedo();
+    [[nodiscard]] bool canUndo() const noexcept { return !undo_.empty(); }
+    [[nodiscard]] bool canRedo() const noexcept { return !redo_.empty(); }
+
     // Exploded View Management
     void autoComputeRadialAxialExplosion(double explosionFactor = 1.6);
     void clearExplosion();
     void setExplodedViewActive(bool active) noexcept { explodedActive_ = active; }
     [[nodiscard]] bool isExplodedViewActive() const noexcept { return explodedActive_; }
+    [[nodiscard]] RigidTransform designWorldTransform(const AssemblyComponent& comp) const noexcept;
+    [[nodiscard]] RigidTransform displayWorldTransform(const AssemblyComponent& comp) const noexcept;
+    [[nodiscard]] RigidTransform parentDesignWorldTransform(const AssemblyComponent& comp) const noexcept;
+    [[nodiscard]] bool isEffectivelySuppressed(const AssemblyComponent& comp) const noexcept;
+    [[nodiscard]] bool isEffectivelyVisible(const AssemblyComponent& comp) const noexcept;
+    // Compatibility alias for the display pose.
     [[nodiscard]] RigidTransform effectiveTransform(const AssemblyComponent& comp) const noexcept;
     [[nodiscard]] std::vector<ExplosionTraceSegment> computeExplosionTraceLines() const;
     [[nodiscard]] BoundingBox3D computeWorldBoundingBox() const;
@@ -171,14 +187,29 @@ public:
     void setReferenceCsys(const CoordinateSystem& csys) noexcept { referenceCsys_ = csys; }
     bool recenterReferenceCsysToGeometry();
 
-    // Assembly Clearance & Boolean Interference Check across all visible component pairs
+    // Includes hidden occurrences. Throws on failed exact checks so callers cannot report a false clearance.
     [[nodiscard]] std::vector<InterferencePair> runInterferenceCheck() const;
+    [[nodiscard]] std::vector<InterferencePair> runInterferenceCheckWithClearance(double requiredClearanceMm) const;
 
     // Serialization
     [[nodiscard]] std::string serializeToJsonString() const;
     bool deserializeFromJsonString(const std::string& jsonText, std::string* errorOut = nullptr);
+    using PrototypeMap = std::unordered_map<std::string, std::shared_ptr<PartDocument>>;
+    [[nodiscard]] nlohmann::json serializeWithPrototypes(PrototypeMap& prototypes) const;
+    bool deserializeWithPrototypes(const std::string& jsonText, const PrototypeMap& prototypes,
+                                   std::string* errorOut = nullptr);
 
 private:
+    struct HistoryEntry {
+        std::string label;
+        std::string state;
+        PrototypeMap prototypes;
+    };
+    [[nodiscard]] HistoryEntry snapshot(const std::string& label) const;
+    bool restoreHistory(bool undo);
+    AssemblySolveReport solveCandidate(const AssemblyMate& mate, AssemblyDocument& trial) const;
+    std::vector<HistoryEntry> undo_, redo_;
+
     std::string name_ = "assembly1";
     SafeTag nextTag_ = 1000;
     std::vector<AssemblyComponent> components_;
