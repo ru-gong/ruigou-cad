@@ -308,6 +308,12 @@ float bodyAlpha(const ObjectDisplayProps& props, const AssemblyComponent* comp, 
     return alpha;
 }
 
+bool bodyOccludes(const PartDocument& doc, const SceneBodyObject& body, const AssemblyComponent* comp,
+                  RenderStyleMode style, bool sketch) {
+    return !body.isCurve && (style == RenderStyleMode::WireframeDimmedHidden ||
+        bodyAlpha(displayProps(doc, body), comp, style, sketch) >= 0.99f);
+}
+
 const AssemblyComponent* contextWorkComponent(const PartDocument* part, const AssemblyDocument* assembly,
                                              const AssemblyDocument* context, SafeTag workTag) {
     if (!part || assembly || !context || workTag == kNullTag) return nullptr;
@@ -315,14 +321,14 @@ const AssemblyComponent* contextWorkComponent(const PartDocument* part, const As
 }
 
 template<class Visitor>
-void visitContextBodies(const AssemblyDocument* context, const AssemblyComponent* work, Visitor visit) {
+void visitContextPeerBodies(const AssemblyDocument* context, const AssemblyComponent* work, Visitor visit) {
     if (!work) return;
     const auto workInverse = context->designWorldTransform(*work).inverse();
     for (const auto& peer : context->components()) {
         if (peer.instanceTag == work->instanceTag || !componentVisible(*context, peer)) continue;
         const auto placement = workInverse.compose(context->designWorldTransform(peer));
         for (const auto& body : peer.part->activeBodies()) {
-            if (bodyVisible(*peer.part, body)) visit(body, placement);
+            if (bodyVisible(*peer.part, body)) visit(peer, body, placement);
         }
     }
 }
@@ -423,6 +429,9 @@ void hashCombineDouble(std::uint64_t& seed, double v) noexcept {
 std::uint64_t computeSectionSceneSignature(
     const PartDocument* partDoc,
     const AssemblyDocument* assyDoc,
+    const AssemblyDocument* context,
+    const AssemblyComponent* work,
+    bool seeThruPeers,
     const CoordinateSystem& secPlane) {
     std::uint64_t h = 1469598103934665603ULL;
     hashCombineDouble(h, secPlane.origin.x);
@@ -432,6 +441,11 @@ std::uint64_t computeSectionSceneSignature(
     hashCombineDouble(h, secPlane.zAxis.y);
     hashCombineDouble(h, secPlane.zAxis.z);
 
+    auto hashPlacement = [&](const RigidTransform& xf) {
+        // Rounding a rotation coefficient can move the cut appreciably on a long part.
+        for (double r : xf.rot) hashCombineU64(h, std::hash<double>{}(r));
+        hashCombineU64(h, qHashMulti(0, xf.trans.x, xf.trans.y, xf.trans.z));
+    };
     if (assyDoc != nullptr) {
         hashCombineU64(h, 0xA551ULL);
         hashCombineU64(h, assyDoc->isExplodedViewActive() ? 1ULL : 0ULL);
@@ -440,11 +454,7 @@ std::uint64_t computeSectionSceneSignature(
             hashCombineDouble(h, capColor.r);
             hashCombineDouble(h, capColor.g);
             hashCombineDouble(h, capColor.b);
-            const RigidTransform xf = assyDoc->displayWorldTransform(comp);
-            for (double r : xf.rot) hashCombineDouble(h, r);
-            hashCombineDouble(h, xf.trans.x);
-            hashCombineDouble(h, xf.trans.y);
-            hashCombineDouble(h, xf.trans.z);
+            hashPlacement(assyDoc->displayWorldTransform(comp));
             for (const auto& b : comp.part->activeBodies()) {
                 if (b.isCurve || b.isSheet) continue;
                 const bool vis = bodyVisible(*comp.part, b);
@@ -474,6 +484,21 @@ std::uint64_t computeSectionSceneSignature(
             hashCombineDouble(h, b.mesh.bounds.maxPt.x);
             hashCombineDouble(h, b.mesh.bounds.maxPt.y);
             hashCombineDouble(h, b.mesh.bounds.maxPt.z);
+        }
+        if (work) {
+            hashCombineU64(h, work->instanceTag);
+            hashCombineU64(h, seeThruPeers);
+            if (!seeThruPeers) {
+                visitContextPeerBodies(context, work, [&](const AssemblyComponent& peer, const SceneBodyObject& b,
+                                                           const RigidTransform& placement) {
+                    if (b.isCurve || b.isSheet || b.brep.isNull()) return;
+                    hashCombineU64(h, peer.instanceTag);
+                    hashPlacement(placement);
+                    hashCombineU64(h, b.bodyTag);
+                    hashCombineU64(h, b.mesh.meshRevisionId);
+                    hashCombineU64(h, std::hash<TopoDS_Shape>{}(b.brep.shape()));
+                });
+            }
         }
     }
     return h;
@@ -1167,7 +1192,7 @@ std::vector<const BrepBody*> collectVisibleBackgroundBodies(
         out.push_back(&b.brep);
     }
     const auto* work = contextWorkComponent(partDoc, assembly, context, workTag);
-    visitContextBodies(context, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+    visitContextPeerBodies(context, work, [&](const AssemblyComponent&, const SceneBodyObject& body, const RigidTransform& xf) {
         if (body.brep.isNull()) return;
         // Locate the shared B-rep without copying its geometry on each cursor event.
         gp_Trsf placement;
@@ -1781,7 +1806,9 @@ Viewport3D::Viewport3D(QWidget* parent)
     connect(contextBanner_, &InContextBanner::returnClicked, this, [this] {
         emit radialCommandTriggered(QStringLiteral("UG_ASSY_RETURN_PARENT"));
     });
+    connect(contextBanner_, &InContextBanner::seeThruToggled, this, &Viewport3D::setContextPeersSeeThru);
     for (auto* child : findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) child->installEventFilter(this);
+    for (auto* child : contextBanner_->findChildren<QWidget*>(Qt::FindDirectChildrenOnly)) child->installEventFilter(this);
     cursorBadgeTimer_.setSingleShot(true);
     cursorBadgeTimer_.setTimerType(Qt::PreciseTimer);
     cursorBadgeTimer_.setInterval(ds::motion::badgeDelayMs);
@@ -1919,11 +1946,26 @@ void Viewport3D::setContextAssemblyForWorkPart(AssemblyDocument* contextAssy, Sa
     contextWorkCompTag_ = contextAssyDoc_ ? workCompInstanceTag : kNullTag;
     syncContextBanner();
     currentSnap_ = {};
-    update();
+    sectionCapDirty_ = true;
+    clearHover();
 }
 
 void Viewport3D::clearContextAssemblyForWorkPart() {
     setContextAssemblyForWorkPart(nullptr, kNullTag);
+}
+
+void Viewport3D::setContextPeersSeeThru(bool seeThru) {
+    if (contextPeersSeeThru_ == seeThru) return;
+    contextPeersSeeThru_ = seeThru;
+    ++hudRevision_;
+    sectionCapDirty_ = true;
+    if (contextBanner_) contextBanner_->setSeeThruChecked(seeThru);
+    clearHover();
+    update();
+}
+
+bool Viewport3D::effectiveContextPeersSeeThru() const noexcept {
+    return contextPeersSeeThru_ || isInSketchTask() || renderStyle_ == RenderStyleMode::TranslucentXRay;
 }
 
 void Viewport3D::setDisplayedComponentDof(const std::optional<ComponentDofInfo>& dofInfo) {
@@ -1950,6 +1992,7 @@ void Viewport3D::clearGeometryDefectMarkers() {
 }
 
 void Viewport3D::setThemeMode(ThemeMode mode) {
+    if (themeMode_ != mode && contextAssyDoc_) sectionCapDirty_ = true;
     themeMode_ = mode;
     hudPalette_ = ds::palette(themeMode_);
     // Keep the viewport's Z axis amber in both live overlays and captures.
@@ -1970,6 +2013,7 @@ void Viewport3D::setThemeMode(ThemeMode mode) {
 }
 
 void Viewport3D::setRenderStyle(RenderStyleMode style) {
+    if (contextAssyDoc_ && renderStyle_ != style) clearHover();
     renderStyle_ = style;
     hudToolbar_->syncState();
     update();
@@ -1997,7 +2041,7 @@ void Viewport3D::setSectionOffset(double offsetMm) {
     clearHover();
 }
 
-void Viewport3D::rebuildSectionCapCache() {
+void Viewport3D::rebuildSectionCapCache(const AssemblyComponent* work, bool seeThruPeers) {
     sectionCapMeshes_.clear();
     sectionCapColors_.clear();
     sectionCapDirty_ = false;
@@ -2005,20 +2049,19 @@ void Viewport3D::rebuildSectionCapCache() {
         return;
     }
 
+    auto addComponentCap = [&](const SceneBodyObject& b, const RigidTransform& xf, ColorRgba color) {
+        if (b.isCurve || b.isSheet || b.brep.isNull()) return;
+        RenderMesh cap = Tessellator::computeSectionCapMesh(b.brep, sectionPlane_, xf);
+        if (cap.empty()) return;
+        ensureSectionCapHatchLines(cap, sectionPlane_);
+        sectionCapMeshes_.push_back(std::move(cap));
+        sectionCapColors_.push_back(color);
+    };
     if (assyDoc_ != nullptr) {
         visitSectionComponents(*assyDoc_, [&](const AssemblyComponent& comp, ColorRgba color) {
             const RigidTransform xf = assyDoc_->displayWorldTransform(comp);
             for (const auto& b : comp.part->activeBodies()) {
-                if (b.isCurve || b.isSheet || b.brep.isNull()) continue;
-                if (!bodyVisible(*comp.part, b)) {
-                    continue;
-                }
-                RenderMesh cap = Tessellator::computeSectionCapMesh(b.brep, sectionPlane_, xf);
-                if (!cap.empty()) {
-                    ensureSectionCapHatchLines(cap, sectionPlane_);
-                    sectionCapMeshes_.push_back(std::move(cap));
-                    sectionCapColors_.push_back(color);
-                }
+                if (bodyVisible(*comp.part, b)) addComponentCap(b, xf, color);
             }
         });
     } else if (partDoc_ != nullptr) {
@@ -2034,6 +2077,14 @@ void Viewport3D::rebuildSectionCapCache() {
                 sectionCapMeshes_.push_back(std::move(cap));
                 sectionCapColors_.push_back({0.86f, 0.74f, 0.52f, 1.0f});
             }
+        }
+        if (work && !seeThruPeers) {
+            const auto bronze = ds::mix(hudPalette_.warning, hudPalette_.hudTextDim, 0.25);
+            const auto color = ColorRgba::fromRgb8(bronze.red(), bronze.green(), bronze.blue());
+            visitContextPeerBodies(contextAssyDoc_, work, [&](const AssemblyComponent&, const SceneBodyObject& b,
+                                                               const RigidTransform& placement) {
+                addComponentCap(b, placement, color);
+            });
         }
     }
 }
@@ -2655,6 +2706,13 @@ std::optional<Viewport3D::RegionKey> Viewport3D::modelSketchRegionAt(const QPoin
         renderStyle_ != RenderStyleMode::TranslucentXRay) {
         for (const auto& hit : hitsAt(pos, PickPurpose::Camera)) {
             if (hit.kind != SubshapeKind::Face || hit.distanceAlongRay >= closest - 1e-4) continue;
+            if (hit.componentInstanceTag != kNullTag) {
+                if (effectiveContextPeersSeeThru() || !contextAssyDoc_) continue;
+                const auto* peer = contextAssyDoc_->findComponent(hit.componentInstanceTag);
+                const auto* body = peer && peer->part ? peer->part->findBody(hit.objectTag) : nullptr;
+                if (body && bodyOccludes(*peer->part, *body, peer, renderStyle_, false)) return {};
+                continue;
+            }
             const auto* body = partDoc_->findBody(hit.objectTag);
             if (body && !body->isCurve && bodyAlpha(displayProps(*partDoc_, *body), nullptr, renderStyle_, false) >= 0.99f)
                 return {};
@@ -2954,13 +3012,15 @@ void Viewport3D::paintGL() {
     if (!glReady_) return;
     ++gpuFrame_;
 
+    const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
+    const bool seeThruPeers = effectiveContextPeersSeeThru();
     const bool slicing = activeSketch_ && sketchSliceActive_;
     if (sectionEnabled_ && !slicing) {
         auto& sigMap = sectionSignatureMap();
-        const std::uint64_t curSig = computeSectionSceneSignature(partDoc_, assyDoc_, sectionPlane_);
+        const auto curSig = computeSectionSceneSignature(partDoc_, assyDoc_, contextAssyDoc_, work, seeThruPeers, sectionPlane_);
         const auto it = sigMap.find(this);
         if (sectionCapDirty_ || it == sigMap.end() || it->second != curSig) {
-            rebuildSectionCapCache();
+            rebuildSectionCapCache(work, seeThruPeers);
             sigMap[this] = curSig;
         }
     }
@@ -2978,7 +3038,6 @@ void Viewport3D::paintGL() {
     const QMatrix4x4 viewMat = makeViewMatrix(cb, camTarget_);
     const QMatrix4x4 projMat = makeProjMatrix(cb, camDistance_, orthographic_);
     const QMatrix4x4 vpMat = projMat * viewMat;
-    const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
 
     if (transparentCapture_) glClearColor(0, 0, 0, 0);
     else glClearColor(theme.viewportTopGrad.redF(), theme.viewportTopGrad.greenF(), theme.viewportTopGrad.blueF(), 1.0f);
@@ -3022,7 +3081,8 @@ void Viewport3D::paintGL() {
     // The studio floor uses the scene projection and sits behind the model and all HUD passes.
     if (renderStyle_ == RenderStyleMode::ShadedOnly && !activeSketch_ && !transparentCapture_) {
         auto bounds = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
-        visitContextBodies(contextAssyDoc_, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+        visitContextPeerBodies(contextAssyDoc_, work, [&](const AssemblyComponent&, const SceneBodyObject& body,
+                                                           const RigidTransform& xf) {
             expandPlacedBounds(bounds, body.mesh.bounds, xf);
         });
         if (hasPreview_) bounds.expand(previewMesh_.bounds);
@@ -3457,18 +3517,25 @@ void Viewport3D::paintGL() {
         double diameterPx, depth;
         const ObjectDisplayProps* props;
         float alpha;
+        bool isContextPeer = false;
+
+        std::array<SafeTag, 3> highlightTags() const {
+            // Instance and body tags can overlap tags owned by the work part.
+            if (isContextPeer) return {kNullTag, kNullTag, kNullTag};
+            return {component ? component->instanceTag : kNullTag, body->bodyTag, body->ownerFeatureTag};
+        }
     };
     std::vector<VisibleBody> visibleBodies;
     std::size_t totalSceneTriangles = 0;
     auto addBody = [&](const PartDocument& doc, const SceneBodyObject& b, const AssemblyComponent* comp,
-                       const QMatrix4x4& model) {
-        if (!bodyVisible(doc, b)) return;
+                       const QMatrix4x4& model, bool isContextPeer = false) {
+        if (!isContextPeer && !bodyVisible(doc, b)) return;
         double depth = 0;
         const auto diameter = projectedDiameter(b.mesh.bounds, model, depth);
         if (diameter < 0) return;
         const auto& props = displayProps(doc, b);
         const float alpha = bodyAlpha(props, comp, renderStyle_, isInSketchTask());
-        visibleBodies.push_back({&doc, &b, comp, model, diameter, depth, &props, alpha});
+        visibleBodies.push_back({&doc, &b, comp, model, diameter, depth, &props, alpha, isContextPeer});
         totalSceneTriangles += b.mesh.triangleCount();
     };
     if (assyDoc_) {
@@ -3485,8 +3552,13 @@ void Viewport3D::paintGL() {
     }
     struct GhostBody { const SceneBodyObject* body; QMatrix4x4 model; double depth, diameterPx; };
     std::vector<GhostBody> ghosts;
-    visitContextBodies(contextAssyDoc_, work, [&](const SceneBodyObject& body, const RigidTransform& xf) {
+    visitContextPeerBodies(contextAssyDoc_, work, [&](const AssemblyComponent& peer, const SceneBodyObject& body,
+                                                       const RigidTransform& xf) {
         const auto model = rigidTransformToMatrix(xf);
+        if (!seeThruPeers) {
+            addBody(*peer.part, body, &peer, model, true);
+            return;
+        }
         double depth = 0;
         const auto diameter = projectedDiameter(body.mesh.bounds, model, depth);
         if (diameter < 0) return;
@@ -3498,6 +3570,7 @@ void Viewport3D::paintGL() {
     const bool cullSmall = heavy || (assembly && assembly->components().size() > 24);
     const bool moving = orbiting_ || panning_ || zoomDragging_;
     auto protectedBody = [&](const VisibleBody& item) {
+        if (item.isContextPeer) return false;
         const auto tag = item.component ? item.component->instanceTag : kNullTag;
         const auto& b = *item.body;
         if (hoverHit_ && ((tag && hoverHit_->componentInstanceTag == tag) || hoverMatchesBodyOwner(*hoverHit_, tag, b.bodyTag))) return true;
@@ -3513,11 +3586,8 @@ void Viewport3D::paintGL() {
             return item.diameterPx < 1.5 && !protectedBody(item);
         });
     }
-    auto visitBodies = [&](auto&& draw) {
-        for (const auto& item : visibleBodies) {
-            const bool skipEdges = moving && heavy && item.diameterPx < 22;
-            draw(*item.doc, *item.body, item.model, item.component, skipEdges);
-        }
+    auto skipEdges = [&](const VisibleBody& item) {
+        return moving && heavy && item.diameterPx < 22;
     };
     auto drawContextPeers = [&] {
         std::stable_sort(ghosts.begin(), ghosts.end(), [](const GhostBody& a, const GhostBody& b) {
@@ -3542,7 +3612,7 @@ void Viewport3D::paintGL() {
     };
     // In sketch and X-ray views the work part is translucent too. Composite it over the references.
     const bool ghostFirst = isInSketchTask() || renderStyle_ == RenderStyleMode::TranslucentXRay;
-    if (work && ghostFirst) drawContextPeers();
+    if (!ghosts.empty() && ghostFirst) drawContextPeers();
 
     std::vector<const VisibleBody*> transparent;
     auto drawBody = [&](const VisibleBody& item) {
@@ -3553,11 +3623,10 @@ void Viewport3D::paintGL() {
         const auto& props = *item.props;
         const auto& mat = doc.material();
         const float alpha = item.alpha;
-        const bool skipEdges = moving && heavy && item.diameterPx < 22;
         ColorRgba col = props.hasCustomColor ? props.color : mat.baseColor;
         if (!comp && !props.hasCustomColor && b.isSheet) col = {0.88f, 0.81f, 0.63f, 0.90f};
         if (comp && comp->useOverrideColor) col = comp->overrideColor;
-        const SafeTag compTag = comp ? comp->instanceTag : kNullTag;
+        const auto [hlCompTag, hlBodyTag, hlFeatTag] = item.highlightTags();
         if (renderStyle_ != RenderStyleMode::Wireframe && !b.isCurve) {
             const auto* colors = &props.faceColors;
             if (colors->empty() && b.ownerFeatureTag != b.bodyTag) {
@@ -3565,27 +3634,30 @@ void Viewport3D::paintGL() {
                 if (auto it = all.find(b.ownerFeatureTag); it != all.end()) colors = &it->second.faceColors;
             }
             drawRenderMeshSolid(b.mesh, model, col, mat.metallic, mat.roughness, alpha, solidMode,
-                                compTag, b.bodyTag, b.ownerFeatureTag, true, solidMode == 0 ? colors : nullptr);
+                                hlCompTag, hlBodyTag, hlFeatTag, true, solidMode == 0 ? colors : nullptr);
         }
-        if (skipEdges) return;
+        if (skipEdges(item)) return;
         const ColorRgba edgeCol = !comp && b.isCurve ? ColorRgba{0.18f, 0.52f, 0.35f, 1.0f} : sharpEdgeCol;
-        drawRenderMeshEdges(b.mesh, model, edgeCol, showAllEdges || b.isCurve, compTag, b.bodyTag, b.ownerFeatureTag,
+        drawRenderMeshEdges(b.mesh, model, edgeCol, showAllEdges || b.isCurve, hlCompTag, hlBodyTag, hlFeatTag,
                             false, b.isCurve ? &b.brep : nullptr);
     };
     const bool dimmed = renderStyle_ == RenderStyleMode::WireframeDimmedHidden;
     if (dimmed) {
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-        visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent*, bool) {
-            if (!b.isCurve) drawRenderMeshSolid(b.mesh, model, {}, 0, 1, 1, 0, kNullTag, kNullTag, kNullTag);
-        });
+        for (const auto& item : visibleBodies) {
+            if (!item.body->isCurve)
+                drawRenderMeshSolid(item.body->mesh, item.model, sharpEdgeCol, 0, 1, 1, 0, kNullTag, kNullTag, kNullTag);
+        }
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_FALSE);
         auto drawEdges = [&](ColorRgba color) {
-            visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent* comp, bool skipEdges) {
-                if (skipEdges) return;
-                drawRenderMeshEdges(b.mesh, model, color, true, comp ? comp->instanceTag : kNullTag, b.bodyTag, b.ownerFeatureTag,
+            for (const auto& item : visibleBodies) {
+                if (skipEdges(item)) continue;
+                const auto& b = *item.body;
+                const auto [hlCompTag, hlBodyTag, hlFeatTag] = item.highlightTags();
+                drawRenderMeshEdges(b.mesh, item.model, color, true, hlCompTag, hlBodyTag, hlFeatTag,
                                     false, b.isCurve ? &b.brep : nullptr);
-            });
+            }
         };
         glDepthFunc(GL_GREATER);
         drawEdges({0.56f, 0.55f, 0.52f, themeMode_ == ThemeMode::HorizonDark ? 0.32f : 0.28f});
@@ -3695,7 +3767,7 @@ void Viewport3D::paintGL() {
         glDepthMask(GL_TRUE);
     }
 
-    if (work && !ghostFirst) drawContextPeers();
+    if (!ghosts.empty() && !ghostFirst) drawContextPeers();
 
     if (sketchDisplayVisible_ && !activeSketch_ && partDoc_ && !assyDoc_) {
         refreshModelSketchCache();
@@ -3792,11 +3864,12 @@ void Viewport3D::paintGL() {
         hasEdges(selectedRefs_) || (hoverHit_ && hoverHit_->kind == SubshapeKind::Edge))) {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
-        visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model,
-                        const AssemblyComponent* comp, bool skipEdges) {
-            if (!skipEdges) drawRenderMeshEdges(b.mesh, model, sharpEdgeCol, false, comp ? comp->instanceTag : kNullTag,
-                                                b.bodyTag, b.ownerFeatureTag, false, nullptr, true);
-        });
+        for (const auto& item : visibleBodies) {
+            if (item.isContextPeer || skipEdges(item)) continue;
+            const auto [hlCompTag, hlBodyTag, hlFeatTag] = item.highlightTags();
+            drawRenderMeshEdges(item.body->mesh, item.model, sharpEdgeCol, false, hlCompTag, hlBodyTag, hlFeatTag,
+                                false, nullptr, true);
+        }
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
     }
@@ -3806,15 +3879,18 @@ void Viewport3D::paintGL() {
         hoverHit_->kind == SubshapeKind::Solid || hoverHit_->kind == SubshapeKind::Shell)) {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
-        visitBodies([&](const PartDocument&, const SceneBodyObject& b, const QMatrix4x4& model, const AssemblyComponent* comp, bool) {
-            if (!hoverMatchesBodyOwner(*hoverHit_, comp ? comp->instanceTag : kNullTag, b.bodyTag)) return;
+        for (const auto& item : visibleBodies) {
+            if (item.isContextPeer) continue;
+            const auto& b = *item.body;
+            const auto* comp = item.component;
+            if (!hoverMatchesBodyOwner(*hoverHit_, comp ? comp->instanceTag : kNullTag, b.bodyTag)) continue;
             const FaceTriRange* range = nullptr;
             if (hoverHit_->kind == SubshapeKind::Face) {
                 range = faceRange(b.mesh, hoverHit_->subshapeIndex);
-                if (!range) return;
+                if (!range) continue;
             }
-            drawRenderMeshSolid(b.mesh, model, highlights[4], 0, 0.5f, 0.55f, 3, 0, 0, 0, true, nullptr, nullptr, range);
-        });
+            drawRenderMeshSolid(b.mesh, item.model, highlights[4], 0, 0.5f, 0.55f, 3, 0, 0, 0, true, nullptr, nullptr, range);
+        }
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
     }
@@ -6664,6 +6740,9 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
     const auto filter = camera || projection || activation ? SelectionFilterKind::NoFilter : selectionFilter_;
     if (filter == SelectionFilterKind::DatumOnly) return {};
 
+    const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
+    const bool checkPeerOcclusion = work && purpose == PickPurpose::Select && !effectiveContextPeersSeeThru() &&
+        renderStyle_ != RenderStyleMode::Wireframe;
     const auto ray = screenToWorldRay(pos);
     const auto clip = sectionClip(*this);
     std::vector<PickClipPlane> worldClipPlanes;
@@ -6679,6 +6758,7 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
         purpose != PickPurpose::QuickPick && renderStyle_ != RenderStyleMode::Wireframe &&
         renderStyle_ != RenderStyleMode::TranslucentXRay;
     double opaqueDepth = std::numeric_limits<double>::infinity();
+    double peerOpaqueDepth = std::numeric_limits<double>::infinity();
     std::vector<PickHit> hits;
     auto keepHit = [&](const PickHit& h) {
         return h.distanceAlongRay >= rayTMin && h.distanceAlongRay <= rayTMax && keepsPoint(clip, h.hitPoint);
@@ -6689,9 +6769,7 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
         if (!bodyVisible(doc, body)) return;
         const bool selectable = camera || activation || doc.layers().isObjectSelectable(displayTag(doc, body));
         // Even a visible, non-selectable plate hides edges. Test its faces without offering them.
-        const bool occluder = checkOcclusion && !body.isCurve &&
-            (renderStyle_ == RenderStyleMode::WireframeDimmedHidden ||
-             bodyAlpha(displayProps(doc, body), comp, renderStyle_, isInSketchTask()) >= 0.99f);
+        const bool occluder = checkOcclusion && bodyOccludes(doc, body, comp, renderStyle_, isInSketchTask());
         if (!selectable && !occluder) return;
         const bool faces = !cameraEdgeFallback && ((selectable && allowFaces) || occluder);
         const bool edges = selectable && allowEdges && (!camera || cameraEdgeFallback);
@@ -6720,6 +6798,22 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
             }
         } else if (partDoc_) {
             for (const auto& body : partDoc_->activeBodies()) collect(*partDoc_, body, nullptr, partPlacement(body.bodyTag));
+            if (!work || !(camera || activation || checkPeerOcclusion)) return;
+            visitContextPeerBodies(contextAssyDoc_, work, [&](const AssemblyComponent& peer, const SceneBodyObject& body,
+                                                               const RigidTransform& placement) {
+                if (camera || activation) {
+                    collect(*peer.part, body, &peer, placement);
+                    return;
+                }
+                // Peer faces block all regular work-part picks, even with a faces-only filter.
+                if (!bodyOccludes(*peer.part, body, &peer, renderStyle_, isInSketchTask())) return;
+                const auto faces = Tessellator::pickBodyTransformed(body.bodyTag, peer.instanceTag, peer.instanceName,
+                    body.brep, body.mesh, placement, ray, radius, true, false, false, worldClipPlanes, rayTMin);
+                for (const auto& h : faces) {
+                    if (h.kind == SubshapeKind::Face && keepHit(h))
+                        peerOpaqueDepth = std::min(peerOpaqueDepth, h.distanceAlongRay);
+                }
+            });
         }
     };
     visitScene();
@@ -6733,6 +6827,9 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
     auto detail = [](const PickHit& h) { return h.kind == SubshapeKind::Edge || h.kind == SubshapeKind::Vertex; };
     if (checkOcclusion) {
         std::erase_if(hits, [&](const PickHit& h) { return detail(h) && h.distanceAlongRay > opaqueDepth + bias; });
+    }
+    if (checkPeerOcclusion) {
+        std::erase_if(hits, [&](const PickHit& h) { return h.distanceAlongRay > peerOpaqueDepth + bias; });
     }
     auto depth = [&](const PickHit& h) {
         return h.distanceAlongRay - (detail(h) ? bias : 0.0);
@@ -8262,7 +8359,8 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
 
     // 3. Single-Click 3D Picking (click drag <= 6 px)
     boxSelecting_ = false;
-    if (boxDx <= 6 && boxDy <= 6) {
+    const bool singleClick = boxDx <= 6 && boxDy <= 6;
+    if (singleClick) {
         if (auto region = modelSketchRegionAt(pos)) {
             selectSketchRegion(*region, ctrlHeld);
             return;
@@ -8320,6 +8418,25 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
         update();
         QOpenGLWidget::mouseReleaseEvent(event);
         return;
+    }
+
+    if (singleClick && !effectiveContextPeersSeeThru()) {
+        const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
+        if (work) {
+            const auto hits = hitsAt(pos, PickPurpose::Activation);
+            const auto tag = hits.empty() ? kNullTag : hits.front().componentInstanceTag;
+            if (tag != kNullTag && tag != contextWorkCompTag_) {
+                const auto* peer = contextAssyDoc_->findComponent(tag);
+                if (!ctrlOrShiftHeld) clearSelection();
+                if (peer) {
+                    emit statusPromptRequested(QStringLiteral("当前原位编辑：%1 · 双击【%2】可切换为工作部件")
+                        .arg(QString::fromStdString(work->instanceName), QString::fromStdString(peer->instanceName)));
+                }
+                update();
+                QOpenGLWidget::mouseReleaseEvent(event);
+                return;
+            }
+        }
     }
 
     // 4. Datum Plane Picking Fallback (Active Custom Datum Planes + World XY/YZ/ZX)
@@ -8412,6 +8529,8 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
         setWcsDynamicsActive(!wcsDynamicsActive_);
         return;
     }
+    // The projected origin can overlap the peer under the cursor. Resolve that peer first.
+    std::optional<SafeTag> partDatum;
     if (event->button() == Qt::LeftButton && datumDisplayVisible_ && !isInSketchTask()) {
         const double axisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
         auto hitDatumCsys = [&](const CoordinateSystem& cs) {
@@ -8437,10 +8556,8 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
             for (const auto& d : partDoc_->activeDatums()) {
                 if (d.kind == FeatureKind::DatumCsys && partDoc_->layers().isObjectVisible(d.featureTag) &&
                     hitDatumCsys(d.csys)) {
-                    consumeLeftRelease_ = true;
-                    event->accept();
-                    emit datumCsysDoubleClicked(d.featureTag);
-                    return;
+                    partDatum = d.featureTag;
+                    break;
                 }
             }
         }
@@ -8517,14 +8634,22 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
         if (!sketchHit) {
             // Activation and background detection use all visible topology regardless of the modeling filter.
             const auto hits = hitsAt(pos, PickPurpose::Activation);
-            if ((assyDoc_ && !hits.empty() && hits.front().componentInstanceTag != kNullTag) ||
-                (work && hits.empty() && !modelSketchRegionAt(pos))) {
+            const auto tag = hits.empty() ? kNullTag : hits.front().componentInstanceTag;
+            const bool activate = tag != kNullTag && (assyDoc_ || tag != contextWorkCompTag_);
+            const bool returnToParent = work && hits.empty() && !partDatum && !modelSketchRegionAt(pos);
+            if (activate || returnToParent) {
                 consumeLeftRelease_ = true;
                 event->accept();
-                emit assemblyComponentDoubleClicked(assyDoc_ ? hits.front().componentInstanceTag : kNullTag);
+                emit assemblyComponentDoubleClicked(tag);
                 return;
             }
         }
+    }
+    if (partDatum) {
+        consumeLeftRelease_ = true;
+        event->accept();
+        emit datumCsysDoubleClicked(*partDatum);
+        return;
     }
 
     QOpenGLWidget::mouseDoubleClickEvent(event);
@@ -8898,7 +9023,8 @@ void Viewport3D::leaveEvent(QEvent* event) {
 }
 
 bool Viewport3D::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::Enter && watched->parent() == this) clearHover();
+    if (event->type() == QEvent::Enter && (watched->parent() == this || watched->parent() == contextBanner_))
+        clearHover();
     return QOpenGLWidget::eventFilter(watched, event);
 }
 

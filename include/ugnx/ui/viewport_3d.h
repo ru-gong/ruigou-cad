@@ -202,10 +202,12 @@ public:
 
     void setPartDocument(PartDocument* doc);
     void setAssemblyDocument(AssemblyDocument* assyDoc); // Non-null when in Assembly mode
-    // Top-Down In-Context Assembly Modeling (renders peer assembly components as translucent ghosted context while modeling Work Part!)
+    // In-context modeling keeps peer appearances unless see-through is requested.
     void setContextAssemblyForWorkPart(AssemblyDocument* contextAssy, SafeTag workCompInstanceTag);
     void clearContextAssemblyForWorkPart();
     [[nodiscard]] SafeTag contextWorkComponentTag() const noexcept { return contextWorkCompTag_; }
+    void setContextPeersSeeThru(bool seeThru);
+    [[nodiscard]] bool isContextPeersSeeThru() const noexcept { return contextPeersSeeThru_; }
 
     // 3D Component Degrees of Freedom (DOF) Arrows & Examine Geometry Defect Markers
     void setDisplayedComponentDof(const std::optional<ComponentDofInfo>& dofInfo);
@@ -430,7 +432,8 @@ private:
     void drawBoxSelectionOverlay(QPainter& painter);
     void drawExplosionTracesAndTriad(QPainter& painter);
     void drawSketchCanvasOverlay(QPainter& painter);
-    void rebuildSectionCapCache();
+    [[nodiscard]] bool effectiveContextPeersSeeThru() const noexcept;
+    void rebuildSectionCapCache(const AssemblyComponent* work, bool seeThruPeers);
     void refreshModelSketchCache();
     bool profileCommandActive() const;
     using RegionKey = std::pair<SafeTag, int>;
@@ -469,6 +472,7 @@ private:
     AssemblyDocument* assyDoc_ = nullptr;
     AssemblyDocument* contextAssyDoc_ = nullptr;
     SafeTag contextWorkCompTag_ = kNullTag;
+    bool contextPeersSeeThru_ = false;
     ThemeMode themeMode_ = ThemeMode::HorizonLight;
     ds::UiPalette hudPalette_ = ds::palette(themeMode_);
     RenderStyleMode renderStyle_ = RenderStyleMode::ShadedWithEdges;

@@ -7,6 +7,7 @@
 #include <QHBoxLayout>
 #include <QMenu>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QToolButton>
 
@@ -269,19 +270,27 @@ void SelectionChip::paintEvent(QPaintEvent*) {
     } else segment(pal.slot1, summary_);
 }
 
-InContextBanner::InContextBanner(Viewport3D* host) : QFrame(host), return_(new QPushButton(QStringLiteral("返回总成"), this)) {
+InContextBanner::InContextBanner(Viewport3D* host)
+    : QFrame(host), return_(new QPushButton(QStringLiteral("返回总成"), this)),
+      seeThru_(new QPushButton(QStringLiteral("背景透视"), this)) {
     setObjectName(QStringLiteral("InContextBanner"));
     return_->setObjectName(QStringLiteral("UG_ASSY_RETURN_PARENT"));
-    return_->setFocusPolicy(Qt::NoFocus);
-    return_->setFont(chipFont());
-    return_->setFixedSize(return_->fontMetrics().horizontalAdvance(return_->text()) + 16, 22);
+    seeThru_->setObjectName(QStringLiteral("InContextSeeThruToggle"));
+    seeThru_->setCheckable(true);
+    seeThru_->setToolTip(QStringLiteral("切换非工作部件半透明背景透视（关闭时保持实体不透明着色）"));
+    for (auto* button : {return_, seeThru_}) {
+        button->setFocusPolicy(Qt::NoFocus);
+        button->setFont(chipFont());
+        button->setFixedSize(button->fontMetrics().horizontalAdvance(button->text()) + 16, 22);
+    }
     connect(return_, &QPushButton::clicked, this, &InContextBanner::returnClicked);
+    connect(seeThru_, &QPushButton::toggled, this, &InContextBanner::seeThruToggled);
     setThemeMode(themeMode_);
     hide();
 }
 
 void InContextBanner::setComponentName(const QString& name) {
-    text_ = name.isEmpty() ? QString() : QStringLiteral("原位编辑：%1  ·  双击空白处或").arg(name.simplified());
+    text_ = name.isEmpty() ? QString() : QStringLiteral("原位编辑：%1  ·  双击空白处返回总成").arg(name.simplified());
     setToolTip(text_);
     setAccessibleName(text_);
     reposition(y(), parentWidget()->width() - 152);
@@ -289,12 +298,28 @@ void InContextBanner::setComponentName(const QString& name) {
     update();
 }
 
+void InContextBanner::setSeeThruChecked(bool checked) {
+    const QSignalBlocker blocker(seeThru_);
+    seeThru_->setChecked(checked);
+    update();
+}
+
+bool InContextBanner::isSeeThruChecked() const noexcept {
+    return seeThru_->isChecked();
+}
+
 void InContextBanner::reposition(int y, int availableWidth) {
+    const int extraBtn = seeThru_->width() + 6;
     const int room = std::max(0, parentWidget()->width() - 24);
     const int limit = std::min(room, std::max(availableWidth, return_->width() + 10));
-    const int w = std::min(limit, 44 + QFontMetrics(chipFont()).horizontalAdvance(text_) + return_->width());
+    const int targetW = 44 + QFontMetrics(chipFont()).horizontalAdvance(text_) + extraBtn + return_->width();
+    const int w = std::min(limit, targetW);
     setGeometry(12, std::clamp(y, 0, std::max(0, parentWidget()->height() - 28)), w, 28);
     return_->move(std::max(0, w - return_->width() - 5), 3);
+    // The toolbar can move to a separate row, giving a narrow banner extra apparent room.
+    const bool showSeeThru = parentWidget()->width() > 640 && w >= return_->width() + seeThru_->width() + 92;
+    seeThru_->setVisible(showSeeThru);
+    if (showSeeThru) seeThru_->move(std::max(0, return_->x() - seeThru_->width() - 6), 3);
 }
 
 void InContextBanner::setThemeMode(ThemeMode mode) {
@@ -303,6 +328,12 @@ void InContextBanner::setThemeMode(ThemeMode mode) {
     return_->setStyleSheet(QStringLiteral("QPushButton { background: %1; color: %2; border: 0; border-radius: 5px; padding: 0; }"
                                          "QPushButton:hover { background: %3; }")
                            .arg(ds::css(p.accent), ds::css(p.textOnAccent), ds::css(p.accentHover)));
+    seeThru_->setStyleSheet(QStringLiteral(
+        "QPushButton { background: %1; color: %2; border: 1px solid %3; border-radius: 5px; padding: 0; }"
+        "QPushButton:hover { background: %4; }"
+        "QPushButton:checked { background: %5; color: %6; border-color: %7; }")
+        .arg(ds::css(p.hudBg), ds::css(p.hudText), ds::css(p.hudBorder), ds::css(p.hover),
+             ds::css(p.checked), ds::css(p.accentText), ds::css(p.accent)));
     update();
 }
 
@@ -310,11 +341,12 @@ void InContextBanner::paintEvent(QPaintEvent*) {
     QPainter p(this);
     const auto pal = ds::palette(themeMode_);
     ds::drawHudPanel(p, rect(), pal, 14);
-    if (return_->x() < 32) return;
+    const int rightEdge = seeThru_->isVisible() ? seeThru_->x() : return_->x();
+    if (rightEdge < 32) return;
     VectorIcons::icon(CadIconId::UiDocAssembly, pal.dark).paint(&p, QRect(9, 5, 18, 18));
     p.setFont(chipFont());
     p.setPen(pal.hudText);
-    const QRect label(33, 0, return_->x() - 38, height());
+    const QRect label(33, 0, rightEdge - 38, height());
     if (label.isEmpty()) return;
     p.drawText(label, Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(text_, Qt::ElideRight, label.width()));
 }

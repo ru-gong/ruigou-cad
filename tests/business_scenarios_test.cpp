@@ -14,6 +14,7 @@
 #include "ugnx/sketch/sketch_solver.h"
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/measure_controller.h"
+#include "ugnx/ui/viewport_hud.h"
 
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepGProp.hxx>
@@ -34,6 +35,7 @@
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
 #include <QProcess>
+#include <QPushButton>
 #include <QRectF>
 #include <QSettings>
 #include <QStandardPaths>
@@ -1832,6 +1834,169 @@ TEST(BusinessScenarios, MacTrackpadMultiTouchOrbitPanRollZoomMomentumGuardAndDra
                            Qt::NoModifier, Qt::NoScrollPhase, false, Qt::MouseEventNotSynthesized, &mouse);
     QApplication::sendEvent(&canvas, &paperNotch);
     EXPECT_GT(canvas.zoomPercent(), afterSlide);
+}
+
+TEST(BusinessScenarios, InContextModelingRendersOpaquePeersByDefaultSupportsSeeThruToggleAnd3DPeerSwitch) {
+    constexpr auto workName = "YG2601_DOCK_MAIN_HOUSING";
+    constexpr auto innerName = "YG2601_DOCK_INNER_INSERT";
+    const auto workPart = boxPart(workName, {-40, 15, -30}, {80, 12, 60});
+    const auto innerPeer = boxPart(innerName, {-25, -10, -20}, {50, 12, 40});
+    ASSERT_NE(workPart->primarySolidBody(), nullptr);
+    ASSERT_NE(innerPeer->primarySolidBody(), nullptr);
+    const auto workBodyTag = workPart->primarySolidBody()->bodyTag;
+    auto props = workPart->layers().objectProps(workBodyTag);
+    props.hasCustomColor = true;
+    props.color = {0.16f, 0.16f, 0.15f, 1.0f};
+    workPart->layers().setObjectProps(workBodyTag, props);
+
+    AssemblyDocument assy;
+    const auto workTag = assy.addComponent(workPart, workName);
+    const auto innerTag = assy.addComponent(innerPeer, innerName);
+    auto* inner = assy.findComponent(innerTag);
+    ASSERT_NE(inner, nullptr);
+    inner->useOverrideColor = true;
+    inner->overrideColor = {0.92f, 0.84f, 0.62f, 1.0f};
+
+    QString prompt;
+    std::vector<SafeTag> activations;
+    Viewport3D viewport;
+    viewport.resize(960, 600);
+    viewport.setPartDocument(workPart.get());
+    viewport.setContextAssemblyForWorkPart(&assy, workTag);
+    viewport.setDatumDisplayVisible(false); // The origin triad projects onto both sample pixels.
+    viewport.show();
+    QApplication::processEvents();
+    viewport.setStandardView({0, 1, 0}, {0, 0, 1});
+    viewport.fitViewToScene();
+    EXPECT_FALSE(viewport.isContextPeersSeeThru());
+    auto* banner = viewport.findChild<InContextBanner*>();
+    ASSERT_NE(banner, nullptr);
+    ASSERT_TRUE(banner->isVisible());
+    auto* toggle = banner->findChild<QPushButton*>(QStringLiteral("InContextSeeThruToggle"));
+    ASSERT_NE(toggle, nullptr);
+    ASSERT_TRUE(toggle->isVisible());
+    EXPECT_FALSE(toggle->isChecked());
+
+    const bool canRender = viewport.isValid();
+    int opaqueRed = 0, liveOpaqueRed = 0;
+    if (canRender) {
+        const auto opaque = viewport.captureHighResImage(320, 240);
+        ASSERT_EQ(opaque.size(), QSize(320, 240));
+        opaqueRed = qRed(opaque.pixel(160, 120));
+        EXPECT_GT(opaqueRed, 150);
+        const auto live = viewport.grabFramebuffer();
+        ASSERT_FALSE(live.isNull());
+        liveOpaqueRed = qRed(live.pixel(live.width() / 2, live.height() / 2));
+        EXPECT_GT(liveOpaqueRed, 150);
+        expectNoBlueDominance(live);
+    }
+
+    const auto click = [](QWidget& widget, QPoint pos) {
+        dragPointer(widget, Qt::LeftButton, Qt::NoModifier, pos, pos);
+    };
+    click(*toggle, toggle->rect().center());
+    ASSERT_TRUE(viewport.isContextPeersSeeThru());
+    EXPECT_TRUE(banner->isSeeThruChecked());
+    if (canRender) {
+        const auto seeThru = viewport.captureHighResImage(320, 240);
+        ASSERT_EQ(seeThru.size(), QSize(320, 240));
+        EXPECT_LT(qRed(seeThru.pixel(160, 120)) + 35, opaqueRed);
+        const auto live = viewport.grabFramebuffer();
+        ASSERT_FALSE(live.isNull());
+        EXPECT_LT(qRed(live.pixel(live.width() / 2, live.height() / 2)) + 35, liveOpaqueRed);
+        expectNoBlueDominance(live);
+    }
+
+    viewport.setDatumDisplayVisible(true);
+    const QPoint center{480, 300};
+    click(viewport, center);
+    ASSERT_EQ(viewport.currentSelection().size(), 1u);
+    EXPECT_EQ(viewport.currentSelection().front().componentInstanceTag, kNullTag);
+    EXPECT_EQ(viewport.currentSelection().front().sceneBodyTag, workBodyTag);
+    click(*toggle, toggle->rect().center());
+    ASSERT_FALSE(viewport.isContextPeersSeeThru());
+    EXPECT_FALSE(toggle->isChecked());
+
+    QObject::connect(&viewport, &Viewport3D::statusPromptRequested, &viewport,
+                     [&](const QString& text) { prompt = text; });
+    QObject::connect(&viewport, &Viewport3D::assemblyComponentDoubleClicked, &viewport,
+                     [&](SafeTag tag) { activations.push_back(tag); });
+    for (const auto filter : {SelectionFilterKind::NoFilter, SelectionFilterKind::FaceOnly,
+                              SelectionFilterKind::SolidBody}) {
+        SCOPED_TRACE(static_cast<int>(filter));
+        viewport.setSelectionFilter(filter);
+        prompt.clear();
+        click(viewport, center);
+        EXPECT_TRUE(viewport.currentSelection().empty());
+        EXPECT_TRUE(prompt.contains(QString::fromLatin1(innerName)));
+    }
+    EXPECT_TRUE(activations.empty());
+    const auto doubleClick = [&](QPoint pos) {
+        sendPointer(viewport, QEvent::MouseButtonDblClick, pos, Qt::LeftButton, Qt::LeftButton);
+        sendPointer(viewport, QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton);
+    };
+    doubleClick(center);
+    ASSERT_EQ(activations.size(), 1u);
+    EXPECT_EQ(activations.front(), innerTag);
+    doubleClick({24, 520});
+    ASSERT_EQ(activations.size(), 2u);
+    EXPECT_EQ(activations.back(), kNullTag);
+
+    viewport.resize(460, 240);
+    QApplication::processEvents();
+    EXPECT_FALSE(toggle->isVisible());
+    viewport.setContextPeersSeeThru(true);
+    viewport.resize(960, 600);
+    QApplication::processEvents();
+    EXPECT_TRUE(toggle->isVisible());
+    EXPECT_TRUE(toggle->isChecked());
+}
+
+TEST(BusinessScenarios, InContextOrbitAndSectionCapsFollowPeerPlacement) {
+    const auto part = boxPart("Plate", {-20, -5, -15}, {40, 10, 30});
+    ASSERT_NE(part->primarySolidBody(), nullptr);
+    AssemblyDocument assy;
+    const auto workPose = RigidTransform::translation({80, 100, 35});
+    const auto peerPose = workPose.compose(RigidTransform::translation({0, -25, 0}));
+    const auto workTag = assy.addComponent(part, "Rear", workPose);
+    const auto peerTag = assy.addComponent(part, "Front", peerPose);
+    auto* peer = assy.findComponent(peerTag);
+    ASSERT_NE(peer, nullptr);
+
+    Viewport3D viewport;
+    viewport.resize(800, 600);
+    viewport.setPartDocument(part.get());
+    viewport.setContextAssemblyForWorkPart(&assy, workTag);
+    viewport.setDatumDisplayVisible(false);
+    viewport.show();
+    QApplication::processEvents();
+    viewport.setStandardView({0, 1, 0}, {0, 0, 1});
+    viewport.fitViewToScene();
+
+    // Orbiting about the center ray should leave the front face on that ray.
+    const Vec3 pivot{0, -30, 0};
+    const auto offset = (viewport.cameraTarget() - pivot).dot(viewport.cameraForward());
+    dragPointer(viewport, Qt::MiddleButton, Qt::NoModifier, {400, 300}, {460, 300});
+    EXPECT_GT(std::abs(viewport.cameraForward().x), 0.1);
+    EXPECT_LT((viewport.cameraTarget() - viewport.cameraForward() * offset - pivot).length(), 1e-4);
+
+    if (!viewport.isValid()) return;
+    viewport.setStandardView({0, 1, 0}, {0, 0, 1});
+    viewport.fitViewToScene();
+    viewport.setOrthographicProjection(true);
+    viewport.setRenderStyle(RenderStyleMode::Wireframe);
+    viewport.setDynamicSectionEnabled(true);
+    viewport.setSectionOffset(25);
+    // Only the peer is cut. The central patch excludes all projected box edges.
+    const auto patch = [&] { return viewport.captureHighResImage(320, 240).copy(130, 105, 60, 30); };
+    const auto hatched = patch();
+    ASSERT_FALSE(hatched.isNull());
+    peer->transform.trans.x += 100;
+    const auto clear = patch();
+    ASSERT_FALSE(clear.isNull());
+    EXPECT_FALSE(hatched == clear);
+    peer->transform = peerPose;
+    EXPECT_TRUE(hatched == patch());
 }
 } // namespace
 

@@ -70,11 +70,14 @@ class InContextBanner : public QFrame {
 public:
     explicit InContextBanner(Viewport3D* host);
     void setComponentName(const QString& name);
+    void setSeeThruChecked(bool checked);
+    [[nodiscard]] bool isSeeThruChecked() const noexcept;
     void setThemeMode(ThemeMode mode);
     void reposition(int y, int availableWidth);
 
 signals:
     void returnClicked();
+    void seeThruToggled(bool checked);
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -83,6 +86,7 @@ private:
     QString text_;
     ThemeMode themeMode_ = ThemeMode::HorizonLight;
     QPushButton* return_;
+    QPushButton* seeThru_ = nullptr;
 };
 
 } // namespace ugnx::ui
