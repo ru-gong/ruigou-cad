@@ -48,6 +48,19 @@ public:
         int blendFaceIndex,
         double newRadiusMm);
 
+    // Selection indices refer to the original body for the entire edit.
+    static Result<BrepBody> deleteFaces(const BrepBody& body, const std::vector<int>& faceIndices) {
+        return deleteFacesAndHeal(body, faceIndices);
+    }
+    static Result<BrepBody> offsetFaces(const BrepBody& body, const std::vector<int>& faceIndices,
+                                        double offsetDistanceMm) {
+        return pullOrOffsetFaces(body, faceIndices, offsetDistanceMm);
+    }
+    static Result<BrepBody> resizeCylinderFaces(const BrepBody& body, const std::vector<int>& faceIndices,
+                                                double newDiameterMm);
+    static Result<BrepBody> editBlendRadius(const BrepBody& body, const std::vector<int>& faceIndices,
+                                            double newRadiusMm);
+
     // Replaces target face(s) so they lie flush on referencePlane
     static Result<BrepBody> replaceFaceWithPlane(
         const BrepBody& body,

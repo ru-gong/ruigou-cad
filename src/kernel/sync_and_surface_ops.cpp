@@ -17,7 +17,6 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
-#include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepFill.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
@@ -25,10 +24,7 @@
 #include <BRepOffsetAPI_MakeOffsetShape.hxx>
 #include <BRepOffsetAPI_MakeThickSolid.hxx>
 #include <BRepOffsetAPI_ThruSections.hxx>
-#include <BRepOffset_MakeOffset.hxx>
 #include <BRepOffset_Mode.hxx>
-#include <BRepPrimAPI_MakeBox.hxx>
-#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepProj_Projection.hxx>
@@ -184,15 +180,6 @@ inline gp_Ax3 toGpAx3(const CoordinateSystem& cs) {
     return gp_Ax3(toGpPnt(cs.origin), toGpDir(cs.zAxis), toGpDir(cs.xAxis));
 }
 
-gp_Trsf toGpTrsf(const RigidTransform& xf) {
-    gp_Trsf trsf;
-    trsf.SetValues(
-        xf.rot[0], xf.rot[1], xf.rot[2], xf.trans.x,
-        xf.rot[3], xf.rot[4], xf.rot[5], xf.trans.y,
-        xf.rot[6], xf.rot[7], xf.rot[8], xf.trans.z);
-    return trsf;
-}
-
 TopoDS_Shape unifyShape(const TopoDS_Shape& s) {
     if (s.IsNull()) {
         return s;
@@ -293,18 +280,6 @@ bool evaluateCurveEndpoint(const BrepBody& curveBody, bool atEnd, Vec3& outPt, V
     return true;
 }
 
-bool isPureTranslation(const RigidTransform& xf) noexcept {
-    return std::abs(xf.rot[0] - 1.0) < 1e-6 &&
-           std::abs(xf.rot[4] - 1.0) < 1e-6 &&
-           std::abs(xf.rot[8] - 1.0) < 1e-6 &&
-           std::abs(xf.rot[1]) < 1e-6 &&
-           std::abs(xf.rot[2]) < 1e-6 &&
-           std::abs(xf.rot[3]) < 1e-6 &&
-           std::abs(xf.rot[5]) < 1e-6 &&
-           std::abs(xf.rot[6]) < 1e-6 &&
-           std::abs(xf.rot[7]) < 1e-6;
-}
-
 } // namespace
 
 // ============================================================================
@@ -325,16 +300,13 @@ Result<BrepBody> SyncModelingOps::deleteFacesAndHeal(
         defAlgo.SetToFillHistory(true);
 
         const int nFaces = body.faceCount();
-        int added = 0;
+        ShapeIndexedMap selected;
         for (const int idx : faceIndicesToRemove) {
-            if (idx >= 1 && idx <= nFaces) {
-                defAlgo.AddFaceToRemove(body.faceAt(idx));
-                ++added;
-            }
+            if (idx < 1 || idx > nFaces)
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "删除面的编号超出实体范围");
+            selected.Add(body.faceAt(idx));
         }
-        if (added == 0) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "No valid face indices for Defeaturing");
-        }
+        for (const auto& face : selected) defAlgo.AddFaceToRemove(face);
 
         defAlgo.Build();
         if (!defAlgo.IsDone() || defAlgo.Shape().IsNull()) {
@@ -343,6 +315,11 @@ Result<BrepBody> SyncModelingOps::deleteFacesAndHeal(
                 "BRepAlgoAPI_Defeaturing could not heal surrounding faces");
         }
 
+        // The builder can succeed with a warning after only a subset was removed.
+        for (const auto& face : selected) {
+            if (!defAlgo.IsDeleted(face))
+                return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "部分选定面无法删除，已取消本次操作");
+        }
         const BrepBody healed(unifyShape(defAlgo.Shape()));
         if (!healed.isValidSolid()) {
             return Result<BrepBody>::failure(
@@ -354,431 +331,6 @@ Result<BrepBody> SyncModelingOps::deleteFacesAndHeal(
         return Result<BrepBody>::failure(
             ErrorCode::BooleanFailed,
             e.GetMessageString() ? e.GetMessageString() : "OCCT BRepAlgoAPI_Defeaturing failure");
-    } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
-    }
-}
-
-Result<BrepBody> SyncModelingOps::pullOrOffsetFaces(
-    const BrepBody& body,
-    const std::vector<int>& faceIndices,
-    double offsetDistanceMm) {
-    if (body.isNull() || faceIndices.empty()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Pull/Offset requires valid body and face indices");
-    }
-    if (std::abs(offsetDistanceMm) <= 1e-6) {
-        return Result<BrepBody>::success(body);
-    }
-
-    try {
-        const int nFaces = body.faceCount();
-
-        // Strategy 1: Exact BRepOffset_MakeOffset with per-face offset (extends/trims adjacent faces natively!)
-        for (const GeomAbs_JoinType joinType : {GeomAbs_Intersection, GeomAbs_Arc}) {
-            try {
-                BRepOffset_MakeOffset offAlgo;
-                offAlgo.Initialize(
-                    body.shape(),
-                    0.0,
-                    1e-4,
-                    BRepOffset_Skin,
-                    false,
-                    false,
-                    joinType,
-                    false,
-                    true);
-
-                int validCount = 0;
-                for (const int fIdx : faceIndices) {
-                    if (fIdx >= 1 && fIdx <= nFaces) {
-                        offAlgo.SetOffsetOnFace(body.faceAt(fIdx), offsetDistanceMm);
-                        ++validCount;
-                    }
-                }
-                if (validCount == 0) {
-                    return Result<BrepBody>::failure(ErrorCode::InvalidInput, "No valid face indices for PullFace");
-                }
-
-                offAlgo.MakeOffsetShape();
-                if (offAlgo.IsDone() && !offAlgo.Shape().IsNull()) {
-                    BrepBody candidate(unifyShape(offAlgo.Shape()));
-                    if (candidate.isValidSolid()) {
-                        return Result<BrepBody>::success(std::move(candidate));
-                    }
-                }
-            } catch (const Standard_Failure&) {
-            }
-        }
-
-        // Strategy 2: Local prism Fuse/Cut fallback for step/pocket topology changes
-        BrepBody current = body;
-        for (const int fIdx : faceIndices) {
-            if (fIdx < 1 || fIdx > body.faceCount()) {
-                continue;
-            }
-            const TopoDS_Face& face = body.faceAt(fIdx);
-            const FaceInspectionInfo finfo = body.inspectFace(fIdx);
-            const Vec3 n = finfo.outwardNormal.normalized();
-
-            if (offsetDistanceMm > 0.0) {
-                BRepPrimAPI_MakePrism prism(face, toGpVec(n * offsetDistanceMm), true);
-                if (prism.IsDone()) {
-                    auto fused = ModelingOps::booleanOp(current, BrepBody(prism.Shape()), BooleanMode::Unite);
-                    if (fused.ok()) {
-                        current = std::move(*fused.value);
-                    }
-                }
-            } else {
-                const double cutDepth = std::abs(offsetDistanceMm);
-                const double pad = 0.25;
-                gp_Trsf shiftOut;
-                shiftOut.SetTranslation(toGpVec(n * pad));
-                TopoDS_Shape shiftedFace = BRepBuilderAPI_Transform(face, shiftOut, true).Shape();
-                BRepPrimAPI_MakePrism prism(shiftedFace, toGpVec(-n * (cutDepth + pad)), true);
-                if (prism.IsDone()) {
-                    auto cut = ModelingOps::booleanOp(current, BrepBody(prism.Shape()), BooleanMode::Subtract);
-                    if (cut.ok()) {
-                        current = std::move(*cut.value);
-                    }
-                }
-            }
-        }
-
-        current = BrepBody(unifyShape(current.shape()));
-        if (!current.isValidSolid()) {
-            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Pull/Offset did not produce a valid solid");
-        }
-        return Result<BrepBody>::success(std::move(current));
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::BooleanFailed,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT pullOrOffsetFaces failure");
-    } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
-    }
-}
-
-Result<BrepBody> SyncModelingOps::moveFaces(
-    const BrepBody& body,
-    const std::vector<int>& faceIndices,
-    const RigidTransform& deltaTransform) {
-    if (body.isNull() || faceIndices.empty()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "MoveFaces requires valid body and face indices");
-    }
-
-    try {
-        // Strategy 1: Relocate removable feature (hole, pocket, slot, boss) via Defeature + Transform + Re-apply!
-        auto healedRes = deleteFacesAndHeal(body, faceIndices);
-        if (healedRes.ok()) {
-            const BrepBody& healedBase = *healedRes.value;
-            const double origVol = computeSolidVolume(body.shape());
-            const double healedVol = computeSolidVolume(healedBase.shape());
-            const gp_Trsf trsf = toGpTrsf(deltaTransform);
-
-            if (healedVol > origVol + 1e-4) {
-                // Selected faces formed a depression / hole / pocket -> extract exact void tool solid!
-                auto voidRes = ModelingOps::booleanOp(healedBase, body, BooleanMode::Subtract);
-                if (voidRes.ok() && !voidRes.value->isNull()) {
-                    BRepBuilderAPI_Transform xfVoid(voidRes.value->shape(), trsf, true);
-                    if (xfVoid.IsDone()) {
-                        auto recut = ModelingOps::booleanOp(
-                            healedBase, BrepBody(xfVoid.Shape()), BooleanMode::Subtract);
-                        if (recut.ok() && recut.value->isValidSolid()) {
-                            return Result<BrepBody>::success(BrepBody(unifyShape(recut.value->shape())));
-                        }
-                    }
-                }
-            } else if (healedVol < origVol - 1e-4) {
-                // Selected faces formed a boss / protrusion -> extract exact boss solid!
-                auto bossRes = ModelingOps::booleanOp(body, healedBase, BooleanMode::Subtract);
-                if (bossRes.ok() && !bossRes.value->isNull()) {
-                    BRepBuilderAPI_Transform xfBoss(bossRes.value->shape(), trsf, true);
-                    if (xfBoss.IsDone()) {
-                        auto refused = ModelingOps::booleanOp(
-                            healedBase, BrepBody(xfBoss.Shape()), BooleanMode::Unite);
-                        if (refused.ok() && refused.value->isValidSolid()) {
-                            return Result<BrepBody>::success(BrepBody(unifyShape(refused.value->shape())));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Strategy 2: Outer boundary face translation / rotation
-        const int primaryIdx = faceIndices.front();
-        if (primaryIdx >= 1 && primaryIdx <= body.faceCount()) {
-            const FaceInspectionInfo finfo = body.inspectFace(primaryIdx);
-            if (isPureTranslation(deltaTransform)) {
-                const double normalProj = deltaTransform.trans.dot(finfo.outwardNormal);
-                if (std::abs(normalProj) > 1e-6) {
-                    return pullOrOffsetFaces(body, faceIndices, normalProj);
-                }
-            }
-            if (finfo.kind == AnalyticSurfaceKind::Plane) {
-                CoordinateSystem targetPln;
-                targetPln.origin = deltaTransform.applyPoint(finfo.localFrame.origin);
-                targetPln.xAxis = deltaTransform.applyVector(finfo.localFrame.xAxis).normalized();
-                targetPln.yAxis = deltaTransform.applyVector(finfo.localFrame.yAxis).normalized();
-                targetPln.zAxis = deltaTransform.applyVector(finfo.localFrame.zAxis).normalized();
-                return replaceFaceWithPlane(body, primaryIdx, targetPln);
-            }
-        }
-
-        return Result<BrepBody>::failure(
-            ErrorCode::UnsupportedOperation,
-            "Selected faces could not be moved while maintaining manifold solid topology");
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::BooleanFailed,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT moveFaces failure");
-    } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
-    }
-}
-
-Result<BrepBody> SyncModelingOps::resizeCylindricalFace(
-    const BrepBody& body,
-    int cylindricalFaceIndex,
-    double newDiameterMm) {
-    if (body.isNull() || newDiameterMm <= 1e-4 ||
-        cylindricalFaceIndex < 1 || cylindricalFaceIndex > body.faceCount()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid cylindrical face or target diameter");
-    }
-
-    const FaceInspectionInfo info = body.inspectFace(cylindricalFaceIndex);
-    if (info.kind != AnalyticSurfaceKind::Cylinder || info.radius <= 1e-6) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Selected face is not cylindrical");
-    }
-
-    const double newRadius = 0.5 * newDiameterMm;
-    const double deltaR = newRadius - info.radius;
-    if (std::abs(deltaR) <= 1e-6) {
-        return Result<BrepBody>::success(body);
-    }
-
-    try {
-        // Check radial vector vs outwardNormal:
-        // External boss: radialOut . outwardNormal > 0 => offset = +deltaR
-        // Internal hole: radialOut . outwardNormal < 0 => offset = -deltaR (enlarging hole cuts into solid!)
-        const Vec3 radialVec = info.centroid - info.localFrame.origin;
-        const bool isExternalBoss = (radialVec.dot(info.outwardNormal) >= 0.0);
-        const double signedOffset = isExternalBoss ? deltaR : -deltaR;
-
-        // Collect all coaxial same-radius split cylindrical faces (e.g. two 180-deg half-cylinders from STEP!)
-        std::vector<int> coaxialFaces;
-        for (int i = 1; i <= body.faceCount(); ++i) {
-            const FaceInspectionInfo cand = body.inspectFace(i);
-            if (cand.kind == AnalyticSurfaceKind::Cylinder &&
-                std::abs(cand.radius - info.radius) < 1e-4) {
-                const double axisAlign = std::abs(cand.localFrame.zAxis.dot(info.localFrame.zAxis));
-                const Vec3 axisDiff = cand.localFrame.origin - info.localFrame.origin;
-                const double axisDist = axisDiff.cross(info.localFrame.zAxis).length();
-                if (axisAlign > 0.9999 && axisDist < 1e-3) {
-                    coaxialFaces.push_back(i);
-                }
-            }
-        }
-        if (coaxialFaces.empty()) {
-            coaxialFaces.push_back(cylindricalFaceIndex);
-        }
-
-        // Strategy 1: Native per-face radial offset via pullOrOffsetFaces
-        auto offsetRes = pullOrOffsetFaces(body, coaxialFaces, signedOffset);
-        if (offsetRes.ok() && offsetRes.value->isValidSolid()) {
-            return offsetRes;
-        }
-
-        // Strategy 2: Defeature cylinder + re-cut / re-fuse exact analytical cylinder
-        auto healedRes = deleteFacesAndHeal(body, coaxialFaces);
-        if (healedRes.ok()) {
-            BoundingBox3D cylBox;
-            for (const int fIdx : coaxialFaces) {
-                for (const int eIdx : body.faceBoundaryEdges(fIdx)) {
-                    const EdgeInspectionInfo einfo = body.inspectEdge(eIdx);
-                    cylBox.expand(einfo.startPt);
-                    cylBox.expand(einfo.midPt);
-                    cylBox.expand(einfo.endPt);
-                }
-            }
-
-            const Vec3 zDir = info.localFrame.zAxis.normalized();
-            double tMin = 1e30, tMax = -1e30;
-            for (int ix = 0; ix < 2; ++ix) {
-                for (int iy = 0; iy < 2; ++iy) {
-                    for (int iz = 0; iz < 2; ++iz) {
-                        const Vec3 c{
-                            ix ? cylBox.maxPt.x : cylBox.minPt.x,
-                            iy ? cylBox.maxPt.y : cylBox.minPt.y,
-                            iz ? cylBox.maxPt.z : cylBox.minPt.z,
-                        };
-                        const double t = (c - info.localFrame.origin).dot(zDir);
-                        tMin = std::min(tMin, t);
-                        tMax = std::max(tMax, t);
-                    }
-                }
-            }
-            const double pad = isExternalBoss ? 0.0 : 0.5;
-            CoordinateSystem cylCsys = info.localFrame;
-            cylCsys.origin = info.localFrame.origin + zDir * (tMin - pad);
-            const double h = std::max(0.5, (tMax - tMin) + 2.0 * pad);
-
-            auto newCyl = ModelingOps::makeCylinder(cylCsys, newDiameterMm, h);
-            if (newCyl.ok()) {
-                return ModelingOps::booleanOp(
-                    *healedRes.value,
-                    *newCyl.value,
-                    isExternalBoss ? BooleanMode::Unite : BooleanMode::Subtract);
-            }
-        }
-
-        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to resize cylindrical face");
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::BooleanFailed,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT resizeCylindricalFace failure");
-    } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
-    }
-}
-
-Result<BrepBody> SyncModelingOps::resizeBlendFace(
-    const BrepBody& body,
-    int blendFaceIndex,
-    double newRadiusMm) {
-    if (body.isNull() || newRadiusMm <= 1e-4 || blendFaceIndex < 1 || blendFaceIndex > body.faceCount()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid blend face index or radius");
-    }
-
-    try {
-        const FaceInspectionInfo blendInfo = body.inspectFace(blendFaceIndex);
-
-        // Collect original edge midpoints so we can identify the newly healed sharp edge(s) after defeaturing!
-        std::vector<Vec3> origEdgeMidPts;
-        origEdgeMidPts.reserve(static_cast<std::size_t>(body.edgeCount()));
-        for (int e = 1; e <= body.edgeCount(); ++e) {
-            origEdgeMidPts.push_back(body.inspectEdge(e).midPt);
-        }
-
-        // Defeature blend face to recover crisp sharp intersection edge(s)
-        auto healedRes = deleteFacesAndHeal(body, {blendFaceIndex});
-        if (healedRes.ok()) {
-            const BrepBody& sharpBody = *healedRes.value;
-            std::vector<EdgeBlendItem> newBlendItems;
-            int closestFallbackEdge = 0;
-            double closestDist = 1e30;
-
-            for (int e = 1; e <= sharpBody.edgeCount(); ++e) {
-                const EdgeInspectionInfo einfo = sharpBody.inspectEdge(e);
-                const double distToBlend = (einfo.midPt - blendInfo.centroid).length();
-                if (distToBlend < closestDist) {
-                    closestDist = distToBlend;
-                    closestFallbackEdge = e;
-                }
-
-                bool existedBefore = false;
-                for (const Vec3& oldMid : origEdgeMidPts) {
-                    if ((oldMid - einfo.midPt).length() < 1e-3) {
-                        existedBefore = true;
-                        break;
-                    }
-                }
-                if (!existedBefore && distToBlend < std::max(25.0, blendInfo.radius * 6.0 + newRadiusMm * 3.0)) {
-                    newBlendItems.push_back({e, newRadiusMm, newRadiusMm});
-                }
-            }
-
-            if (newBlendItems.empty() && closestFallbackEdge >= 1) {
-                newBlendItems.push_back({closestFallbackEdge, newRadiusMm, newRadiusMm});
-            }
-
-            if (!newBlendItems.empty()) {
-                auto reblended = ModelingOps::edgeBlend(sharpBody, newBlendItems);
-                if (reblended.ok() && reblended.value->isValidSolid()) {
-                    return reblended;
-                }
-            }
-        }
-
-        // Fallback: radial offset on cylindrical/toroidal blend face
-        if (blendInfo.radius > 1e-5) {
-            const Vec3 radialVec = blendInfo.centroid - blendInfo.localFrame.origin;
-            const bool convexBlend = (radialVec.dot(blendInfo.outwardNormal) >= 0.0);
-            const double signedOff = convexBlend ? (newRadiusMm - blendInfo.radius) : -(newRadiusMm - blendInfo.radius);
-            return pullOrOffsetFaces(body, {blendFaceIndex}, signedOff);
-        }
-
-        return Result<BrepBody>::failure(ErrorCode::FilletFailed, "Unable to resize blend face");
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::FilletFailed,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT resizeBlendFace failure");
-    } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::FilletFailed, e.what());
-    }
-}
-
-Result<BrepBody> SyncModelingOps::replaceFaceWithPlane(
-    const BrepBody& body,
-    int targetFaceIndex,
-    const CoordinateSystem& referencePlane) {
-    if (body.isNull() || targetFaceIndex < 1 || targetFaceIndex > body.faceCount()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid target face for ReplaceFaceWithPlane");
-    }
-
-    try {
-        const FaceInspectionInfo finfo = body.inspectFace(targetFaceIndex);
-        Vec3 outNormal = referencePlane.zAxis.normalized();
-        if (outNormal.dot(finfo.outwardNormal) < 0.0) {
-            outNormal = -outNormal;
-        }
-
-        // Measure signed distance of targetFace boundary vertices to referencePlane along outNormal
-        double minSignedDist = 1e30;
-        for (TopExp_Explorer vExp(body.faceAt(targetFaceIndex), TopAbs_VERTEX); vExp.More(); vExp.Next()) {
-            const Vec3 vp = toVec3(BRep_Tool::Pnt(TopoDS::Vertex(vExp.Current())));
-            const double d = (vp - referencePlane.origin).dot(outNormal);
-            minSignedDist = std::min(minSignedDist, d);
-        }
-        if (minSignedDist > 1e29) {
-            minSignedDist = (finfo.centroid - referencePlane.origin).dot(outNormal);
-        }
-
-        BrepBody workingBody = body;
-        // Step 1: If any part of targetFace lies short of referencePlane, pull targetFace past referencePlane first!
-        if (minSignedDist < -1e-5) {
-            const double cosTilt = std::max(0.25, std::abs(outNormal.dot(finfo.outwardNormal)));
-            const double extendDist = (std::abs(minSignedDist) / cosTilt) + 2.0;
-            auto extRes = pullOrOffsetFaces(workingBody, {targetFaceIndex}, extendDist);
-            if (extRes.ok()) {
-                workingBody = std::move(*extRes.value);
-            }
-        }
-
-        // Step 2: Cut away everything on the +outNormal (air) half-space of referencePlane
-        const BoundingBox3D wb = workingBody.boundingBox();
-        const double span = std::max(500.0, wb.diagonal() * 4.0);
-        Vec3 xAx = (referencePlane.xAxis - outNormal * referencePlane.xAxis.dot(outNormal)).normalized();
-        if (xAx.lengthSq() < 0.5) {
-            const Vec3 hint = (std::abs(outNormal.z) < 0.9) ? Vec3{0.0, 0.0, 1.0} : Vec3{1.0, 0.0, 0.0};
-            xAx = (hint - outNormal * hint.dot(outNormal)).normalized();
-        }
-        const CoordinateSystem alignedPlane{
-            referencePlane.origin - xAx * span - outNormal.cross(xAx).normalized() * span,
-            xAx,
-            outNormal.cross(xAx).normalized(),
-            outNormal,
-        };
-
-        BRepPrimAPI_MakeBox airHalfBox(toGpAx2(alignedPlane), span * 2.0, span * 2.0, span * 2.0);
-        auto trimmed = ModelingOps::booleanOp(workingBody, BrepBody(airHalfBox.Shape()), BooleanMode::Subtract);
-        if (!trimmed.ok()) {
-            return trimmed;
-        }
-        return Result<BrepBody>::success(BrepBody(unifyShape(trimmed.value->shape())));
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::BooleanFailed,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT replaceFaceWithPlane failure");
     } catch (const std::exception& e) {
         return Result<BrepBody>::failure(ErrorCode::BooleanFailed, e.what());
     }
@@ -1538,54 +1090,47 @@ Result<BrepBody> CurveSurfaceOps::thickenSheet(
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "ThickenSheet requires a valid sheet body");
     }
 
-    double baseShift = 0.0;
-    double totalThick = thickness1Mm;
-    if (std::abs(thickness2Mm) > 1e-6) {
-        if (thickness1Mm * thickness2Mm > 0.0 && std::abs(thickness1Mm - thickness2Mm) < 1e-6) {
-            baseShift = -thickness2Mm;
-            totalThick = thickness1Mm + thickness2Mm;
-        } else {
-            baseShift = thickness2Mm;
-            totalThick = thickness1Mm - thickness2Mm;
-        }
-    }
-
-    if (std::abs(totalThick) <= 1e-5) {
+    const double baseShift = -thickness2Mm;
+    const double totalThick = thickness1Mm + thickness2Mm;
+    if (!std::isfinite(totalThick) || totalThick == 0.0) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "ThickenSheet total thickness must be non-zero");
     }
 
     try {
+        // A planar offset is an exact translation. Keep the original oriented
+        // normal even if the back thickness or the combined span is negative.
+        if (sheetBody.faceCount() == 1) {
+            const auto f = sheetBody.inspectFace(1);
+            if (f.kind == AnalyticSurfaceKind::Plane) {
+                TopoDS_Shape start = sheetBody.faceAt(1);
+                if (baseShift != 0.0) {
+                    gp_Trsf shift;
+                    shift.SetTranslation(toGpVec(f.outwardNormal * baseShift));
+                    BRepBuilderAPI_Transform offset(start, shift, true);
+                    if (!offset.IsDone() || offset.Shape().IsNull())
+                        return Result<BrepBody>::failure(ErrorCode::ShellFailed, "加厚前的片体偏置失败");
+                    start = offset.Shape();
+                }
+                BRepPrimAPI_MakePrism prism(start, toGpVec(f.outwardNormal * totalThick), true);
+                if (!prism.IsDone() || !BrepBody(prism.Shape()).isValidSolid())
+                    return Result<BrepBody>::failure(ErrorCode::ShellFailed, "片体加厚未生成有效实体");
+                return Result<BrepBody>::success(BrepBody(prism.Shape()));
+            }
+        }
+
         BrepBody startSheet = sheetBody;
-        if (std::abs(baseShift) > 1e-6) {
+        if (baseShift != 0.0) {
             auto shifted = offsetSurface(sheetBody, baseShift);
-            if (shifted.ok()) {
-                startSheet = std::move(*shifted.value);
-            }
+            if (!shifted.ok()) return shifted;
+            startSheet = std::move(*shifted.value);
         }
 
-        // Primary: MakeThickSolidBySimple on open shell / face
-        try {
-            BRepOffsetAPI_MakeThickSolid thickener;
-            thickener.MakeThickSolidBySimple(startSheet.shape(), totalThick);
-            if (thickener.IsDone() && !thickener.Shape().IsNull()) {
-                TopoDS_Shape res = thickener.Shape();
-                if (computeSolidVolume(res) < 0.0) {
-                    res.Reverse();
-                }
-                return Result<BrepBody>::success(BrepBody(res));
-            }
-        } catch (const Standard_Failure&) {
-        }
-
-        // Fallback for single planar face: exact BRepPrimAPI_MakePrism along face normal
-        if (startSheet.faceCount() == 1) {
-            const FaceInspectionInfo finfo = startSheet.inspectFace(1);
-            if (finfo.kind == AnalyticSurfaceKind::Plane) {
-                BRepPrimAPI_MakePrism prism(startSheet.faceAt(1), toGpVec(finfo.outwardNormal * totalThick), true);
-                if (prism.IsDone()) {
-                    return Result<BrepBody>::success(BrepBody(prism.Shape()));
-                }
-            }
+        BRepOffsetAPI_MakeThickSolid thickener;
+        thickener.MakeThickSolidBySimple(startSheet.shape(), totalThick);
+        if (thickener.IsDone() && !thickener.Shape().IsNull()) {
+            TopoDS_Shape res = thickener.Shape();
+            if (computeSolidVolume(res) < 0.0) res.Reverse();
+            return Result<BrepBody>::success(BrepBody(res));
         }
 
         return Result<BrepBody>::failure(ErrorCode::ShellFailed, "Failed to thicken sheet into watertight solid");
@@ -2360,6 +1905,8 @@ Result<BrepBody> CurveSurfaceOps::trimSheetByTool(
 }
 
 Result<BrepBody> CurveSurfaceOps::untrimSheet(const BrepBody& sheetOrBody, int faceIndex) {
+    if (!sheetOrBody.isSheetBody() || sheetOrBody.faceCount() != 1 || faceIndex != 1)
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "取消修剪仅适用于单张片体，请先提取目标面");
     return curveResult<BrepBody>([&] {
         const auto& face = selectedFace(sheetOrBody, faceIndex);
         auto surface = BRep_Tool::Surface(face);

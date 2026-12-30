@@ -4,6 +4,7 @@
 #include "ugnx/kernel/brep_body.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace ugnx {
@@ -40,13 +41,19 @@ struct RenderMesh {
     BoundingBox3D bounds;
     std::uint64_t meshRevisionId = 0;
     std::vector<FaceTriRange> faceRanges; // Indexed by 1-based B-Rep face index
-    std::shared_ptr<const RenderMeshAccel> accel;
+    mutable std::shared_ptr<const RenderMeshAccel> accel;
 
     void bumpRevision() noexcept;
     static std::uint64_t nextRevisionId() noexcept;
 
     [[nodiscard]] std::size_t triangleCount() const noexcept { return indices.size() / 3; }
     [[nodiscard]] bool empty() const noexcept { return indices.empty() && edges.empty(); }
+
+    std::uint64_t scalarRevisionId = 0;
+    std::vector<std::uint8_t> scalarValidMask{}; // Empty = all valid, otherwise 1 = valid, 0 = unknown.
+    void bumpScalarRevision() noexcept;
+    static std::uint64_t accelBuildCount() noexcept;
+    static void resetAccelBuildCount() noexcept;
 };
 
 struct TessellationOptions {
@@ -59,6 +66,12 @@ struct TessellationOptions {
 struct Ray3D {
     Vec3 origin;
     Vec3 direction; // unit vector
+};
+
+struct PickClipPlane {
+    Vec3 origin{0.0, 0.0, 0.0};
+    Vec3 normal{0.0, 0.0, 1.0}; // Keep P iff (P - origin).dot(normal) <= tolerance.
+    double tolerance = 1e-4;
 };
 
 enum class PointSnapMode {
@@ -91,6 +104,14 @@ public:
     static void rebuildSpatialIndex(RenderMesh& mesh);
     static RenderMesh tessellate(const BrepBody& body, const TessellationOptions& opts = {});
 
+    // Local-space triangle queries reuse the picking BVH. distanceAlongRay is
+    // the Euclidean distance from the query point or from the ray origin.
+    static std::optional<PickHit> nearestMeshPoint(
+        const RenderMesh& mesh, const Vec3& point, double maxDistanceMm);
+    static std::optional<PickHit> firstOpposingMeshHit(
+        const RenderMesh& mesh, const Ray3D& ray, double minDistanceMm, double maxDistanceMm,
+        bool invertNormals = false);
+
     // BVH-accelerated 3D ray picking supporting Face, Edge, Vertex & overlapping Quick Pick candidates
     static std::vector<PickHit> pickBody(
         SafeTag objectTag,
@@ -101,7 +122,9 @@ public:
         double worldPickRadiusMm,
         bool allowFaces = true,
         bool allowEdges = true,
-        bool allowVertices = true);
+        bool allowVertices = true,
+        const std::vector<PickClipPlane>& worldClipPlanes = {},
+        double rayTMin = 0.0);
 
     // Transformed picking for Assembly components & moved bodies
     static std::vector<PickHit> pickBodyTransformed(
@@ -115,7 +138,9 @@ public:
         double worldPickRadiusMm,
         bool allowFaces = true,
         bool allowEdges = true,
-        bool allowVertices = true);
+        bool allowVertices = true,
+        const std::vector<PickClipPlane>& worldClipPlanes = {},
+        double rayTMin = 0.0);
 
     // Exact 3D Point Constructor / Snap resolver on a picked entity
     static Vec3 snapPointOnHit(

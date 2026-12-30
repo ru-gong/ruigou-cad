@@ -104,6 +104,12 @@ using ShapeList = NCollection_List<TopoDS_Shape>;
 using ShapeAncestorsMap = NCollection_IndexedDataMap<TopoDS_Shape, ShapeList, TopTools_ShapeMapHasher>;
 
 constexpr double kPi = std::numbers::pi;
+std::atomic<std::uint64_t> g_accelBuildCount{0};
+
+bool hasSurface(const TopoDS_Face& face) {
+    TopLoc_Location location;
+    return !face.IsNull() && !BRep_Tool::Surface(face, location).IsNull();
+}
 
 inline Vec3 toVec3(const gp_Pnt& p) noexcept {
     return {p.X(), p.Y(), p.Z()};
@@ -279,6 +285,7 @@ bool edgeTangentAtVertex(const TopoDS_Edge& e, const gp_Pnt& vPt, bool outgoing,
 
 bool evaluateFaceNormalAtEdgeMid(const TopoDS_Edge& edge, const TopoDS_Face& face, Vec3& outNormal) {
     try {
+        if (!hasSurface(face)) return false;
         double cFirst = 0.0;
         double cLast = 0.0;
         occ::handle<Geom2d_Curve> pcurve = BRep_Tool::CurveOnSurface(edge, face, cFirst, cLast);
@@ -309,14 +316,15 @@ bool smoothAcross(const TopoDS_Edge& edge, const TopoDS_Face& a, const TopoDS_Fa
            na.dot(nb) >= cosTol;
 }
 
-bool rayBoxIntersect(const Vec3& rayOrigin, const Vec3& rayDir, const BoundingBox3D& box, double pad, double& tMinOut) {
+bool rayBoxIntersect(const Vec3& rayOrigin, const Vec3& rayDir, const BoundingBox3D& box,
+                     double pad, double& tMinOut, double rayTMin) {
     if (!box.valid()) {
         return false;
     }
     const Vec3 bMin{box.minPt.x - pad, box.minPt.y - pad, box.minPt.z - pad};
     const Vec3 bMax{box.maxPt.x + pad, box.maxPt.y + pad, box.maxPt.z + pad};
 
-    double tmin = -1e30;
+    double tmin = rayTMin;
     double tmax = 1e30;
 
     const double orig[3] = {rayOrigin.x, rayOrigin.y, rayOrigin.z};
@@ -344,10 +352,7 @@ bool rayBoxIntersect(const Vec3& rayOrigin, const Vec3& rayDir, const BoundingBo
         }
     }
 
-    if (tmax < 0.0) {
-        return false;
-    }
-    tMinOut = std::max(0.0, tmin);
+    tMinOut = tmin;
     return true;
 }
 
@@ -359,12 +364,11 @@ bool rayTriangleIntersect(
     const Vec3& v2,
     double& outT,
     double& w1, double& w2) {
-    constexpr double kEps = 1e-9;
     const Vec3 e1 = v1 - v0;
     const Vec3 e2 = v2 - v0;
     const Vec3 pvec = rayDir.cross(e2);
     const double det = e1.dot(pvec);
-    if (std::abs(det) < kEps) {
+    if (det * det <= 1e-24 * e1.lengthSq() * e2.lengthSq()) {
         return false;
     }
 
@@ -381,94 +385,46 @@ bool rayTriangleIntersect(
         return false;
     }
 
-    const double t = e2.dot(qvec) * invDet;
-    if (t < 1e-7) {
-        return false;
-    }
-
-    outT = t;
+    outT = e2.dot(qvec) * invDet;
     w1 = u;
     w2 = v;
     return true;
 }
 
-// Closest distance between infinite ray R(t) = rayOrigin + t * rayDir (t >= 0) and segment S(s) = p0 + s*(p1 - p0), s in [0,1]
-void raySegmentClosest(
-    const Vec3& rayOrigin,
-    const Vec3& rayDir,
-    const Vec3& p0,
-    const Vec3& p1,
-    double& outRayT,
-    Vec3& outSegPt,
-    double& outDist) {
-    const Vec3 u = rayDir;
-    const Vec3 v = p1 - p0;
-    const Vec3 w = rayOrigin - p0;
-
-    const double a = u.dot(u); // ~1.0
-    const double b = u.dot(v);
-    const double c = v.dot(v);
-    const double d = u.dot(w);
-    const double e = v.dot(w);
-
-    double tN = 0.0;
-    double tD = 1.0;
-    double sN = 0.0;
-    double sD = 1.0;
-
-    const double denom = a * c - b * b;
-    if (c < 1e-16) {
-        // Degenerate segment (single point p0)
-        outSegPt = p0;
-        outRayT = std::max(0.0, (p0 - rayOrigin).dot(u));
-        const Vec3 rayPt = rayOrigin + u * outRayT;
-        outDist = (outSegPt - rayPt).length();
-        return;
+// Minimize projected distance over the visible portion of the segment.
+// This also handles an edge parallel to the ray crossing the section plane.
+bool raySegmentClosest(const Ray3D& ray, const Vec3& p0, const Vec3& p1,
+                       const std::vector<PickClipPlane>& planes, double rayTMin,
+                       double& outRayT, Vec3& outPoint, double& outDist) {
+    double lo = 0.0, hi = 1.0;
+    auto clip = [&](double d0, double d1) {
+        if (d0 > 0.0 && d1 > 0.0) return false;
+        if (d0 > 0.0) lo = std::max(lo, d0 / (d0 - d1));
+        if (d1 > 0.0) hi = std::min(hi, d0 / (d0 - d1));
+        return lo <= hi;
+    };
+    const double t0 = (p0 - ray.origin).dot(ray.direction);
+    const double t1 = (p1 - ray.origin).dot(ray.direction);
+    if (!clip(rayTMin - t0, rayTMin - t1)) return false;
+    for (const auto& plane : planes) {
+        if (!clip((p0 - plane.origin).dot(plane.normal) - plane.tolerance,
+                  (p1 - plane.origin).dot(plane.normal) - plane.tolerance)) return false;
     }
-
-    if (denom < 1e-14) {
-        // Ray and segment are parallel
-        sN = 0.0;
-        sD = 1.0;
-        tN = -d;
-        tD = a;
-    } else {
-        tN = (b * e - c * d);
-        sN = (a * e - b * d);
-        tD = denom;
-        sD = denom;
-
-        if (sN < 0.0) {
-            sN = 0.0;
-            tN = -d;
-            tD = a;
-        } else if (sN > sD) {
-            sN = sD;
-            tN = -d + b;
-            tD = a;
-        }
+    const Vec3 edge = p1 - p0;
+    const Vec3 projected = edge - ray.direction * edge.dot(ray.direction);
+    const double lengthSq = projected.lengthSq();
+    const Vec3 offset = (ray.origin - p0) + ray.direction * t0;
+    double s = lengthSq > 1e-24 * edge.lengthSq()
+        ? std::clamp(offset.dot(projected) / lengthSq, lo, hi)
+        : (t0 < t1 ? lo : hi);
+    // Keep a rounded section endpoint on the retained side of its plane.
+    if ((s == lo && lo > 0.0) || (s == hi && hi < 1.0)) {
+        s = std::lerp(s, std::midpoint(lo, hi), 16 * std::numeric_limits<double>::epsilon());
     }
-
-    if (tN < 0.0) {
-        tN = 0.0;
-        if (e < 0.0) {
-            sN = 0.0;
-        } else if (e > c) {
-            sN = sD;
-        } else {
-            sN = e;
-            sD = c;
-        }
-    }
-
-    const double t = (std::abs(tN) < 1e-16) ? 0.0 : (tN / tD);
-    const double s = (std::abs(sN) < 1e-16) ? 0.0 : (sN / sD);
-
-    outRayT = std::max(0.0, t);
-    const double sClamped = std::clamp(s, 0.0, 1.0);
-    outSegPt = p0 + v * sClamped;
-    const Vec3 rayPt = rayOrigin + u * outRayT;
-    outDist = (outSegPt - rayPt).length();
+    outPoint = p0 + edge * s;
+    outRayT = std::max(rayTMin, std::lerp(t0, t1, s));
+    outDist = (outPoint - (ray.origin + ray.direction * outRayT)).length();
+    return true;
 }
 
 const char* surfaceKindChinese(AnalyticSurfaceKind k) noexcept {
@@ -509,9 +465,11 @@ struct BrepBody::Impl {
     mutable bool edgesBuilt = false;
     mutable bool verticesBuilt = false;
 
-    mutable std::recursive_mutex mutex;
+    // Rigid placements share the underlying TShape and its mutable triangulations.
+    std::shared_ptr<std::recursive_mutex> mutex = std::make_shared<std::recursive_mutex>();
     std::uint64_t revision = 0;
     mutable std::optional<BoundingBox3D> cachedBBox;
+    mutable std::optional<bool> hasMeshOnlyFace;
     struct FaceMass {
         double area;
         Vec3 centroid;
@@ -535,14 +493,14 @@ struct BrepBody::Impl {
     }
 
     UVBounds boundsForFace(int index, const TopoDS_Face& face) const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         auto it = faceBounds.find(index);
         if (it != faceBounds.end()) return it->second;
         return faceBounds.emplace(index, boundedUV(face)).first->second;
     }
 
     const ShapeAncestorsMap& ancestors(TopAbs_ShapeEnum child) const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         auto& map = child == TopAbs_EDGE ? edgeToFaces : vertexToEdges;
         if (!map) {
             ShapeAncestorsMap built;
@@ -554,7 +512,7 @@ struct BrepBody::Impl {
     }
 
     const std::vector<int>& boundaryForFace(int index) const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         ensureFaces();
         static const std::vector<int> empty;
         if (index < 1 || index > faces.Extent()) return empty;
@@ -572,7 +530,7 @@ struct BrepBody::Impl {
     }
 
     void ensureFaces() const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         if (!facesBuilt) {
             faces.Clear();
             if (!shape.IsNull()) {
@@ -583,7 +541,7 @@ struct BrepBody::Impl {
     }
 
     void ensureEdges() const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         if (!edgesBuilt) {
             edges.Clear();
             if (!shape.IsNull()) {
@@ -598,7 +556,7 @@ struct BrepBody::Impl {
     }
 
     void ensureVertices() const {
-        std::lock_guard lock(mutex);
+        std::lock_guard lock(*mutex);
         if (!verticesBuilt) {
             vertices.Clear();
             if (!shape.IsNull()) {
@@ -625,10 +583,10 @@ bool BrepBody::isNull() const noexcept {
 }
 
 bool BrepBody::isValidSolid() const {
-    if (isNull() || solidCount() <= 0) {
+    if (isNull() || solidCount() <= 0 || isTriangulationOnlyMesh()) {
         return false;
     }
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     try {
         BRepCheck_Analyzer analyzer(impl_->shape, false);
         if (!analyzer.IsValid()) {
@@ -647,6 +605,27 @@ bool BrepBody::isSheetBody() const {
         return false;
     }
     return solidCount() == 0 && faceCount() > 0;
+}
+
+bool BrepBody::isTriangulationOnlyMesh() const noexcept {
+    if (isNull()) return false;
+    try {
+        std::lock_guard lock(*impl_->mutex);
+        if (impl_->hasMeshOnlyFace) return *impl_->hasMeshOnlyFace;
+        const int count = faceCount();
+        for (int i = 1; i <= count; ++i) {
+            const auto& face = TopoDS::Face(impl_->faces.FindKey(i));
+            TopLoc_Location loc;
+            if (!hasSurface(face) && !BRep_Tool::Triangulation(face, loc).IsNull()) {
+                impl_->hasMeshOnlyFace = true;
+                return true;
+            }
+        }
+        impl_->hasMeshOnlyFace = false;
+    } catch (...) {
+        // Do not cache an unsuccessful query.
+    }
+    return false;
 }
 
 const TopoDS_Shape& BrepBody::shape() const {
@@ -835,11 +814,11 @@ FaceQuickInfo BrepBody::inspectFaceFast(int oneBasedIndex) const {
     FaceQuickInfo info;
     info.faceIndex = oneBasedIndex;
     if (isNull()) return info;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     const auto it = impl_->faceQuickCache.find(oneBasedIndex);
     if (it != impl_->faceQuickCache.end()) return it->second;
     const auto& face = faceAt(oneBasedIndex);
-    if (face.IsNull()) return info;
+    if (!hasSurface(face)) return info;
     try {
         info = quickFaceGeometry(face, oneBasedIndex, impl_->boundsForFace(oneBasedIndex, face));
         impl_->faceQuickCache.emplace(oneBasedIndex, info);
@@ -854,8 +833,9 @@ FaceLocalSample BrepBody::sampleFaceAtPoint(int index, const Vec3& localPoint,
     const auto& face = faceAt(index);
     if (face.IsNull() || !std::isfinite(localPoint.x) || !std::isfinite(localPoint.y) ||
         !std::isfinite(localPoint.z)) return sample;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     try {
+        if (!hasSurface(face)) return sample;
         BRepAdaptor_Surface surf(face, false);
         const auto b = impl_->boundsForFace(index, face);
         const gp_Pnt point = toGpPnt(localPoint);
@@ -926,6 +906,23 @@ FaceLocalSample BrepBody::sampleFaceAtPoint(int index, const Vec3& localPoint,
         sample.pointOnFace = toVec3(props.Value());
         sample.uv = {u, v};
         const bool reversed = face.Orientation() == TopAbs_REVERSED;
+        if (surf.GetType() == GeomAbs_Sphere) {
+            // The U derivative vanishes at both poles. The limiting curvature
+            // and oriented normal are still defined everywhere on a sphere.
+            const gp_Sphere sphere = surf.Sphere();
+            if (!(sphere.Radius() > 0.0)) return sample;
+            const Vec3 radial = (sample.pointOnFace - toVec3(sphere.Location())).normalized();
+            const double orientation = sphere.Direct() != reversed ? 1.0 : -1.0;
+            sample.outwardNormal = radial * orientation;
+            sample.uTangent = toVec3(sphere.YAxis().Direction()) * std::cos(u) -
+                              toVec3(sphere.XAxis().Direction()) * std::sin(u);
+            sample.vTangent = radial.cross(sample.uTangent) * (sphere.Direct() ? 1.0 : -1.0);
+            sample.minCurvatureRadiusMm = sample.maxCurvatureRadiusMm = orientation * sphere.Radius();
+            sample.meanCurvatureInvMm = -orientation / sphere.Radius();
+            sample.gaussianCurvatureInvMm2 = 1.0 / (sphere.Radius() * sphere.Radius());
+            sample.hasCurvature = sample.valid = true;
+            return sample;
+        }
         if (props.IsNormalDefined()) {
             sample.outwardNormal = toVec3(props.Normal());
             if (reversed) sample.outwardNormal = -sample.outwardNormal;
@@ -942,11 +939,12 @@ FaceLocalSample BrepBody::sampleFaceAtPoint(int index, const Vec3& localPoint,
         sample.valid = true;
         if (props.IsCurvatureDefined()) {
             // OCCT uses the second fundamental form. Convex outward curvature is negative.
-            const double sign = reversed ? 1.0 : -1.0;
+            const double sign = reversed ? -1.0 : 1.0;
             double k1 = props.MinCurvature() * sign, k2 = props.MaxCurvature() * sign;
             if (std::abs(k1) < std::abs(k2)) std::swap(k1, k2);
-            sample.minCurvatureRadiusMm = std::abs(k1) > 1e-7 ? 1.0 / k1 : 0.0;
-            sample.maxCurvatureRadiusMm = std::abs(k2) > 1e-7 ? 1.0 / k2 : 0.0;
+            // The displayed radius convention remains positive for convex faces.
+            sample.minCurvatureRadiusMm = std::abs(k1) > 1e-7 ? -1.0 / k1 : 0.0;
+            sample.maxCurvatureRadiusMm = std::abs(k2) > 1e-7 ? -1.0 / k2 : 0.0;
             sample.meanCurvatureInvMm = sign * props.MeanCurvature();
             sample.gaussianCurvatureInvMm2 = props.GaussianCurvature();
             sample.hasCurvature = true;
@@ -968,7 +966,7 @@ FaceInspectionInfo BrepBody::inspectFaceProperties(int index, bool exact) const 
     FaceInspectionInfo info;
     info.faceIndex = index;
     if (isNull()) return info;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     auto& cache = exact ? impl_->exactFaceInfoCache : impl_->faceInfoCache;
     if (const auto it = cache.find(index); it != cache.end()) return it->second;
     const auto& face = faceAt(index);
@@ -984,7 +982,9 @@ FaceInspectionInfo BrepBody::inspectFaceProperties(int index, bool exact) const 
     try {
         TopLoc_Location loc;
         const auto& tri = BRep_Tool::Triangulation(face, loc);
-        if (!exact && faceCount() > 128 && !tri.IsNull() && tri->HasGeometry() && tri->NbTriangles() > 0) {
+        const bool meshOnly = !hasSurface(face);
+        if ((meshOnly || (!exact && faceCount() > 128)) &&
+            !tri.IsNull() && tri->HasGeometry() && tri->NbTriangles() > 0) {
             if (static_cast<std::size_t>(index) < impl_->meshFaceMass.size() &&
                 impl_->meshFaceMass[index].area > 0.0) {
                 info.areaMm2 = impl_->meshFaceMass[index].area;
@@ -1005,7 +1005,7 @@ FaceInspectionInfo BrepBody::inspectFaceProperties(int index, bool exact) const 
                     info.areaMm2 *= xf.ScaleFactor() * xf.ScaleFactor();
                 }
             }
-        } else {
+        } else if (!meshOnly) {
             if (!exact) return cache.emplace(index, inspectFaceExact(index)).first->second;
             GProp_GProps props;
             BRepGProp::SurfaceProperties(face, props, 1e-4);
@@ -1031,7 +1031,7 @@ EdgeInspectionInfo BrepBody::inspectEdge(int oneBasedIndex) const {
     info.edgeIndex = oneBasedIndex;
 
     if (isNull()) return info;
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     const auto it = impl_->edgeInfoCache.find(oneBasedIndex);
     if (it != impl_->edgeInfoCache.end()) return it->second;
     const TopoDS_Edge& edge = edgeAt(oneBasedIndex);
@@ -1100,7 +1100,7 @@ EdgeInspectionInfo BrepBody::inspectEdge(int oneBasedIndex) const {
 Vec3 BrepBody::curveTangentAtPoint(int index, const Vec3& localPoint) const {
     const auto& edge = edgeAt(index);
     if (!edge.IsNull() && !BRep_Tool::Degenerated(edge)) {
-        std::lock_guard lock(impl_->mutex);
+        std::lock_guard lock(*impl_->mutex);
         try {
             BRepAdaptor_Curve adaptor(edge);
             double lo = adaptor.FirstParameter(), hi = adaptor.LastParameter();
@@ -1152,7 +1152,7 @@ std::vector<int> BrepBody::tangentEdgeChain(int seedEdgeIndex, double angleTolDe
         return chain;
     }
 
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     try {
         const auto& vertexToEdges = impl_->ancestors(TopAbs_VERTEX);
 
@@ -1221,7 +1221,7 @@ std::vector<int> BrepBody::tangentFaceChain(int seedFaceIndex, double angleTolDe
         return chain;
     }
 
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     try {
         const auto& edgeToFaces = impl_->ancestors(TopAbs_EDGE);
 
@@ -1268,7 +1268,7 @@ std::vector<int> BrepBody::tangentFaceChain(int seedFaceIndex, double angleTolDe
 std::vector<int> BrepBody::connectedEdgeChain(int seed, bool stopAtIntersection, double maxCornerDeg) const {
     const int count = edgeCount();
     if (seed < 1 || seed > count || BRep_Tool::Degenerated(edgeAt(seed))) return {};
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     const auto& atVertex = impl_->ancestors(TopAbs_VERTEX);
     const auto& onEdge = impl_->ancestors(TopAbs_EDGE);
     const double cosTol = std::cos(std::clamp(maxCornerDeg, 0.0, 180.0) * kPi / 180.0);
@@ -1326,7 +1326,7 @@ std::vector<int> BrepBody::selectFacesByRule(FaceSelectionRule rule, int seed, d
     if (rule == FaceSelectionRule::SingleFace) return {seed};
     if (rule == FaceSelectionRule::TangentFaces) return tangentFaceChain(seed, angleTolDeg);
 
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     const auto& neighbors = impl_->ancestors(TopAbs_EDGE);
     const bool pocket = rule == FaceSelectionRule::BossPocketFaces;
     const bool blend = rule == FaceSelectionRule::FilletBlendFaces;
@@ -1687,12 +1687,14 @@ BoundingBox3D BrepBody::boundingBox() const {
         return bbox;
     }
 
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     if (impl_->cachedBBox) return *impl_->cachedBBox;
     try {
         Bnd_Box occtBox;
         const int count = faceCount();
-        if (count > 64) {
+        if (isTriangulationOnlyMesh()) {
+            BRepBndLib::Add(impl_->shape, occtBox, true);
+        } else if (count > 64) {
             bool hasTriangles = false;
             TopLoc_Location loc;
             for (int i = 1; i <= count && !hasTriangles; ++i) {
@@ -1719,27 +1721,59 @@ BoundingBox3D BrepBody::boundingBox() const {
     return bbox;
 }
 
-BrepBody BrepBody::transformed(const RigidTransform& xf) const {
-    if (isNull()) {
-        return {};
+Result<BrepBody> BrepBody::tryTransformed(const RigidTransform& xf) const {
+    using TransformResult = Result<BrepBody>;
+    if (isNull()) return TransformResult::failure(ErrorCode::InvalidInput, "Cannot transform an empty body");
+    if (isRigidIdentity(xf)) return TransformResult::success(*this);
+    const Vec3 x = xf.applyVector({1, 0, 0});
+    const Vec3 y = xf.applyVector({0, 1, 0});
+    const Vec3 z = xf.applyVector({0, 0, 1});
+    const double determinant = x.cross(y).dot(z);
+    const double scaleSq = x.lengthSq();
+    const double tol = 1e-7 * scaleSq;
+    // gp_Trsf orthogonalizes its input. Reject invalid matrices instead of
+    // silently replacing a shear or singular placement with a different pose.
+    if (!std::isfinite(xf.trans.lengthSq()) || !std::isfinite(determinant) ||
+        std::abs(determinant) < 1e-15 || std::abs(y.lengthSq() - scaleSq) > tol ||
+        std::abs(z.lengthSq() - scaleSq) > tol || std::abs(x.dot(y)) > tol ||
+        std::abs(x.dot(z)) > tol || std::abs(y.dot(z)) > tol) {
+        return TransformResult::failure(ErrorCode::InvalidInput, "Invalid body transformation");
     }
-    std::lock_guard lock(impl_->mutex);
+    const bool rigid = std::abs(determinant - 1.0) <= 1e-7;
+    std::lock_guard lock(*impl_->mutex);
     try {
-        const gp_Trsf trsf = toGpTrsf(xf);
-        BRepBuilderAPI_Transform xform(impl_->shape, trsf, true);
-        if (xform.IsDone()) {
-            return BrepBody(xform.Shape());
+        gp_Trsf trsf = toGpTrsf(xf);
+        if (rigid) trsf.SetScaleFactor(1.0);
+        TopoDS_Shape result;
+        try {
+            BRepBuilderAPI_Transform xform(impl_->shape, trsf, !rigid, !rigid);
+            if (xform.IsDone()) result = xform.Shape();
+        } catch (const std::exception&) {
+            if (!rigid) throw;
         }
-    } catch (const Standard_Failure&) {
+        if (result.IsNull() && rigid) result = impl_->shape.Moved(TopLoc_Location(trsf));
+        if (result.IsNull()) {
+            return TransformResult::failure(ErrorCode::InvalidOutput, "Body transformation returned no shape");
+        }
+        BrepBody placed(result);
+        if (result.IsPartner(impl_->shape)) placed.impl_->mutex = impl_->mutex;
+        return TransformResult::success(std::move(placed));
+    } catch (const std::exception& failure) {
+        return TransformResult::failure(ErrorCode::InvalidOutput,
+            *failure.what() ? failure.what() : "Body transformation failed");
     }
-    return *this;
+}
+
+BrepBody BrepBody::transformed(const RigidTransform& xf) const {
+    auto result = tryTransformed(xf);
+    return result.ok() ? std::move(*result.value) : BrepBody{};
 }
 
 std::string BrepBody::toBrepString() const {
     if (isNull()) {
         return {};
     }
-    std::lock_guard lock(impl_->mutex);
+    std::lock_guard lock(*impl_->mutex);
     try {
         std::ostringstream oss;
         BRepTools::Write(impl_->shape, oss, false, false, TopTools_FormatVersion_CURRENT);
@@ -1762,12 +1796,9 @@ Result<BrepBody> BrepBody::fromBrepString(const std::string& brepData) {
             return Result<BrepBody>::failure(ErrorCode::IoError, "Failed to read TopoDS_Shape from BREP stream");
         }
         return Result<BrepBody>::success(BrepBody(restored));
-    } catch (const Standard_Failure& e) {
-        return Result<BrepBody>::failure(
-            ErrorCode::IoError,
-            e.GetMessageString() ? e.GetMessageString() : "OCCT BRepTools::Read failure");
     } catch (const std::exception& e) {
-        return Result<BrepBody>::failure(ErrorCode::IoError, e.what());
+        return Result<BrepBody>::failure(
+            ErrorCode::IoError, *e.what() ? e.what() : "OCCT BRepTools::Read failure");
     }
 }
 
@@ -1817,7 +1848,7 @@ FaceMeshData extractFaceMesh(const TopoDS_Face& face, int fIdx) {
         data.range.bounds.expand(wp);
     }
 
-    if (tri->HasUVNodes()) {
+    if (tri->HasUVNodes() && hasSurface(face)) {
         try {
             BRepAdaptor_Surface surf(face, false);
             BRepLProp_SLProps slprops(surf, 1, 1e-6);
@@ -2177,17 +2208,42 @@ public:
     }
 
     template<class Visit>
-    void visit(const Ray3D& ray, double pad, const Visit& candidate) const {
+    void visit(const Ray3D& ray, double pad, double rayTMin, const Visit& candidate) const {
         double entry;
         for (std::size_t i = 0; i < nodes_.size();) {
             const auto& node = nodes_[i];
-            if (!rayBoxIntersect(ray.origin, ray.direction, node.box, pad, entry)) {
+            if (!rayBoxIntersect(ray.origin, ray.direction, node.box, pad, entry, rayTMin)) {
                 i = node.end;
                 continue;
             }
             for (std::size_t j = 0; j < node.count; ++j) candidate(ids_[node.first + j]);
             ++i;
         }
+    }
+
+    // Visit near children first and shrink the search interval after each
+    // improvement. Preorder subtree end offsets also identify right children.
+    template<class Bound, class Visit>
+    void nearest(double limit, const Bound& lowerBound, const Visit& candidate) const {
+        auto descend = [&](auto&& self, std::size_t index, double bound) -> void {
+            if (!std::isfinite(bound) || bound > limit) return;
+            const auto& node = nodes_[index];
+            if (node.count) {
+                for (std::size_t j = 0; j < node.count; ++j) candidate(ids_[node.first + j], limit);
+                return;
+            }
+            auto left = index + 1;
+            auto right = nodes_[left].end;
+            double a = lowerBound(nodes_[left].box);
+            double b = lowerBound(nodes_[right].box);
+            if (a > b) {
+                std::swap(a, b);
+                std::swap(left, right);
+            }
+            self(self, left, a);
+            self(self, right, b);
+        };
+        if (!nodes_.empty()) descend(descend, 0, lowerBound(nodes_.front().box));
     }
 };
 
@@ -2222,15 +2278,20 @@ struct RenderMeshAccel {
     std::vector<EdgePickIndex> edgeData;
     mutable std::mutex vertexMutex;
     mutable std::shared_ptr<const VertexPickIndex> vertices;
+    // An empty render mesh may require tessellation on its first pick.
+    // Store the geometry without a back-reference to this index.
+    mutable std::unique_ptr<RenderMesh> fallback;
+    mutable std::uint64_t fallbackRevision = 0;
 
     explicit RenderMeshAccel(const RenderMesh& mesh) {
+        g_accelBuildCount.fetch_add(1, std::memory_order_relaxed);
         std::vector<BvhPrimitive> primitives;
         primitives.reserve(mesh.triangleCount());
         for (std::size_t base = 0; base + 2 < mesh.indices.size(); base += 3) {
             const auto i = mesh.indices[base], j = mesh.indices[base + 1], k = mesh.indices[base + 2];
-            if (i >= mesh.vertices.size() || j >= mesh.vertices.size() || k >= mesh.vertices.size() ||
-                mesh.vertices[i].faceIndex <= 0) continue;
+            if (i >= mesh.vertices.size() || j >= mesh.vertices.size() || k >= mesh.vertices.size()) continue;
             const Vec3 a = positionOf(mesh.vertices[i]), b = positionOf(mesh.vertices[j]), c = positionOf(mesh.vertices[k]);
+            if (!std::isfinite(a.lengthSq() + b.lengthSq() + c.lengthSq())) continue;
             BoundingBox3D bounds;
             bounds.expand(a);
             bounds.expand(b);
@@ -2271,6 +2332,126 @@ struct RenderMeshAccel {
     }
 };
 
+namespace {
+std::shared_ptr<const RenderMeshAccel> meshAccel(const RenderMesh& mesh, const BrepBody* body = nullptr) {
+    const bool needsFallback = mesh.empty() && body && !body->isNull();
+    const auto ready = [&](const auto& accel) {
+        return accel && (!needsFallback || (accel->fallback && accel->fallbackRevision == body->shapeRevisionId()));
+    };
+    auto accel = std::atomic_load(&mesh.accel);
+    if (ready(accel)) return accel;
+
+    // Serialize lazy construction only. Subsequent queries just load the cache.
+    static std::mutex buildMutex;
+    std::lock_guard lock(buildMutex);
+    accel = std::atomic_load(&mesh.accel);
+    if (!ready(accel)) {
+        if (needsFallback) {
+            auto geometry = std::make_unique<RenderMesh>(Tessellator::tessellate(*body));
+            accel = std::move(geometry->accel);
+            accel->fallback = std::move(geometry);
+            accel->fallbackRevision = body->shapeRevisionId();
+        } else {
+            accel = std::make_shared<RenderMeshAccel>(mesh);
+        }
+        std::atomic_store(&mesh.accel, accel);
+    }
+    return accel;
+}
+
+struct MeshTriangle {
+    const MeshVertex &a, &b, &c;
+    Vec3 p0, p1, p2;
+
+    MeshTriangle(const RenderMesh& mesh, std::size_t base)
+        : a(mesh.vertices[mesh.indices[base]]), b(mesh.vertices[mesh.indices[base + 1]]),
+          c(mesh.vertices[mesh.indices[base + 2]]), p0(positionOf(a)), p1(positionOf(b)), p2(positionOf(c)) {}
+
+    void setHit(PickHit& hit, const Vec3& point, double distance, double w1, double w2) const {
+        const double w0 = 1.0 - w1 - w2;
+        const Vec3 normal = Vec3{a.nx, a.ny, a.nz} * w0 + Vec3{b.nx, b.ny, b.nz} * w1 +
+                            Vec3{c.nx, c.ny, c.nz} * w2;
+        hit.kind = SubshapeKind::Face;
+        hit.subshapeIndex = a.faceIndex;
+        hit.distanceAlongRay = distance;
+        hit.hitPoint = point;
+        hit.hitNormal = normal.lengthSq() > 1e-18 ? normal.normalized() : (p1 - p0).cross(p2 - p0).normalized();
+        hit.hitUV = {w0 * a.u + w1 * b.u + w2 * c.u, w0 * a.v + w1 * b.v + w2 * c.v};
+        hit.hasHitUV = true;
+    }
+
+    // Orthogonal projection inside the triangle, or the closest boundary point.
+    void closest(const Vec3& point, double& bestSq, std::optional<PickHit>& result) const {
+        const Vec3 u = p1 - p0, v = p2 - p0, n = u.cross(v);
+        const double areaSq = n.lengthSq();
+        if (areaSq <= 0.0) return;
+        auto consider = [&](double w1, double w2) {
+            const Vec3 candidate = p0 + u * w1 + v * w2;
+            const double distanceSq = (candidate - point).lengthSq();
+            if (distanceSq <= bestSq) {
+                bestSq = distanceSq;
+                setHit(result.emplace(), candidate, std::sqrt(distanceSq), w1, w2);
+            }
+        };
+        const Vec3 delta = point - p0;
+        const double w1 = delta.cross(v).dot(n) / areaSq;
+        const double w2 = u.cross(delta).dot(n) / areaSq;
+        if (w1 >= 0.0 && w2 >= 0.0 && w1 + w2 <= 1.0) {
+            consider(w1, w2);
+            return;
+        }
+        auto fraction = [&](const Vec3& origin, const Vec3& edge) {
+            return std::clamp((point - origin).dot(edge) / edge.lengthSq(), 0.0, 1.0);
+        };
+        consider(fraction(p0, u), 0.0);
+        consider(0.0, fraction(p0, v));
+        const double t = fraction(p1, p2 - p1);
+        consider(1.0 - t, t);
+    }
+};
+} // namespace
+
+std::optional<PickHit> Tessellator::nearestMeshPoint(
+    const RenderMesh& mesh, const Vec3& point, double maxDistanceMm) {
+    if (mesh.indices.empty() || !(maxDistanceMm >= 0.0) || !std::isfinite(point.lengthSq())) return {};
+    std::optional<PickHit> result;
+    auto boxDistanceSq = [&](const BoundingBox3D& box) {
+        const Vec3 closest{std::clamp(point.x, box.minPt.x, box.maxPt.x),
+                           std::clamp(point.y, box.minPt.y, box.maxPt.y),
+                           std::clamp(point.z, box.minPt.z, box.maxPt.z)};
+        return (closest - point).lengthSq();
+    };
+    meshAccel(mesh)->triangles.nearest(maxDistanceMm * maxDistanceMm, boxDistanceSq,
+        [&](std::size_t base, double& bestSq) { MeshTriangle(mesh, base).closest(point, bestSq, result); });
+    return result;
+}
+
+std::optional<PickHit> Tessellator::firstOpposingMeshHit(
+    const RenderMesh& mesh, const Ray3D& ray, double minDistanceMm, double maxDistanceMm, bool invertNormals) {
+    if (mesh.indices.empty() || !(maxDistanceMm > minDistanceMm) || !(ray.direction.lengthSq() > 1e-30) ||
+        !std::isfinite(ray.direction.lengthSq()) || !std::isfinite(ray.origin.lengthSq())) return {};
+    const Vec3 direction = ray.direction.normalized();
+    std::optional<PickHit> result;
+    auto boxEntry = [&](const BoundingBox3D& box) {
+        double entry;
+        return rayBoxIntersect(ray.origin, direction, box, 1e-6, entry, minDistanceMm)
+            ? entry : std::numeric_limits<double>::infinity();
+    };
+    meshAccel(mesh)->triangles.nearest(maxDistanceMm, boxEntry, [&](std::size_t base, double& best) {
+        const MeshTriangle tri(mesh, base);
+        double t, u, v;
+        if (!rayTriangleIntersect(ray.origin, direction, tri.p0, tri.p1, tri.p2, t, u, v) ||
+            t <= minDistanceMm || t > best) return;
+        Vec3 normal = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0).normalized();
+        if (invertNormals) normal = -normal;
+        if (normal.dot(direction) <= 0.1) return;
+        best = t;
+        tri.setHit(result.emplace(), ray.origin + direction * t, t, u, v);
+        result->hitNormal = normal;
+    });
+    return result;
+}
+
 void Tessellator::rebuildSpatialIndex(RenderMesh& mesh) {
     mesh.accel = std::make_shared<RenderMeshAccel>(mesh);
 }
@@ -2287,7 +2468,35 @@ std::uint64_t RenderMesh::nextRevisionId() noexcept {
 void RenderMesh::bumpRevision() noexcept {
     meshRevisionId = nextRevisionId();
     accel.reset();
+    scalarValidMask.clear();
 }
+
+void RenderMesh::bumpScalarRevision() noexcept {
+    scalarRevisionId = nextRevisionId();
+}
+
+std::uint64_t RenderMesh::accelBuildCount() noexcept {
+    return g_accelBuildCount.load(std::memory_order_relaxed);
+}
+
+void RenderMesh::resetAccelBuildCount() noexcept {
+    g_accelBuildCount.store(0, std::memory_order_relaxed);
+}
+
+namespace {
+// Mixed compounds can still supply ordinary faces for meshing and section
+// wires. Keep their polygon-only companions out of surface-based algorithms.
+TopoDS_Shape parametricFaces(const BrepBody& body) {
+    TopoDS_Compound faces;
+    BRep_Builder builder;
+    builder.MakeCompound(faces);
+    for (int i = 1, count = body.faceCount(); i <= count; ++i) {
+        const auto& face = body.faceAt(i);
+        if (hasSurface(face)) builder.Add(faces, face);
+    }
+    return faces.NbChildren() ? TopoDS_Shape(faces) : TopoDS_Shape{};
+}
+} // namespace
 
 RenderMesh Tessellator::tessellate(const BrepBody& body, const TessellationOptions& opts) {
     RenderMesh mesh;
@@ -2300,14 +2509,15 @@ RenderMesh Tessellator::tessellate(const BrepBody& body, const TessellationOptio
 
     // OCCT installs triangulations on the shared TShape. Hold the body lock until the
     // extraction workers have finished reading them. Workers only read published maps.
-    std::unique_lock lock(body.impl_->mutex);
+    std::unique_lock lock(*body.impl_->mutex);
     const int nFaces = body.faceCount(), nEdges = body.edgeCount();
     (void)body.adjacentFaceCountForEdge(1);
     const auto& edgeToFaces = body.impl_->ancestors(TopAbs_EDGE);
     const auto settings = adaptiveOptions(body, opts);
     try {
-        if (nFaces > 0) {
-            BRepMesh_IncrementalMesh mesher(body.shape(), settings.linearDeflectionMm,
+        const TopoDS_Shape toMesh = body.isTriangulationOnlyMesh() ? parametricFaces(body) : body.shape();
+        if (nFaces > 0 && !toMesh.IsNull()) {
+            BRepMesh_IncrementalMesh mesher(toMesh, settings.linearDeflectionMm,
                 settings.relativeToSize, settings.angularDeflectionRad, true);
         }
     } catch (const Standard_Failure&) {
@@ -2318,7 +2528,7 @@ RenderMesh Tessellator::tessellate(const BrepBody& body, const TessellationOptio
         const auto& face = TopoDS::Face(body.impl_->faces.FindKey(i));
         auto& data = perFaceData[i - 1];
         data = extractFaceMesh(face, i);
-        if (nFaces > 250 && !body.impl_->faceQuickCache.contains(i)) {
+        if (nFaces > 250 && !body.impl_->faceQuickCache.contains(i) && hasSurface(face)) {
             const auto bounds = boundedUV(face);
             data.quick.emplace(bounds, quickFaceGeometry(face, i, bounds));
         }
@@ -2374,14 +2584,16 @@ std::vector<PickHit> Tessellator::pickBody(
     SafeTag objectTag,
     const std::string& objectName,
     const BrepBody& body,
-    const RenderMesh& mesh,
+    const RenderMesh& inputMesh,
     const Ray3D& worldRay,
     double worldPickRadiusMm,
     bool allowFaces,
     bool allowEdges,
-    bool allowVertices) {
+    bool allowVertices,
+    const std::vector<PickClipPlane>& worldClipPlanes,
+    double rayTMin) {
     std::vector<PickHit> results;
-    if (body.isNull() && mesh.empty()) {
+    if (body.isNull() && inputMesh.empty()) {
         return results;
     }
 
@@ -2390,7 +2602,17 @@ std::vector<PickHit> Tessellator::pickBody(
     const double pickRad = std::max(1e-3, worldPickRadiusMm);
 
     const Ray3D ray{rayOrigin, rayDir};
-    const auto accel = mesh.accel ? mesh.accel : std::make_shared<RenderMeshAccel>(mesh);
+    const auto accel = meshAccel(inputMesh, &body);
+    const RenderMesh& mesh = accel->fallback ? *accel->fallback : inputMesh;
+    // Test visibility before merging candidates. A clipped front triangle
+    // must not hide a visible back triangle of the very same face.
+    const auto visible = [&](double t, const Vec3& point) {
+        if (t < rayTMin) return false;
+        for (const auto& plane : worldClipPlanes) {
+            if ((point - plane.origin).dot(plane.normal) > plane.tolerance) return false;
+        }
+        return true;
+    };
     const std::string prefix = objectName.empty() ? "实体" : objectName;
     if (allowVertices && !body.isNull()) {
         const auto vertices = accel->vertexIndex(body);
@@ -2398,7 +2620,7 @@ std::vector<PickHit> Tessellator::pickBody(
         auto testVertex = [&](std::size_t i) {
             const auto& point = vertices->points[i];
             const double t = (point - rayOrigin).dot(rayDir);
-            if (t < 0.0) return;
+            if (!visible(t, point)) return;
             const double d2 = (point - (rayOrigin + rayDir * t)).lengthSq();
             if (d2 > radius * radius) return;
             PickHit hit;
@@ -2415,22 +2637,22 @@ std::vector<PickHit> Tessellator::pickBody(
         if (vertices->points.size() < 64) {
             for (std::size_t i = 0; i < vertices->points.size(); ++i) testVertex(i);
         } else {
-            vertices->tree.visit(ray, radius, testVertex);
+            vertices->tree.visit(ray, radius, rayTMin, testVertex);
         }
     }
 
     if (allowEdges) {
         std::unordered_map<int, PickHit> edgeHits;
-        accel->polylines.visit(ray, pickRad, [&](std::size_t i) {
+        accel->polylines.visit(ray, pickRad, rayTMin, [&](std::size_t i) {
             const auto& ep = mesh.edges[i];
             const auto& data = accel->edgeData[i];
             double entry;
-            if (!rayBoxIntersect(rayOrigin, rayDir, data.box, pickRad, entry)) return;
+            if (!rayBoxIntersect(rayOrigin, rayDir, data.box, pickRad, entry, rayTMin)) return;
             auto testSegment = [&](std::size_t j) {
                 double t, dist;
                 Vec3 point;
-                raySegmentClosest(rayOrigin, rayDir, ep.points[j], ep.points[j + 1], t, point, dist);
-                if (dist > pickRad) return;
+                if (!raySegmentClosest(ray, ep.points[j], ep.points[j + 1], worldClipPlanes,
+                                       rayTMin, t, point, dist) || dist > pickRad || !visible(t, point)) return;
                 auto [it, inserted] = edgeHits.try_emplace(ep.edgeIndex);
                 auto& hit = it->second;
                 if (!inserted && dist + 0.05 * (t - hit.distanceAlongRay) >= hit.screenDistancePx * pickRad) return;
@@ -2443,7 +2665,7 @@ std::vector<PickHit> Tessellator::pickBody(
                 hit.hitNormal = (ep.points[j + 1] - ep.points[j]).normalized();
             };
             if (ep.points.size() > 32) {
-                data.segments.visit(ray, pickRad, testSegment);
+                data.segments.visit(ray, pickRad, rayTMin, testSegment);
             } else {
                 for (std::size_t j = 0; j + 1 < ep.points.size(); ++j) testSegment(j);
             }
@@ -2452,7 +2674,7 @@ std::vector<PickHit> Tessellator::pickBody(
             AnalyticCurveKind kind = AnalyticCurveKind::Other;
             const auto& edge = body.edgeAt(idx);
             if (!edge.IsNull() && !BRep_Tool::Degenerated(edge)) {
-                std::lock_guard lock(body.impl_->mutex);
+                std::lock_guard lock(*body.impl_->mutex);
                 try {
                     kind = curveKind(BRepAdaptor_Curve(edge).GetType());
                 } catch (const Standard_Failure&) {
@@ -2465,27 +2687,18 @@ std::vector<PickHit> Tessellator::pickBody(
 
     if (allowFaces) {
         std::unordered_map<int, PickHit> faceHits;
-        accel->triangles.visit(ray, 1e-4, [&](std::size_t base) {
-            const auto& a = mesh.vertices[mesh.indices[base]];
-            const auto& b = mesh.vertices[mesh.indices[base + 1]];
-            const auto& c = mesh.vertices[mesh.indices[base + 2]];
-            const Vec3 p0 = positionOf(a), p1 = positionOf(b), p2 = positionOf(c);
+        accel->triangles.visit(ray, 1e-4, rayTMin, [&](std::size_t base) {
+            const MeshTriangle tri(mesh, base);
+            if (tri.a.faceIndex <= 0) return;
             double t, w1, w2;
-            if (!rayTriangleIntersect(rayOrigin, rayDir, p0, p1, p2, t, w1, w2)) return;
-            auto [it, inserted] = faceHits.try_emplace(a.faceIndex);
+            if (!rayTriangleIntersect(rayOrigin, rayDir, tri.p0, tri.p1, tri.p2, t, w1, w2)) return;
+            const Vec3 point = rayOrigin + rayDir * t;
+            if (!visible(t, point)) return;
+            auto [it, inserted] = faceHits.try_emplace(tri.a.faceIndex);
             auto& hit = it->second;
             if (!inserted && hit.distanceAlongRay <= t) return;
-            const double w0 = 1.0 - w1 - w2;
-            const Vec3 normal = Vec3{a.nx, a.ny, a.nz} * w0 + Vec3{b.nx, b.ny, b.nz} * w1 +
-                                Vec3{c.nx, c.ny, c.nz} * w2;
-            hit.kind = SubshapeKind::Face;
             hit.objectTag = objectTag;
-            hit.subshapeIndex = a.faceIndex;
-            hit.distanceAlongRay = t;
-            hit.hitPoint = rayOrigin + rayDir * t;
-            hit.hitNormal = normal.lengthSq() > 1e-18 ? normal.normalized() : (p1 - p0).cross(p2 - p0).normalized();
-            hit.hitUV = {w0 * a.u + w1 * b.u + w2 * c.u, w0 * a.v + w1 * b.v + w2 * c.v};
-            hit.hasHitUV = true;
+            tri.setHit(hit, point, t, w1, w2);
         });
         for (auto& [idx, hit] : faceHits) {
             hit.displayLabel = prefix + " - " + surfaceKindChinese(body.inspectFaceFast(idx).kind) +
@@ -2523,37 +2736,40 @@ std::vector<PickHit> Tessellator::pickBodyTransformed(
     double worldPickRadiusMm,
     bool allowFaces,
     bool allowEdges,
-    bool allowVertices) {
+    bool allowVertices,
+    const std::vector<PickClipPlane>& worldClipPlanes,
+    double rayTMin) {
     const RigidTransform invXf = worldXf.inverse();
     Ray3D localRay;
     localRay.origin = invXf.applyPoint(worldRay.origin);
     localRay.direction = invXf.applyVector(worldRay.direction).normalized();
 
-    RenderMesh fallbackMesh;
-    const RenderMesh* meshToUse = &mesh;
-    if (mesh.empty() && !body.isNull() && (!mesh.accel || body.faceCount() > 0 || body.edgeCount() > 0)) {
-        fallbackMesh = tessellate(body);
-        meshToUse = &fallbackMesh;
+    std::vector<PickClipPlane> localPlanes;
+    localPlanes.reserve(worldClipPlanes.size());
+    for (const auto& plane : worldClipPlanes) {
+        localPlanes.push_back({invXf.applyPoint(plane.origin), invXf.applyVector(plane.normal), plane.tolerance});
     }
 
     std::vector<PickHit> hits = pickBody(
         objectTag,
         objectName,
         body,
-        *meshToUse,
+        mesh,
         localRay,
         worldPickRadiusMm,
         allowFaces,
         allowEdges,
-        allowVertices);
+        allowVertices,
+        localPlanes,
+        rayTMin);
 
-    const Vec3 wDir = worldRay.direction.normalized();
+    // Rigid placement preserves the signed ray parameter, including negative
+    // values accepted by an orthographic near plane behind the ray origin.
     for (PickHit& h : hits) {
         h.objectTag = objectTag;
         h.componentInstanceTag = componentInstanceTag;
         h.hitPoint = worldXf.applyPoint(h.hitPoint);
         h.hitNormal = worldXf.applyVector(h.hitNormal).normalized();
-        h.distanceAlongRay = std::max(0.0, (h.hitPoint - worldRay.origin).dot(wDir));
     }
 
     return hits;
@@ -2585,7 +2801,7 @@ Vec3 Tessellator::snapPointOnHit(
     }
 
     if (hit.kind == SubshapeKind::Edge && hit.subshapeIndex >= 1 && hit.subshapeIndex <= body.edgeCount()) {
-        std::lock_guard lock(body.impl_->mutex);
+        std::lock_guard lock(*body.impl_->mutex);
         const auto& edge = body.edgeAt(hit.subshapeIndex);
         if (BRep_Tool::Degenerated(edge)) {
             setBadge("端点");
@@ -2768,45 +2984,28 @@ RenderMesh Tessellator::computeSectionCapMesh(
     }
 
     try {
-        const BrepBody placed = isRigidIdentity(worldXf) ? body : body.transformed(worldXf);
-        if (placed.isNull()) {
-            return capMesh;
-        }
-
-        const BoundingBox3D bbox = placed.boundingBox();
-        if (!bbox.valid()) {
-            return capMesh;
-        }
-
+        const BoundingBox3D bbox = body.boundingBox();
+        if (!bbox.valid()) return capMesh;
         const CoordinateSystem planeCs = buildOrthonormalFrame(
-            clipPlane.origin,
-            clipPlane.zAxis,
-            clipPlane.xAxis);
+            clipPlane.origin, clipPlane.zAxis, clipPlane.xAxis);
         const Vec3 n = planeCs.zAxis;
 
-        // Fast AABB straddle check against clipPlane before running OCCT boolean/section
-        double dMin = 1e30;
-        double dMax = -1e30;
-        for (int ix = 0; ix < 2; ++ix) {
-            for (int iy = 0; iy < 2; ++iy) {
-                for (int iz = 0; iz < 2; ++iz) {
-                    const Vec3 corner{
-                        ix ? bbox.maxPt.x : bbox.minPt.x,
-                        iy ? bbox.maxPt.y : bbox.minPt.y,
-                        iz ? bbox.maxPt.z : bbox.minPt.z,
-                    };
-                    const double d = (corner - planeCs.origin).dot(n);
-                    dMin = std::min(dMin, d);
-                    dMax = std::max(dMax, d);
-                }
-            }
-        }
-        if (dMax < -1e-4 || dMin > 1e-4) {
-            return capMesh;
-        }
+        // Project the local box onto the inverse-transformed normal. No
+        // transformed shape or world-space bounds are needed for rejected bodies.
+        const auto inverse = worldXf.inverse();
+        const Vec3 localNormal = inverse.applyVector(n);
+        const Vec3 half = bbox.size() * 0.5;
+        const double radius = half.x * std::abs(localNormal.x) +
+                              half.y * std::abs(localNormal.y) +
+                              half.z * std::abs(localNormal.z);
+        const double offset = (bbox.center() - inverse.applyPoint(planeCs.origin)).dot(localNormal);
+        if (std::abs(offset) > radius + 1e-4) return capMesh;
 
+        const BrepBody placed = body.isTriangulationOnlyMesh()
+            ? BrepBody(parametricFaces(body)).transformed(worldXf) : body.transformed(worldXf);
+        if (placed.isNull()) return capMesh;
         const double halfSpan = std::max(200.0, bbox.diagonal() * 3.0);
-        const Vec2 centerUV = planeCs.projectToUV(bbox.center());
+        const Vec2 centerUV = planeCs.projectToUV(worldXf.applyPoint(bbox.center()));
 
         std::vector<TopoDS_Face> capFaces;
 

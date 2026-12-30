@@ -8,6 +8,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepClass_FaceClassifier.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepGProp.hxx>
@@ -34,7 +35,9 @@
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Cone.hxx>
+#include <gp_Cylinder.hxx>
 #include <gp_Pln.hxx>
+#include <gp_Pnt2d.hxx>
 #include <gp_Sphere.hxx>
 #include <gp_Torus.hxx>
 
@@ -42,6 +45,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <optional>
 #include <stdexcept>
 
 namespace ugnx {
@@ -142,7 +146,30 @@ bool externalRoundFace(const TopoDS_Face& face) {
     BRepAdaptor_Surface surface(face);
     bool direct = true;
     switch (surface.GetType()) {
-    case GeomAbs_Cylinder: direct = surface.Cylinder().Direct(); break;
+    case GeomAbs_Cylinder: {
+        // A full cylinder's centroid is on its axis. Evaluate point and normal
+        // at the same interior UV, trying off-center samples for trimmed faces.
+        double u0, u1, v0, v1;
+        BRepTools::UVBounds(face, u0, u1, v0, v1);
+        const auto axis = surface.Cylinder().Axis();
+        const gp_Vec z(axis.Direction());
+        for (double fv : {0.5, 0.25, 0.75, 0.125, 0.875}) {
+            for (double fu : {0.5, 0.25, 0.75, 0.125, 0.875}) {
+                const double u = std::lerp(u0, u1, fu), v = std::lerp(v0, v1, fv);
+                if (BRepClass_FaceClassifier(face, gp_Pnt2d(u, v), Precision::PConfusion()).State() != TopAbs_IN)
+                    continue;
+                gp_Pnt p;
+                gp_Vec du, dv;
+                surface.D1(u, v, p, du, dv);
+                gp_Vec n = du.Crossed(dv).Normalized();
+                if (face.Orientation() == TopAbs_REVERSED) n.Reverse();
+                const gp_Vec delta(axis.Location(), p);
+                const double side = (delta - z * delta.Dot(z)).Dot(n);
+                if (std::abs(side) > Precision::Confusion()) return side > 0;
+            }
+        }
+        throw EditFailure(ErrorCode::DegenerateGeometry, "无法在圆柱面的有效区域内确定内外方向");
+    }
     case GeomAbs_Cone: direct = surface.Cone().Direct(); break;
     case GeomAbs_Sphere: direct = surface.Sphere().Direct(); break;
     case GeomAbs_Torus: direct = surface.Torus().Direct(); break;
@@ -437,28 +464,46 @@ struct OffsetWall {
     ShapeMap caps;
 };
 
-OffsetWall offsetWalls(const BrepBody& body, const std::vector<int>& ids, const std::vector<double>& distances) {
+OffsetWall offsetWalls(const BrepBody& body, const std::vector<int>& ids, const std::vector<double>& distances,
+                       GeomAbs_JoinType join = GeomAbs_Intersection) {
     BRepOffset_MakeOffset offset;
     offset.Initialize(body.shape(), 0, Precision::Confusion(), BRepOffset_Skin, false, false,
-                      GeomAbs_Intersection, false, true);
+                      join, false, true);
     for (size_t k = 0; k < ids.size(); ++k) offset.SetOffsetOnFace(body.faceAt(ids[k]), distances[k]);
     offset.MakeOffsetShape();
     require(offset.IsDone(), "Could not intersect the extended adjacent walls", ErrorCode::BooleanFailed);
     OffsetWall wall{BrepBody(offset.Shape()), {}};
-    require(wall.body.isValidSolid(), "Wall offset did not preserve the solid", ErrorCode::BooleanFailed);
+    require(wall.body.isValidSolid() && wall.body.solidCount() == body.solidCount(),
+            "Wall offset did not preserve the solid", ErrorCode::BooleanFailed);
+    ShapeMap live;
+    TopExp::MapShapes(wall.body.shape(), TopAbs_FACE, live);
     for (size_t k = 0; k < ids.size(); ++k) {
         const auto& face = body.faceAt(ids[k]);
         ShapeList images;
         offset.OffsetFacesFromShapes().LastImage(face, images);
-        for (const auto& image : images) wall.caps.Add(image);
-        for (const auto& image : offset.Generated(face)) wall.caps.Add(image);
-        for (const auto& image : offset.Modified(face)) wall.caps.Add(image);
+        bool found = false;
+        auto record = [&](const TopoDS_Shape& image) {
+            if (!image.IsSame(face) && live.Contains(image)) {
+                wall.caps.Add(image);
+                found = true;
+            }
+        };
+        for (const auto& image : images) record(image);
+        for (const auto& image : offset.Generated(face)) record(image);
+        for (const auto& image : offset.Modified(face)) record(image);
         // Some offset builders return the pre-trim surface in their history.
-        const Face f = body.inspectFace(ids[k]);
+        Face f = body.inspectFace(ids[k]);
         if (f.kind == Kind::Plane) {
             int cap = matchingFace(wall.body, f, RigidTransform::translation(f.outwardNormal * distances[k]));
-            if (cap) wall.caps.Add(wall.body.faceAt(cap));
+            require(cap && !live.Contains(face), "平面偏置未达到请求的距离", ErrorCode::InvalidOutput);
+            record(wall.body.faceAt(cap));
+        } else if (f.kind == Kind::Cylinder || f.kind == Kind::Sphere || f.kind == Kind::Torus) {
+            f.radius += externalRoundFace(face) ? distances[k] : -distances[k];
+            const int cap = matchingFace(wall.body, f);
+            require(cap && !live.Contains(face), "曲面偏置未达到请求的半径", ErrorCode::InvalidOutput);
+            record(wall.body.faceAt(cap));
         }
+        require(found, "部分选定面未完成偏置，已取消本次操作", ErrorCode::InvalidOutput);
     }
     return wall;
 }
@@ -502,11 +547,11 @@ WallLimit wallLimit(const BrepBody& body, int id, const BrepBody& replacement) {
                 "Replacement plane is edge-on to the selected wall");
         ref = f.centroid;
         const Vec3 projection = wall.centroid - normal * (wall.centroid - ref).dot(normal);
-        const double span = std::max(1.0, body.boundingBox().diagonal() +
-                                     (projection - wall.centroid).length()) * 4;
+        box = BrepBody(body.faceAt(id)).boundingBox();
+        const double span = std::max(1.0, 2 * box.diagonal() /
+                                     (std::abs(cosine) > angleTol ? std::abs(cosine) : 1.0));
         cutter = BRepBuilderAPI_MakeFace(gp_Pln(point(projection), gp_Dir(vector(normal))),
                                          -span, span, -span, span).Face();
-        box = BrepBody(body.faceAt(id)).boundingBox();
     }
     require(box.valid(), "Replacement has no finite bounds");
     double lo = 0, hi = 0;
@@ -607,25 +652,39 @@ bool hasPose(const BrepBody& before, const BrepBody& after, const std::vector<in
 BrepBody moveSelection(const BrepBody& body, const std::vector<int>& raw, const RigidTransform& xf,
                        bool exactCenters = false) {
     auto ids = featureFaces(body, raw);
+    const auto rigid = transform(xf);
     const bool translation = xf.rot == RigidTransform::identity().rot;
     if (translation && xf.trans.length() <= linearTol) return body;
     const bool planar = std::all_of(ids.begin(), ids.end(), [&](int id) {
         return body.inspectFace(id).kind == Kind::Plane;
     });
-    // The legacy rotation fallback clips the whole body with a plane. For
-    // planar walls limit the edit to their swept bands, keeping remote steps.
-    if (translation || !planar) {
-        auto moved = SyncModelingOps::moveFaces(body, ids, xf);
-        if (moved.ok() && hasPose(body, *moved.value, raw, xf, exactCenters)) return std::move(*moved.value);
-    } else {
-        auto featureMove = edit([&] {
-            auto feature = extractFeatureDeltaFromFaces(body, ids);
-            return place(feature.healedBase, feature, transform(xf));
-        });
-        if (featureMove.ok() && hasPose(body, *featureMove.value, raw, xf, exactCenters))
-            return std::move(*featureMove.value);
+    std::optional<FeatureDelta> feature;
+    try {
+        feature = extractFeatureDeltaFromFaces(body, ids);
+    } catch (const EditFailure&) {
+        // Outer planar walls do not necessarily bound a removable feature.
+        if (!planar) throw EditFailure(ErrorCode::BooleanFailed, "无法完整提取选定孔或凸台，已取消移动");
     }
-    require(planar, "Could not relocate the selected feature as a solid", ErrorCode::BooleanFailed);
+    if (feature) {
+        // Once a feature is isolated, a failed placement is final. A normal
+        // offset fallback here could resize the feature or silently erase it.
+        const bool hole = feature->mode == BooleanMode::Subtract;
+        const char* message = hole ? "移动后的孔超出材料范围或与其他孔重叠，已取消移动"
+                                   : "移动后的凸台脱离主体或与其他实体重叠，已取消移动";
+        auto placed = edit([&] { return unify(place(feature->healedBase, *feature, rigid).shape()); });
+        require(placed.ok() && placed.value->solidCount() == body.solidCount(), message, ErrorCode::InvalidOutput);
+        const double before = volume(body.shape());
+        const double tool = volume(feature->tool.shape());
+        const double tolerance = std::max(128 * std::numeric_limits<double>::epsilon() * std::abs(before),
+                                          1e-5 * tool);
+        require(tolerance < 0.5 * tool && std::abs(volume(placed.value->shape()) - before) <= tolerance &&
+                hasPose(body, *placed.value, raw, xf, exactCenters), message, ErrorCode::InvalidOutput);
+        return std::move(*placed.value);
+    }
+    if (translation)
+        require(std::any_of(ids.begin(), ids.end(), [&](int id) {
+                    return std::abs(xf.trans.dot(body.inspectFace(id).outwardNormal)) > linearTol;
+                }), "平移方向与所有选定面平行，无法移动完整特征", ErrorCode::UnsupportedOperation);
     BrepBody current = body;
     for (int id : ids) {
         const Face f = body.inspectFace(id);
@@ -646,7 +705,54 @@ BrepBody moveSelection(const BrepBody& body, const std::vector<int>& raw, const 
     return current;
 }
 
+BrepBody sweepPlanarFaces(const BrepBody& body, const std::vector<int>& ids, double distance) {
+    // Each trimmed planar face sweeps exactly its own material, including
+    // inner wires. Never extrude a curved wall using a single sample normal.
+    BrepBody result = body;
+    for (int id : ids) {
+        const Face f = body.inspectFace(id);
+        require(f.kind == Kind::Plane, "无法完整偏置选定曲面", ErrorCode::BooleanFailed);
+        const Vec3 shift = f.outwardNormal * distance;
+        BRepPrimAPI_MakePrism tool(body.faceAt(id), vector(shift), true);
+        require(tool.IsDone(), "无法构造局部偏置体", ErrorCode::BooleanFailed);
+        auto next = take(ModelingOps::booleanOp(result, BrepBody(tool.Shape()),
+                                                distance > 0 ? BooleanMode::Unite : BooleanMode::Subtract));
+        require(next.isValidSolid() && next.solidCount() == body.solidCount() &&
+                (volume(next.shape()) - volume(result.shape())) * distance > 0,
+                "偏置会丢失选定面或破坏实体，已取消操作", ErrorCode::InvalidOutput);
+        result = std::move(next);
+    }
+    result = unify(result.shape());
+    for (int id : ids) {
+        const Vec3 shift = body.inspectFace(id).outwardNormal * distance;
+        require(hasPose(body, result, {id}, RigidTransform::translation(shift), false),
+                "部分选定面未达到目标位置，已取消操作", ErrorCode::InvalidOutput);
+    }
+    return result;
+}
+
 } // namespace
+
+BodyResult SyncModelingOps::moveFaces(const BrepBody& body, const std::vector<int>& ids,
+                                      const RigidTransform& xf) {
+    return edit([&] { return moveSelection(body, ids, xf); });
+}
+
+BodyResult SyncModelingOps::pullOrOffsetFaces(const BrepBody& body, const std::vector<int>& indices,
+                                              double distance) {
+    return edit([&] {
+        const auto ids = selection(body, indices);
+        require(std::isfinite(distance), "偏置距离必须为有限数值");
+        if (std::abs(distance) <= linearTol) return body;
+        const std::vector<double> distances(ids.size(), distance);
+        for (const auto join : {GeomAbs_Intersection, GeomAbs_Arc}) {
+            auto result = edit([&] { return unify(offsetWalls(body, ids, distances, join).body.shape()); });
+            if (result.ok()) return std::move(*result.value);
+        }
+
+        return sweepPlanarFaces(body, ids, distance);
+    });
+}
 
 BodyResult SyncModelingOps::replaceFacesWithSurface(const BrepBody& body, const std::vector<int>& indices,
                                                   const BrepBody& replacement) {
@@ -886,6 +992,34 @@ std::vector<int> adjacentFaces(const BrepBody& body, int id) {
     return result;
 }
 
+// OCCT may rebuild unchanged support faces. Check their trimmed domains,
+// not just whether a face somewhere is still on the same infinite plane.
+void verifyLocalEdit(const BrepBody& body, const BrepBody& result, const std::vector<int>& ids) {
+    ShapeMap local, live;
+    TopExp::MapShapes(result.shape(), TopAbs_FACE, live);
+    for (int id : ids) {
+        local.Add(body.faceAt(id));
+        for (int neighbor : adjacentFaces(body, id)) local.Add(body.faceAt(neighbor));
+    }
+    const char* message = "操作会改变选定面及其相邻面以外的几何，已取消";
+    for (int i = 1; i <= body.faceCount(); ++i) {
+        const auto& original = body.faceAt(i);
+        if (local.Contains(original) || live.Contains(original)) continue;
+        const auto f = body.inspectFaceExact(i);
+        const int match = matchingFace(result, f);
+        require(match != 0, message, ErrorCode::InvalidOutput);
+        const auto g = result.inspectFaceExact(match);
+        const double areaTol = linearTol * std::max(1.0, std::sqrt(f.areaMm2));
+        require((g.centroid - f.centroid).length() <= linearTol && std::abs(g.areaMm2 - f.areaMm2) <= areaTol,
+                message, ErrorCode::InvalidOutput);
+        auto common = take(ModelingOps::booleanOp(BrepBody(original), BrepBody(result.faceAt(match)),
+                                                 BooleanMode::Intersect));
+        GProp_GProps overlap;
+        BRepGProp::SurfaceProperties(common.shape(), overlap, 1e-4);
+        require(std::abs(overlap.Mass() - f.areaMm2) <= areaTol, message, ErrorCode::InvalidOutput);
+    }
+}
+
 bool cylinderBlend(const BrepBody& body, const std::vector<int>& patches) {
     Neighbors incident;
     TopExp::MapShapesAndUniqueAncestors(body.shape(), TopAbs_EDGE, TopAbs_FACE, incident);
@@ -941,12 +1075,14 @@ bool radiusAchieved(const BrepBody& body, const BrepBody& result, const Face& or
 
 std::vector<int> radialPatches(const BrepBody& body, int index, const Face& f) {
     std::vector<int> ids{index};
+    const bool external = externalRoundFace(body.faceAt(index));
     for (size_t k = 0; k < ids.size(); ++k) {
         for (int next : adjacentFaces(body, ids[k])) {
             if (std::find(ids.begin(), ids.end(), next) != ids.end()) continue;
             Face n = body.inspectFace(next);
             if (n.kind != f.kind || std::abs(n.radius - f.radius) > linearTol ||
                 std::abs(n.semiAngleRad - f.semiAngleRad) > angleTol) continue;
+            if (externalRoundFace(body.faceAt(next)) != external) continue;
             if (f.kind == Kind::Sphere ? (n.localFrame.origin - f.localFrame.origin).length() <= linearTol :
                                         coaxial(f.localFrame, n.localFrame)) ids.push_back(next);
         }
@@ -954,19 +1090,48 @@ std::vector<int> radialPatches(const BrepBody& body, int index, const Face& f) {
     return ids;
 }
 
-// Resize analytic sphere/cylinder patches bounded by planes. Clip the shell
-// between radii by the actual support planes, preserving a blind floor or dome rim.
+// Use the actual circular edges in the cylinder's own frame. Projecting
+// corners of a world AABB would extend an inclined bore past its blind floor.
+struct CylinderSpan { double low, high; };
+
+std::optional<CylinderSpan> cylinderSpan(const BrepBody& body, const std::vector<int>& ids, const Face& f) {
+    const auto& axis = f.localFrame;
+    double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+    double area = 0;
+    for (int id : ids) {
+        area += body.inspectFaceExact(id).areaMm2;
+        for (int edge : body.faceBoundaryEdges(id)) {
+            const auto e = body.inspectEdge(edge);
+            if (e.kind != AnalyticCurveKind::Circle || std::abs(e.radius - f.radius) > linearTol ||
+                e.axisDir.cross(axis.zAxis).length() > angleTol ||
+                radial(e.centerPt - axis.origin, axis.zAxis).length() > linearTol) continue;
+            const double t = (e.centerPt - axis.origin).dot(axis.zAxis);
+            lo = std::min(lo, t);
+            hi = std::max(hi, t);
+        }
+    }
+    // Never apply an entire annulus to an arc, slot or intersected wall.
+    if (hi - lo <= linearTol || std::abs(area - 2 * pi * f.radius * (hi - lo)) >
+                                    linearTol * std::max(1.0, area)) return std::nullopt;
+    return CylinderSpan{lo, hi};
+}
+
+// Add or remove only the radial shell between the old and new walls.
 BrepBody resizeTrimmedRoundFace(const BrepBody& body, const std::vector<int>& ids, const Face& f,
                                 double radius, bool external) {
+    const auto span = f.kind == Kind::Cylinder ? cylinderSpan(body, ids, f) : std::nullopt;
     auto makeTool = [&](double r) -> TopoDS_Shape {
         if (f.kind == Kind::Sphere) return BRepPrimAPI_MakeSphere(point(f.localFrame.origin), r).Shape();
-        const double reach = 2 * body.boundingBox().diagonal() + r;
-        const auto start = f.localFrame.origin - f.localFrame.zAxis * reach;
-        return BRepPrimAPI_MakeCylinder(gp_Ax2(point(start), gp_Dir(vector(f.localFrame.zAxis))), r, 2 * reach).Shape();
+        require(span.has_value(), "无法确定完整圆柱面的两端边界，已取消调整", ErrorCode::DegenerateGeometry);
+        const auto start = f.localFrame.origin + f.localFrame.zAxis * span->low;
+        // Coplanar annular caps work at both open and closed ends. Zero
+        // overshoot at either end keeps even a submillimeter floor intact.
+        return BRepPrimAPI_MakeCylinder(gp_Ax2(point(start), gp_Dir(vector(f.localFrame.zAxis))),
+                                        r, span->high - span->low).Shape();
     };
     auto shell = BrepBody(difference(makeTool(std::max(radius, f.radius)), makeTool(std::min(radius, f.radius))));
     std::vector<int> clipped;
-    for (int id : ids) {
+    if (f.kind == Kind::Sphere) for (int id : ids) {
         for (int support : adjacentFaces(body, id)) {
             if (std::find(ids.begin(), ids.end(), support) != ids.end() ||
                 std::find(clipped.begin(), clipped.end(), support) != clipped.end()) continue;
@@ -1047,6 +1212,108 @@ int recoveredEdge(const BrepBody& original, int id, const BrepBody& sharp) {
 
 } // namespace
 
+BodyResult SyncModelingOps::replaceFaceWithPlane(const BrepBody& body, int id, const CoordinateSystem& plane) {
+    return edit([&] {
+        selection(body, {id});
+        require(finite(plane.origin), "替换平面的位置无效");
+        const Vec3 normal = unit(plane.zAxis);
+        const auto face = body.inspectFace(id);
+        const double alignment = normal.dot(face.outwardNormal);
+        const double gap = (plane.origin - face.centroid).dot(normal);
+        const bool parallel = face.kind == Kind::Plane && normal.cross(face.outwardNormal).length() <= angleTol;
+        if (parallel && std::abs(gap) <= linearTol) return body;
+        // Clip only the material swept by this trimmed wall. The plane never
+        // serves as a half-space cutter on the complete solid.
+        BrepBody result;
+        if (parallel) {
+            const auto sides = adjacentFaces(body, id);
+            const bool prismatic = std::all_of(sides.begin(), sides.end(), [&](int side) {
+                const Face wall = body.inspectFace(side);
+                if (wall.kind == Kind::Plane) return std::abs(wall.outwardNormal.dot(normal)) <= angleTol;
+                return wall.kind == Kind::Cylinder && wall.localFrame.zAxis.cross(normal).length() <= angleTol;
+            });
+            result = prismatic ? sweepPlanarFaces(body, {id}, gap / alignment)
+                                : take(pullOrOffsetFaces(body, {id}, gap / alignment));
+        } else {
+            result = replaceWall(body, id, planeFace(plane.origin, normal, 1.0));
+        }
+        verifyLocalEdit(body, result, {id});
+        bool reached = false;
+        for (int i = 1; i <= result.faceCount() && !reached; ++i) {
+            const auto f = result.inspectFace(i);
+            reached = f.kind == Kind::Plane && f.outwardNormal.cross(normal).length() <= angleTol &&
+                      std::abs((f.centroid - plane.origin).dot(normal)) <= linearTol;
+        }
+        require(reached, "选定面未到达替换平面", ErrorCode::InvalidOutput);
+        return result;
+    });
+}
+
+BodyResult SyncModelingOps::resizeCylindricalFace(const BrepBody& body, int id, double diameter) {
+    return edit([&] {
+        selection(body, {id});
+        require(body.inspectFace(id).kind == Kind::Cylinder && std::isfinite(diameter) && diameter > 1e-4,
+                "请选择圆柱面并输入有效的直径");
+        return take(driveRadialDimension(body, id, diameter, true));
+    });
+}
+
+BodyResult SyncModelingOps::resizeCylinderFaces(const BrepBody& body, const std::vector<int>& indices,
+                                                double diameter) {
+    return edit([&] {
+        const auto ids = selection(body, indices);
+        for (int id : ids) require(body.inspectFace(id).kind == Kind::Cylinder, "请选择圆柱面");
+        BrepBody current = body;
+        ShapeMap handled;
+        for (int id : ids) {
+            if (handled.Contains(body.faceAt(id))) continue;
+            // A split cylinder is edited once. Keep disjoint coaxial intervals
+            // separate, even when they have the same original radius.
+            for (int patch : radialPatches(body, id, body.inspectFace(id))) handled.Add(body.faceAt(patch));
+            current = take(resizeCylindricalFace(current, rebind(body, id, current), diameter));
+        }
+        return current;
+    });
+}
+
+BodyResult SyncModelingOps::editBlendRadius(const BrepBody& body, const std::vector<int>& indices,
+                                            double radius) {
+    return edit([&] {
+        const auto ids = selection(body, indices);
+        for (int id : ids) {
+            const auto kind = body.inspectFace(id).kind;
+            require(kind == Kind::Cylinder || kind == Kind::Torus, "请选择圆角面");
+        }
+        BrepBody current = body;
+        for (int id : ids) current = take(resizeBlendFace(current, rebind(body, id, current), radius));
+        return current;
+    });
+}
+
+BodyResult SyncModelingOps::resizeBlendFace(const BrepBody& body, int id, double radius) {
+    return edit([&] {
+        selection(body, {id});
+        const Face f = body.inspectFace(id);
+        require((f.kind == Kind::Cylinder || f.kind == Kind::Torus) && std::isfinite(radius) && radius > 1e-4,
+                "请选择圆角面并输入有效的半径");
+        if (std::abs(f.radius - radius) <= linearTol) return body;
+        auto result = edit([&] {
+            auto sharp = take(deleteFacesAndHeal(body, {id}));
+            const int edge = recoveredEdge(body, id, sharp);
+            return take(ModelingOps::edgeBlend(sharp, {{edge, radius, radius}}));
+        });
+        if (!result.ok() || result.value->solidCount() != body.solidCount() ||
+            !radiusAchieved(body, *result.value, f, f.localFrame.origin, radius, true)) {
+            const double delta = (externalRoundFace(body.faceAt(id)) ? 1 : -1) * (radius - f.radius);
+            result = pullOrOffsetFaces(body, {id}, delta);
+        }
+        require(result.ok() && result.value->solidCount() == body.solidCount() &&
+                radiusAchieved(body, *result.value, f, f.localFrame.origin, radius, true),
+                "圆角未达到请求的半径，已取消操作", ErrorCode::FilletFailed);
+        return std::move(*result.value);
+    });
+}
+
 BodyResult SyncModelingOps::driveRadialDimension(const BrepBody& body, int id, double targetRadiusMm, bool isDiameter) {
     return edit([&] {
         selection(body, {id});
@@ -1066,45 +1333,30 @@ BodyResult SyncModelingOps::driveRadialDimension(const BrepBody& body, int id, d
         if (std::abs(oldRadius - radius) <= linearTol) return body;
         const bool external = externalRoundFace(body.faceAt(id));
         auto patches = radialPatches(body, id, f);
-        const bool blend = f.kind == Kind::Torus || (f.kind == Kind::Cylinder && cylinderBlend(body, patches));
-        // The original cylinder editor selects all equal-radius coaxial faces,
-        // including a remote bore on the other end of a shaft.
-        bool isolatedCylinder = f.kind == Kind::Cylinder;
-        if (isolatedCylinder && !blend) {
-            for (int i = 1; i <= body.faceCount(); ++i) {
-                if (std::find(patches.begin(), patches.end(), i) != patches.end()) continue;
-                const Face other = body.inspectFace(i);
-                if (other.kind == Kind::Cylinder && std::abs(other.radius - oldRadius) < 1e-4 &&
-                    std::abs(other.localFrame.zAxis.dot(f.localFrame.zAxis)) > 0.9999 &&
-                    radial(other.localFrame.origin - f.localFrame.origin, f.localFrame.zAxis).length() < 1e-3) {
-                    isolatedCylinder = false;
-                    break;
-                }
+        const auto span = f.kind == Kind::Cylinder ? cylinderSpan(body, patches, f) : std::nullopt;
+        if (f.kind == Kind::Torus || (f.kind == Kind::Cylinder && !span && cylinderBlend(body, patches)))
+            return take(resizeBlendFace(body, id, radius));
+        auto validate = [&](BrepBody result) {
+            require(result.solidCount() == body.solidCount(), "调整半径将改变实体数量", ErrorCode::InvalidOutput);
+            for (int patch : patches)
+                require(radiusAchieved(body, result, body.inspectFace(patch), section, radius, false),
+                        "部分选定面未达到请求的半径", ErrorCode::InvalidOutput);
+            if (span) {
+                const double expected = (external ? 1 : -1) * pi * (radius * radius - oldRadius * oldRadius) *
+                                        (span->high - span->low);
+                const double actual = volume(result.shape()) - volume(body.shape());
+                require(std::abs(expected - actual) <= 1e-5 * std::max(1.0, std::abs(expected)),
+                        "调整圆柱面会改变孔深或切入相邻结构，已取消操作", ErrorCode::InvalidOutput);
             }
-        }
-        if (blend || isolatedCylinder) {
-            auto resized = blend ? resizeBlendFace(body, id, radius) : resizeCylindricalFace(body, id, 2 * radius);
-            if (resized.ok() && resized.value->solidCount() == body.solidCount() &&
-                radiusAchieved(body, *resized.value, f, section, radius, blend)) return std::move(*resized.value);
-        }
+            if (f.kind == Kind::Cylinder) verifyLocalEdit(body, result, patches);
+            return result;
+        };
         const double distance = (external ? 1 : -1) * (radius - oldRadius) * factor;
-        auto offset = edit([&] {
-            BRepOffset_MakeOffset op;
-            op.Initialize(body.shape(), 0, Precision::Confusion(), BRepOffset_Skin,
-                          false, false, GeomAbs_Intersection, false, true);
-            for (int patch : patches) op.SetOffsetOnFace(body.faceAt(patch), distance);
-            op.MakeOffsetShape();
-            require(op.IsDone(), "Analytic radial offset failed", ErrorCode::BooleanFailed);
-            return unify(op.Shape());
-        });
-        if (offset.ok() && offset.value->solidCount() == body.solidCount() &&
-            radiusAchieved(body, *offset.value, f, section, radius, false)) return std::move(*offset.value);
+        auto offset = edit([&] { return validate(take(pullOrOffsetFaces(body, patches, distance))); });
+        if (offset.ok()) return std::move(*offset.value);
         require(f.kind == Kind::Sphere || f.kind == Kind::Cylinder, "Could not intersect resized surface with its supports",
                 ErrorCode::DegenerateGeometry);
-        auto result = resizeTrimmedRoundFace(body, patches, f, radius, external);
-        require(result.solidCount() == body.solidCount() && radiusAchieved(body, result, f, section, radius, false),
-                "Result does not satisfy the radial dimension", ErrorCode::InvalidOutput);
-        return result;
+        return validate(resizeTrimmedRoundFace(body, patches, f, radius, external));
     });
 }
 

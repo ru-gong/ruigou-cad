@@ -1,5 +1,6 @@
 #include "ugnx/kernel/modeling_ops.h"
 #include "ugnx/kernel/sync_ops.h"
+#include "ugnx/core/standards_db.h"
 
 #include <QFont>
 #include <QFontMetricsF>
@@ -7,7 +8,10 @@
 #include <QPainterPath>
 #include <BRepAdaptor_CompCurve.hxx>
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
+#include <BRepBuilderAPI_FindPlane.hxx>
 #include <BRepBuilderAPI_GTransform.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_Sewing.hxx>
@@ -80,8 +84,6 @@
 #include <NCollection_IndexedMap.hxx>
 #include <NCollection_List.hxx>
 #include <Precision.hxx>
-#include <ShapeFix_Face.hxx>
-#include <ShapeFix_Shape.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <Standard_Failure.hxx>
 #include <TopAbs_Orientation.hxx>
@@ -108,13 +110,12 @@
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
+#include <gp_Quaternion.hxx>
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
-#include <cstdlib>
 #include <numbers>
 
 namespace ugnx {
@@ -126,8 +127,20 @@ using ShapeList = NCollection_List<TopoDS_Shape>;
 using ShapeAncestorsMap = NCollection_IndexedDataMap<TopoDS_Shape, ShapeList, TopTools_ShapeMapHasher>;
 
 constexpr double kPi = std::numbers::pi;
+constexpr double kBooleanTolerance = 1e-5;
+constexpr double kMaxBooleanTolerance = 5e-5;
+static_assert(kBooleanTolerance <= kMaxBooleanTolerance && kMaxBooleanTolerance <= 5e-5);
 
-inline gp_Pnt toGpPnt(const Vec3& v) noexcept {
+bool finitePoint(const Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+bool validDirection(const Vec3& v) noexcept {
+    return std::isfinite(v.lengthSq()) && v.lengthSq() > 1e-30;
+}
+
+inline gp_Pnt toGpPnt(const Vec3& v) {
+    if (!finitePoint(v)) throw std::invalid_argument("Expected finite point coordinates");
     return gp_Pnt(v.x, v.y, v.z);
 }
 
@@ -136,6 +149,7 @@ inline gp_Vec toGpVec(const Vec3& v) noexcept {
 }
 
 inline gp_Dir toGpDir(const Vec3& v) {
+    if (!validDirection(v)) throw std::invalid_argument("Expected a finite non-zero direction");
     const Vec3 n = v.normalized();
     return gp_Dir(n.x, n.y, n.z);
 }
@@ -168,10 +182,10 @@ TopoDS_Shape unifySameDomainSafe(const TopoDS_Shape& s) {
     }
     try {
         ShapeUpgrade_UnifySameDomain unifier(s, true, true, false);
-        unifier.SetLinearTolerance(1e-4);
-        unifier.SetAngularTolerance(1e-3);
+        unifier.SetLinearTolerance(kBooleanTolerance);
+        unifier.SetAngularTolerance(Precision::Angular());
         unifier.Build();
-        if (!unifier.Shape().IsNull()) {
+        if (!unifier.Shape().IsNull() && BRepCheck_Analyzer(unifier.Shape()).IsValid()) {
             return unifier.Shape();
         }
     } catch (const Standard_Failure&) {
@@ -183,11 +197,11 @@ double signedPolygonArea2D(const std::vector<Vec2>& pts) noexcept {
     if (pts.size() < 3) {
         return 0.0;
     }
+    // Translate first to avoid cancellation for small profiles far from the origin.
     double sum = 0.0;
-    for (std::size_t i = 0; i < pts.size(); ++i) {
-        const Vec2& a = pts[i];
-        const Vec2& b = pts[(i + 1) % pts.size()];
-        sum += (a.x * b.y - b.x * a.y);
+    for (std::size_t i = 1; i + 1 < pts.size(); ++i) {
+        const Vec2 a = pts[i] - pts.front(), b = pts[i + 1] - pts.front();
+        sum += a.x * b.y - b.x * a.y;
     }
     return 0.5 * sum;
 }
@@ -248,7 +262,7 @@ bool getWireStartAndEndTangent(
         return false;
     }
 
-    bool firstCaptured = false;
+    bool firstCaptured = false, lastCaptured = false;
     for (; wexp.More(); wexp.Next()) {
         const TopoDS_Edge& e = wexp.Current();
         if (BRep_Tool::Degenerated(e)) {
@@ -268,78 +282,47 @@ bool getWireStartAndEndTangent(
             dB.Reverse();
         }
 
-        if (!firstCaptured && dA.SquareMagnitude() > 1e-18) {
+        if (!firstCaptured) {
+            if (dA.SquareMagnitude() <= 1e-18) return false;
             startPt = pA;
             startTan = gp_Dir(dA);
             firstCaptured = true;
         }
-        if (dB.SquareMagnitude() > 1e-18) {
+        lastCaptured = dB.SquareMagnitude() > 1e-18;
+        if (lastCaptured) {
             endPt = pB;
             endTan = gp_Dir(dB);
         }
     }
-    return firstCaptured;
+    return firstCaptured && lastCaptured;
 }
 
-double defaultMetricCoarsePitch(double nominalDiaMm) noexcept {
-    if (nominalDiaMm <= 2.2) return 0.4;
-    if (nominalDiaMm <= 2.7) return 0.45;
-    if (nominalDiaMm <= 3.2) return 0.5;
-    if (nominalDiaMm <= 4.2) return 0.7;
-    if (nominalDiaMm <= 5.2) return 0.8;
-    if (nominalDiaMm <= 6.5) return 1.0;
-    if (nominalDiaMm <= 8.5) return 1.25;
-    if (nominalDiaMm <= 10.5) return 1.5;
-    if (nominalDiaMm <= 12.5) return 1.75;
-    if (nominalDiaMm <= 16.5) return 2.0;
-    if (nominalDiaMm <= 20.5) return 2.5;
-    if (nominalDiaMm <= 24.5) return 3.0;
-    if (nominalDiaMm <= 30.5) return 3.5;
-    return 4.0;
-}
+bool resolveMetricThread(const HoleParams& p, double& diameter, double& pitch) {
+    if (!std::isfinite(pitch) || pitch <= 0.0) return false;
+    if (p.threadDesignation.empty()) return true;
 
-void parseMetricThreadDesignation(
-    const std::string& text,
-    double fallbackDia,
-    double fallbackPitch,
-    double& outDia,
-    double& outPitch) {
-    outDia = fallbackDia;
-    outPitch = fallbackPitch;
-    if (text.empty()) {
-        if (outPitch <= 1e-4) {
-            outPitch = defaultMetricCoarsePitch(outDia);
-        }
-        return;
+    double specifiedPitch = 0.0;
+    if (!StandardsDb::parseMetricThread(p.threadDesignation, diameter, specifiedPitch)) return false;
+    if (specifiedPitch > 0.0) {
+        pitch = specifiedPitch;
+        return true;
     }
 
-    std::size_t pos = 0;
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == 'M' || text[pos] == 'm')) {
-        ++pos;
+    // Older custom-hole records store e.g. M3 for a numeric 2.5 mm diameter.
+    // Preserve the precise input in that case, and when only the numeric
+    // diameter was changed from the default M8 selection.
+    const HoleParams defaults;
+    const bool roundedCustom = p.diameterMm != std::trunc(p.diameterMm) &&
+        diameter == std::trunc(diameter) && std::abs(p.diameterMm - diameter) <= 0.5;
+    if (roundedCustom || (p.diameterMm < 3.0 && p.threadDesignation == defaults.threadDesignation))
+        diameter = p.diameterMm;
+
+    // The default 1.25 mm belongs to M8. Do not inherit it on a bare M1.2, etc.
+    if (diameter < 3.0 && pitch == defaults.threadPitchMm) {
+        const auto coarse = StandardsDb::findClosestMetricCoarse(diameter);
+        if (std::abs(coarse.nominalDiaMm - diameter) < 1e-9) pitch = coarse.pitchMm;
     }
-    if (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-        char* endPtr = nullptr;
-        const double parsedD = std::strtod(text.c_str() + pos, &endPtr);
-        if (parsedD > 0.5) {
-            outDia = parsedD;
-        }
-        if (endPtr != nullptr) {
-            const char* p = endPtr;
-            while (*p == ' ' || *p == 'x' || *p == 'X' || *p == '*') {
-                ++p;
-            }
-            if (std::isdigit(static_cast<unsigned char>(*p))) {
-                const double parsedP = std::strtod(p, nullptr);
-                if (parsedP > 0.05) {
-                    outPitch = parsedP;
-                    return;
-                }
-            }
-        }
-    }
-    if (outPitch <= 1e-4) {
-        outPitch = defaultMetricCoarsePitch(outDia);
-    }
+    return true;
 }
 
 // Give OCCT a finite cutting face covering the workpiece in surface coordinates.
@@ -439,6 +422,7 @@ TopoDS_Shape extrusionStop(const BrepBody& profile, const BrepBody* host, const 
     auto measure = [&](const TopoDS_Shape& surface) {
         BRepIntCurveSurface_Inter ray;
         ray.Load(surface, Precision::Confusion());
+        maxHit = 0.0;
         hitFaces.Clear();
         nearestFace.Nullify();
         double minHit = std::numeric_limits<double>::infinity();
@@ -467,7 +451,7 @@ TopoDS_Shape extrusionStop(const BrepBody& profile, const BrepBody* host, const 
         (p.limitType == ExtrudeLimitType::UntilSelectedFace && p.untilCustomSurface.isNull())) {
         const TopoDS_Face selected = faceIndex ? target->faceAt(faceIndex) : nearestFace;
         cutter = selected;
-        if (hits != samples.size() || hitFaces.Extent() > 1 || p.thinWall || std::abs(p.draftAngleDeg) > 1e-4) {
+        if (hits != samples.size() || hitFaces.Extent() > 1 || p.thinWall || std::abs(p.draftAngleDeg) > 1e-6) {
             cutter = cuttingFace(selected, bounds);
             hits = measure(cutter);
         }
@@ -503,6 +487,218 @@ double shapeVolume(const TopoDS_Shape& s) {
     return std::max(0.0, props.Mass());
 }
 
+// A non-null compound can still be empty, inverted, or contain only shells.
+bool validSolidResult(const TopoDS_Shape& shape) {
+    if (shape.IsNull()) return false;
+    TopExp_Explorer solids(shape, TopAbs_SOLID);
+    if (!solids.More() || TopExp_Explorer(shape, TopAbs_FACE, TopAbs_SOLID).More()) return false;
+    for (; solids.More(); solids.Next()) {
+        const double volume = shapeVolume(solids.Current());
+        if (!std::isfinite(volume) || volume <= 0.0) return false;
+    }
+    return BRepCheck_Analyzer(shape).IsValid();
+}
+
+// Preserve the unsimplified B-rep if same-domain unification damages it.
+// Sheet and edge operations can legitimately yield an empty intersection.
+TopoDS_Shape checkedBoolean(BRepAlgoAPI_BooleanOperation& op, bool requireSolid, bool simplify = true) {
+    if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull()) return {};
+    const auto raw = op.Shape();
+    auto valid = [&](const TopoDS_Shape& result) {
+        return requireSolid ? validSolidResult(result) : !result.IsNull() && BRepCheck_Analyzer(result).IsValid();
+    };
+    if (!valid(raw)) return {};
+    if (simplify) {
+        try {
+            op.SimplifyResult(true, true, Precision::Angular());
+            if (op.Shape().IsSame(raw)) return raw;
+            if (!valid(op.Shape())) return raw;
+            if (!requireSolid) return op.Shape();
+            const double original = shapeVolume(raw);
+            if (BrepBody(op.Shape()).solidCount() == BrepBody(raw).solidCount() &&
+                std::abs(original - shapeVolume(op.Shape())) <= 1e-9 * std::max(1.0, original))
+                return op.Shape();
+        } catch (const Standard_Failure&) {
+            // Simplification is optional.
+        }
+    }
+    return raw;
+}
+
+struct SectionLoop {
+    TopoDS_Wire wire;
+    TopoDS_Face disk;
+    gp_Pnt center;
+    double area = 0;
+    int parent = -1;
+    int depth = 0;
+    Bnd_Box bounds;
+};
+using Section = std::vector<SectionLoop>;
+
+// Each disk has its own bounded interior, independent of input winding.
+// Once crossing/touching is excluded, a single boundary point is enough to
+// determine containment (the centroid could lie inside a concentric hole).
+Section classifySection(const TopoDS_Shape& shape, const gp_Pln* plane = nullptr) {
+    ShapeIndexedMap wires;
+    TopExp::MapShapes(shape, TopAbs_WIRE, wires);
+    if (wires.IsEmpty()) {
+        const auto wire = extractSingleWire(shape);
+        if (wire.IsNull() || BrepBody(wire).edgeCount() != BrepBody(shape).edgeCount())
+            throw std::invalid_argument("Section requires connected edges or wires");
+        wires.Add(wire);
+    } else if (TopExp_Explorer(shape, TopAbs_EDGE, TopAbs_WIRE).More()) {
+        throw std::invalid_argument("Section contains loose edges alongside wires");
+    }
+    // A single open or non-planar wire is still a supported surface section.
+    if (!plane && wires.Extent() == 1) return {{TopoDS::Wire(wires(1))}};
+
+    gp_Pln commonPlane;
+    if (plane) commonPlane = *plane;
+    else {
+        BRepBuilderAPI_FindPlane fit(shape, Precision::Confusion());
+        if (!fit.Found()) throw std::invalid_argument("Section loops must be coplanar");
+        commonPlane = fit.Plane()->Pln();
+    }
+    Section loops;
+    for (int i = 1; i <= wires.Extent(); ++i) {
+        const auto wire = TopoDS::Wire(wires(i));
+        if (!BRep_Tool::IsClosed(wire)) throw std::invalid_argument("Section contains an open contour");
+        BRepBuilderAPI_MakeFace face(commonPlane, wire, true);
+        if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
+            throw std::invalid_argument("Invalid planar section contour");
+        GProp_GProps props;
+        BRepGProp::SurfaceProperties(face.Face(), props);
+        const auto boundary = BRepTools::OuterWire(face.Face());
+        if (boundary.IsNull() || !std::isfinite(props.Mass()) || !(props.Mass() > Precision::SquareConfusion()))
+            throw std::invalid_argument("Section contour has no interior");
+        loops.push_back({boundary, face.Face(), props.CentreOfMass(), props.Mass()});
+        if (wires.Extent() > 1) BRepBndLib::Add(boundary, loops.back().bounds, false);
+    }
+
+    std::stable_sort(loops.begin(), loops.end(), [](const auto& a, const auto& b) { return a.area > b.area; });
+    for (int i = 1; i < static_cast<int>(loops.size()); ++i) {
+        auto& loop = loops[i];
+        TopExp_Explorer vertex(loop.wire, TopAbs_VERTEX);
+        if (!vertex.More()) throw std::invalid_argument("Section contour has no vertices");
+        const gp_Pnt sample = BRep_Tool::Pnt(TopoDS::Vertex(vertex.Current()));
+        for (int j = 0; j < i; ++j) {
+            // Avoid curve/curve extrema for unrelated holes in large arrays.
+            if (loop.bounds.IsOut(loops[j].bounds)) continue;
+            if (shapeDistance(loop.wire, loops[j].wire) <= Precision::Confusion())
+                throw std::invalid_argument("Section contours cross or touch");
+            const auto state = BRepClass_FaceClassifier(loops[j].disk, sample, Precision::Confusion()).State();
+            if (state == TopAbs_IN) {
+                loop.parent = j;
+                loop.depth = loops[j].depth + 1;
+            } else if (state != TopAbs_OUT) {
+                throw std::invalid_argument("Ambiguous section contour containment");
+            }
+        }
+    }
+    return loops;
+}
+
+TopoDS_Shape sectionFaces(const Section& loops) {
+    std::vector<TopoDS_Shape> faces;
+    for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+        if (loops[i].depth % 2) continue;
+        if (std::none_of(loops.begin(), loops.end(), [i](const auto& loop) { return loop.parent == i; })) {
+            faces.push_back(loops[i].disk);
+            continue;
+        }
+        BRepBuilderAPI_MakeFace face(loops[i].disk);
+        for (const auto& hole : loops)
+            if (hole.parent == i) face.Add(TopoDS::Wire(hole.wire.Reversed()));
+        if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
+            throw std::invalid_argument("Invalid section face or hole orientation");
+        faces.push_back(face.Face());
+    }
+    return collectShapes(faces);
+}
+
+TopoDS_Shape promoteProfile(const BrepBody& profile) {
+    if (profile.faceCount()) return profile.shape();
+    const auto loops = classifySection(profile.shape());
+    if (loops.size() > 1) return sectionFaces(loops);
+    const auto& wire = loops.front().wire;
+    if (BRep_Tool::IsClosed(wire)) {
+        BRepBuilderAPI_MakeFace face(wire, true);
+        if (face.IsDone()) return face.Face();
+    }
+    return profile.shape();
+}
+
+// Match siblings by position relative to their parent, so a change in hole
+// size or wire traversal order does not cause two cavities to swap places.
+Section matchSection(const Section& previous, const Section& current) {
+    if (previous.size() != current.size())
+        throw std::invalid_argument("Loft section contour counts differ");
+    if (current.size() == 1) return current;
+    auto rootCenter = [](const Section& section) {
+        gp_XYZ sum(0, 0, 0);
+        int count = 0;
+        for (const auto& loop : section) if (loop.parent < 0) {
+            sum += loop.center.XYZ();
+            ++count;
+        }
+        const gp_Pnt center(sum / count);
+        double spread = 0;
+        for (const auto& loop : section)
+            if (loop.parent < 0) spread += center.SquareDistance(loop.center);
+        return std::pair{center, spread > 0 ? std::sqrt(spread / count) : 1.0};
+    };
+    const auto [prevCenter, prevScale] = rootCenter(previous);
+    const auto [currCenter, currScale] = rootCenter(current);
+    Section ordered;
+    std::vector<int> mapping;
+    std::vector<bool> used(current.size());
+    for (const auto& ref : previous) {
+        const int parent = ref.parent < 0 ? -1 : mapping[ref.parent];
+        const gp_Vec from = gp_Vec(ref.parent < 0 ? prevCenter : previous[ref.parent].center, ref.center)
+                            / (ref.parent < 0 ? prevScale : std::sqrt(previous[ref.parent].area));
+        double bestDistance = std::numeric_limits<double>::infinity();
+        int best = -1;
+        for (int j = 0; j < static_cast<int>(current.size()); ++j) {
+            if (used[j] || current[j].parent != parent) continue;
+            const gp_Vec to = gp_Vec(parent < 0 ? currCenter : current[parent].center, current[j].center)
+                              / (parent < 0 ? currScale : std::sqrt(current[parent].area));
+            const double distance = (to - from).SquareMagnitude();
+            if (distance < bestDistance) { bestDistance = distance; best = j; }
+        }
+        if (best < 0) throw std::invalid_argument("Loft sections have incompatible nesting");
+        used[best] = true;
+        mapping.push_back(best);
+        ordered.push_back(current[best]);
+        ordered.back().parent = ref.parent;
+    }
+    return ordered;
+}
+
+// Cut each odd-depth tool only from its immediate parent. Even-depth
+// islands and disconnected outer regions remain independent solids.
+TopoDS_Shape assembleSections(const Section& loops, std::vector<TopoDS_Shape> parts, bool solid) {
+    if (!solid) return collectShapes(parts);
+    std::vector<TopoDS_Shape> regions;
+    for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+        if (loops[i].depth % 2) continue;
+        for (int j = i + 1; j < static_cast<int>(loops.size()); ++j) {
+            if (loops[j].parent != i) continue;
+            auto cut = ModelingOps::booleanOp(BrepBody(parts[i]), BrepBody(parts[j]), BooleanMode::Subtract);
+            if (!cut.ok() || cut.value->solidCount() != 1)
+                throw std::runtime_error("Hollow section cut failed or split its parent: " + cut.message);
+            const double before = shapeVolume(parts[i]), cavity = shapeVolume(parts[j]);
+            const double removed = before - shapeVolume(cut.value->shape());
+            if (!(removed > 0 && cavity < before) ||
+                std::abs(removed - cavity) > 1e-6 * cavity + 1e-12 * before + 1e-9)
+                throw std::runtime_error("Section cavity leaves its parent or overlaps another cavity");
+            parts[i] = cut.value->shape();
+        }
+        regions.push_back(parts[i]);
+    }
+    return collectShapes(regions);
+}
+
 } // namespace
 
 // ============================================================================
@@ -510,7 +706,8 @@ double shapeVolume(const TopoDS_Shape& s) {
 // ============================================================================
 
 Result<BrepBody> ModelingOps::makeBlock(const Vec3& corner, double dx, double dy, double dz) {
-    if (std::abs(dx) < 1e-6 || std::abs(dy) < 1e-6 || std::abs(dz) < 1e-6) {
+    if (!finitePoint(corner) || !finitePoint(corner + Vec3{dx, dy, dz}) ||
+        std::abs(dx) < 1e-6 || std::abs(dy) < 1e-6 || std::abs(dz) < 1e-6) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Block dimensions must be non-zero");
     }
     try {
@@ -535,14 +732,15 @@ Result<BrepBody> ModelingOps::makeBlock(const Vec3& corner, double dx, double dy
 }
 
 Result<BrepBody> ModelingOps::makeCylinder(const CoordinateSystem& baseCsys, double diameter, double height) {
-    if (diameter <= 1e-6 || std::abs(height) <= 1e-6) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Cylinder diameter and height must be positive");
+    if (!std::isfinite(diameter) || !std::isfinite(height) || !finitePoint(baseCsys.origin) ||
+        diameter <= 1e-6 || std::abs(height) <= 1e-6) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Cylinder requires a positive diameter and non-zero height");
     }
     try {
         CoordinateSystem cs = baseCsys;
         double h = height;
         if (h < 0.0) {
-            cs.origin = cs.origin + cs.zAxis * h;
+            cs.origin = cs.origin + cs.zAxis.normalized() * h;
             h = -h;
         }
         BRepPrimAPI_MakeCylinder mkCyl(toGpAx2(cs), diameter * 0.5, h);
@@ -565,7 +763,8 @@ Result<BrepBody> ModelingOps::makeCone(
     double baseDia,
     double topDia,
     double height) {
-    if (height <= 1e-6 || baseDia < 0.0 || topDia < 0.0 || (baseDia + topDia) <= 1e-6) {
+    if (!std::isfinite(height) || !std::isfinite(baseDia + topDia) || !finitePoint(baseCsys.origin) ||
+        height <= 1e-6 || baseDia < 0.0 || topDia < 0.0 || (baseDia + topDia) <= 1e-6) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid cone radii or height");
     }
     if (std::abs(baseDia - topDia) <= 1e-6) {
@@ -592,7 +791,7 @@ Result<BrepBody> ModelingOps::makeCone(
 }
 
 Result<BrepBody> ModelingOps::makeSphere(const Vec3& center, double diameter) {
-    if (diameter <= 1e-6) {
+    if (!finitePoint(center) || !std::isfinite(diameter) || diameter <= 1e-6) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sphere diameter must be positive");
     }
     try {
@@ -612,7 +811,8 @@ Result<BrepBody> ModelingOps::makeSphere(const Vec3& center, double diameter) {
 }
 
 Result<BrepBody> ModelingOps::makeTorus(const CoordinateSystem& csys, double majorRadius, double minorRadius) {
-    if (majorRadius <= 1e-6 || minorRadius <= 1e-6 || majorRadius <= minorRadius) {
+    if (!finitePoint(csys.origin) || !std::isfinite(majorRadius + minorRadius) ||
+        majorRadius <= 1e-6 || minorRadius <= 1e-6 || majorRadius <= minorRadius) {
         return Result<BrepBody>::failure(
             ErrorCode::InvalidInput,
             "Torus requires majorRadius > minorRadius > 0");
@@ -645,76 +845,24 @@ Result<BrepBody> ModelingOps::makePlanarProfileFace(
     }
 
     try {
-        struct LoopData {
-            std::vector<Vec2> pts;
-            double signedArea = 0.0;
-        };
-
-        std::vector<LoopData> validLoops;
-        validLoops.reserve(closedLoopsUV.size());
-        for (const auto& raw : closedLoopsUV) {
-            std::vector<Vec2> clean = sanitizeLoop2D(raw);
-            if (clean.size() < 3) {
-                continue;
-            }
-            const double area = signedPolygonArea2D(clean);
-            if (std::abs(area) < 1e-8) {
-                continue;
-            }
-            validLoops.push_back({std::move(clean), area});
-        }
-
-        if (validLoops.empty()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "All profile loops are degenerate");
-        }
-
-        // Largest loop first (outer boundary CCW, nested holes CW)
-        std::sort(validLoops.begin(), validLoops.end(), [](const LoopData& a, const LoopData& b) {
-            return std::abs(a.signedArea) > std::abs(b.signedArea);
-        });
-
-        auto buildWireFromUV = [&plane](std::vector<Vec2> pts, bool wantCCW) -> TopoDS_Wire {
-            const double area = signedPolygonArea2D(pts);
-            if ((wantCCW && area < 0.0) || (!wantCCW && area > 0.0)) {
-                std::reverse(pts.begin(), pts.end());
-            }
-            BRepBuilderAPI_MakePolygon poly;
-            for (const Vec2& uv : pts) {
-                poly.Add(toGpPnt(plane.toWorld(uv)));
-            }
-            poly.Close();
-            return poly.IsDone() ? poly.Wire() : TopoDS_Wire();
-        };
-
         const gp_Pln gpPlane(toGpAx3(plane));
-        const TopoDS_Wire outerWire = buildWireFromUV(validLoops[0].pts, true);
-        if (outerWire.IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to build outer profile wire");
+        std::vector<TopoDS_Shape> wires;
+        for (const auto& raw : closedLoopsUV) {
+            if (std::any_of(raw.begin(), raw.end(), [](const auto& p) {
+                    return !std::isfinite(p.x) || !std::isfinite(p.y);
+                })) throw std::invalid_argument("Profile coordinates must be finite");
+            auto points = sanitizeLoop2D(raw);
+            const double area = signedPolygonArea2D(points);
+            if (!std::isfinite(area) || std::abs(area) <= Precision::SquareConfusion())
+                throw std::invalid_argument("Degenerate planar profile contour");
+            if (area < 0) std::reverse(points.begin(), points.end());
+            BRepBuilderAPI_MakePolygon polygon;
+            for (const auto& point : points) polygon.Add(toGpPnt(plane.toWorld(point)));
+            polygon.Close();
+            if (!polygon.IsDone()) throw std::runtime_error("Failed to close planar profile contour");
+            wires.push_back(polygon.Wire());
         }
-
-        BRepBuilderAPI_MakeFace mkFace(gpPlane, outerWire, true);
-        for (std::size_t i = 1; i < validLoops.size(); ++i) {
-            const TopoDS_Wire innerWire = buildWireFromUV(validLoops[i].pts, false);
-            if (!innerWire.IsNull()) {
-                mkFace.Add(innerWire);
-            }
-        }
-
-        if (!mkFace.IsDone()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to construct planar profile face");
-        }
-
-        ShapeFix_Face fixer(mkFace.Face());
-        fixer.FixAddNaturalBoundMode() = 0;
-        fixer.FixOrientationMode() = 1;
-        fixer.Perform();
-
-        TopoDS_Shape resultShape = fixer.Result();
-        if (resultShape.IsNull()) {
-            resultShape = mkFace.Face();
-        }
-        BRepLib::BuildCurves3d(resultShape);
-
+        const auto resultShape = sectionFaces(classifySection(collectShapes(wires), &gpPlane));
         return Result<BrepBody>::success(BrepBody(resultShape));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
@@ -733,8 +881,10 @@ Result<BrepBody> ModelingOps::extrude(
     const BrepBody& profileFaceOrWire,
     const ExtrudeParams& params,
     const BrepBody* targetBody) {
-    if (profileFaceOrWire.isNull()) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Extrude profile is null");
+    if (profileFaceOrWire.isNull() || !validDirection(params.direction) ||
+        !std::isfinite(params.startDistanceMm) || !std::isfinite(params.endDistanceMm) ||
+        !std::isfinite(params.draftAngleDeg) || std::abs(params.draftAngleDeg) >= 90.0) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid extrusion profile, direction, distance or draft");
     }
 
     try {
@@ -779,10 +929,10 @@ Result<BrepBody> ModelingOps::extrude(
                                 }
                             }
                         }
-                        if (tMax > 1e-3) {
+                        if (tMax > Precision::Confusion()) {
                             dEnd = tMax + 2.0;
-                        } else if (tMin < -1e-3) {
-                            dEnd = std::abs(tMin) + 2.0;
+                        } else if (tMin < -Precision::Confusion()) {
+                            dEnd = tMin - 2.0;
                         } else {
                             dEnd = std::max(std::abs(params.endDistanceMm), tb.diagonal() + 5.0);
                         }
@@ -800,28 +950,35 @@ Result<BrepBody> ModelingOps::extrude(
             std::swap(dStart, dEnd);
         }
         const double span = dEnd - dStart;
-        if (span <= 1e-6) {
+        if (!std::isfinite(span) || span <= 1e-6) {
             return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Extrude span must be greater than zero");
         }
 
-        TopoDS_Shape baseShape = profileFaceOrWire.shape();
-        // Promote closed planar wire to face when not thin-walled so prism produces a solid
-        if (!params.thinWall && profileFaceOrWire.faceCount() == 0) {
-            const TopoDS_Wire w = extractSingleWire(baseShape);
-            if (!w.IsNull() && BRep_Tool::IsClosed(w)) {
-                BRepBuilderAPI_MakeFace mf(w, true);
-                if (mf.IsDone()) {
-                    baseShape = mf.Face();
-                }
-            }
-        }
-
+        const TopoDS_Shape baseShape = params.thinWall ? profileFaceOrWire.shape() : promoteProfile(profileFaceOrWire);
         TopoDS_Shape startShape = translateShape(baseShape, dir * dStart);
         TopoDS_Shape extrudedShape;
 
+        const bool tapered = std::abs(params.draftAngleDeg) > 1e-6;
+        const double taperOffset = -span * std::tan(params.draftAngleDeg * kPi / 180.0);
+        auto draftSides = [&](const BrepBody& prism) {
+            DraftFaceParams draft;
+            draft.angleDeg = params.draftAngleDeg;
+            draft.pullDirection = dir;
+            const gp_Ax2 axes(toGpPnt(profOrigin + dir * dStart), toGpDir(dir));
+            const gp_Dir x = axes.XDirection();
+            draft.neutralPlane.origin = profOrigin + dir * dStart;
+            draft.neutralPlane.xAxis = {x.X(), x.Y(), x.Z()};
+            draft.neutralPlane.yAxis = dir.cross(draft.neutralPlane.xAxis);
+            draft.neutralPlane.zAxis = dir;
+            for (int i = 1; i <= prism.faceCount(); ++i)
+                if (std::abs(prism.inspectFaceFast(i).outwardNormal.dot(dir)) < 1e-6)
+                    draft.faceIndices.push_back(i);
+            return draftFaces(prism, draft);
+        };
+
         if (params.thinWall) {
             const double inner = params.thinWallInnerOffsetMm, outer = params.thinWallOuterOffsetMm;
-            if (inner < 0 || outer < 0 || inner + outer <= Precision::Confusion())
+            if (!std::isfinite(inner + outer) || inner < 0 || outer < 0 || inner + outer <= Precision::Confusion())
                 throw std::invalid_argument("Thin-wall offsets must define a positive thickness");
             std::vector<TopoDS_Shape> walls;
             ShapeIndexedMap wires;
@@ -833,27 +990,70 @@ Result<BrepBody> ModelingOps::extrude(
             for (int i = 1; i <= wires.Extent(); ++i) {
                 const TopoDS_Wire wire = TopoDS::Wire(wires(i));
                 if (BRep_Tool::IsClosed(wire)) {
+                    BRepBuilderAPI_MakeFace disk(wire, true);
+                    if (!disk.IsDone() || disk.Face().IsNull())
+                        throw std::invalid_argument("Thin-wall contour must be planar");
                     auto offsetWire = [&](double distance) {
                         if (std::abs(distance) < Precision::Confusion()) return wire;
-                        BRepOffsetAPI_MakeOffset offset(wire, GeomAbs_Intersection);
+                        BRepOffsetAPI_MakeOffset offset(disk.Face(), GeomAbs_Intersection);
                         offset.Perform(distance);
                         if (!offset.IsDone()) throw std::runtime_error("Thin-wall contour offset failed");
-                        const auto result = extractSingleWire(offset.Shape());
-                        if (result.IsNull()) throw std::runtime_error("Thin-wall offset collapsed the profile");
-                        return result;
+                        ShapeIndexedMap result;
+                        TopExp::MapShapes(offset.Shape(), TopAbs_WIRE, result);
+                        if (result.Extent() != 1 || !BRep_Tool::IsClosed(result(1)))
+                            throw std::runtime_error("Thin-wall offset collapsed or split the profile");
+                        return TopoDS::Wire(result(1));
                     };
-                    const auto outerFace = BRepBuilderAPI_MakeFace(offsetWire(outer), true).Face();
-                    const auto innerFace = BRepBuilderAPI_MakeFace(offsetWire(-inner), true).Face();
-                    auto ring = booleanOp(BrepBody(outerFace), BrepBody(innerFace), BooleanMode::Subtract);
-                    if (!ring.ok() || !ring.value->faceCount()) throw std::runtime_error("Failed to form thin-wall section");
-                    walls.push_back(BRepPrimAPI_MakePrism(ring.value->shape(), toGpVec(dir * span)).Shape());
+                    auto ring = [&](double delta) {
+                        const auto outside = offsetWire(outer + delta);
+                        const auto inside = offsetWire(-inner + delta);
+                        const auto contours = classifySection(collectShapes({outside, inside}));
+                        if (contours.size() != 2 || contours[1].parent != 0 || !contours[0].wire.IsSame(outside))
+                            throw std::runtime_error("Thin-wall section collapsed or inverted");
+                        return sectionFaces(contours);
+                    };
+                    const auto base = ring(0);
+                    if (tapered) {
+                        // Shift BOTH offsets by the same amount. Drafting each
+                        // side inward independently would pinch off thin walls.
+                        const auto top = translateShape(ring(taperOffset), dir * span);
+                        auto wall = loftSections({BrepBody(base), BrepBody(top)}, true, true);
+                        if (!wall.ok()) return wall;
+                        walls.push_back(wall.value->shape());
+                    } else {
+                        walls.push_back(BRepPrimAPI_MakePrism(base, toGpVec(dir * span)).Shape());
+                    }
                 } else {
+                    // A straight open rail has one offset normal. Translate
+                    // its entire section so even a deep draft retains the
+                    // specified thickness, including at both end faces.
+                    if (tapered && BrepBody(wire).edgeCount() == 1) {
+                        BRepTools_WireExplorer it(wire);
+                        if (it.More() && BRepAdaptor_Curve(it.Current()).GetType() == GeomAbs_Line) {
+                            gp_Pnt a, b;
+                            gp_Dir tangent, endTangent;
+                            if (!getWireStartAndEndTangent(wire, a, tangent, b, endTangent))
+                                throw std::invalid_argument("Cannot determine the wall normal");
+                            const gp_Vec normal = gp_Vec(tangent).Crossed(toGpVec(dir)).Normalized();
+                            BRepBuilderAPI_MakePolygon outline;
+                            outline.Add(a.Translated(normal * outer));
+                            outline.Add(b.Translated(normal * outer));
+                            outline.Add(b.Translated(normal * -inner));
+                            outline.Add(a.Translated(normal * -inner));
+                            outline.Close();
+                            const auto base = BRepBuilderAPI_MakeFace(outline.Wire(), true).Face();
+                            walls.push_back(BRepPrimAPI_MakePrism(base, toGpVec(dir * span) + normal * taperOffset).Shape());
+                            continue;
+                        }
+                    }
                     BRepPrimAPI_MakePrism sheet(wire, toGpVec(dir * span));
                     BrepBody wall;
                     for (double offset : {outer, -inner}) {
                         if (std::abs(offset) <= Precision::Confusion()) continue;
                         BRepOffsetAPI_MakeThickSolid thicken;
                         thicken.MakeThickSolidBySimple(sheet.Shape(), offset);
+                        if (!thicken.IsDone() || !validSolidResult(thicken.Shape()))
+                            throw std::runtime_error("Failed to thicken open contour");
                         BrepBody side(thicken.Shape());
                         if (wall.isNull()) wall = std::move(side);
                         else {
@@ -861,6 +1061,11 @@ Result<BrepBody> ModelingOps::extrude(
                             if (!joined.ok()) return joined;
                             wall = std::move(*joined.value);
                         }
+                    }
+                    if (tapered) {
+                        auto drafted = draftSides(wall);
+                        if (!drafted.ok()) return drafted;
+                        wall = std::move(*drafted.value);
                     }
                     walls.push_back(wall.shape());
                 }
@@ -874,61 +1079,21 @@ Result<BrepBody> ModelingOps::extrude(
             }
             extrudedShape = mkPrism.Shape();
 
-            // Apply draft taper if requested
-            if (std::abs(params.draftAngleDeg) > 1e-4) {
-                const double draftRad = params.draftAngleDeg * kPi / 180.0;
-                bool draftSucceeded = false;
-
-                try {
-                    BRepOffsetAPI_DraftAngle draftAlgo(extrudedShape);
-                    const gp_Dir pullDir = toGpDir(dir);
-                    const gp_Pln neutralPln(toGpPnt(profOrigin + dir * dStart), pullDir);
-                    BrepBody tempBody(extrudedShape);
-                    int addedCount = 0;
-                    for (int fi = 1; fi <= tempBody.faceCount(); ++fi) {
-                        const FaceInspectionInfo finfo = tempBody.inspectFace(fi);
-                        if (std::abs(finfo.outwardNormal.dot(dir)) < 0.98) {
-                            const TopoDS_Face& latFace = tempBody.faceAt(fi);
-                            draftAlgo.Add(latFace, pullDir, draftRad, neutralPln);
-                            if (!draftAlgo.AddDone()) {
-                                draftAlgo.Remove(latFace);
-                            } else {
-                                ++addedCount;
-                            }
-                        }
-                    }
-                    if (addedCount > 0) {
-                        draftAlgo.Build();
-                        if (draftAlgo.IsDone() && !draftAlgo.Shape().IsNull()) {
-                            extrudedShape = draftAlgo.Shape();
-                            draftSucceeded = true;
-                        }
-                    }
-                } catch (const Standard_Failure&) {
+            if (tapered) {
+                auto drafted = draftSides(BrepBody(extrudedShape));
+                if (!drafted.ok()) {
+                    // A ruled fallback is safe only for one closed boundary.
+                    // Never discard holes or disconnected regions to get a result.
+                    const auto loops = classifySection(startShape);
+                    if (loops.size() != 1 || !BRep_Tool::IsClosed(loops.front().wire)) return drafted;
+                    BRepOffsetAPI_MakeOffset offset(loops.front().wire, GeomAbs_Intersection);
+                    offset.Perform(taperOffset);
+                    if (!offset.IsDone()) return drafted;
+                    const auto top = translateShape(offset.Shape(), dir * span);
+                    drafted = loftSections({BrepBody(startShape), BrepBody(top)}, true, true);
+                    if (!drafted.ok()) return drafted;
                 }
-
-                // Fallback via 2D offset wire + ruled ThruSections
-                if (!draftSucceeded) {
-                    const TopoDS_Wire baseWire = extractSingleWire(startShape);
-                    if (!baseWire.IsNull()) {
-                        const double offsetDelta = -span * std::tan(draftRad);
-                        BRepOffsetAPI_MakeOffset mkOff(baseWire, GeomAbs_Intersection, false);
-                        mkOff.Perform(offsetDelta);
-                        if (mkOff.IsDone()) {
-                            const TopoDS_Wire topWire =
-                                extractSingleWire(translateShape(mkOff.Shape(), dir * span));
-                            if (!topWire.IsNull()) {
-                                BRepOffsetAPI_ThruSections loft(true, true, 1e-5);
-                                loft.AddWire(baseWire);
-                                loft.AddWire(topWire);
-                                loft.Build();
-                                if (loft.IsDone()) {
-                                    extrudedShape = loft.Shape();
-                                }
-                            }
-                        }
-                    }
-                }
+                extrudedShape = drafted.value->shape();
             }
         }
 
@@ -936,7 +1101,21 @@ Result<BrepBody> ModelingOps::extrude(
             BRepAlgoAPI_Splitter split;
             splitShape(split, extrudedShape, stopSurface);
             std::vector<TopoDS_Shape> kept;
-            const auto farCap = translateShape(startShape, dir * span);
+            auto farCap = translateShape(startShape, dir * span);
+            if (tapered) {
+                // The actual far cap of a drafted thin wall can be entirely
+                // outside the footprint of the translated sketch.
+                std::vector<TopoDS_Shape> caps;
+                const auto end = toGpPnt(profOrigin + dir * dEnd);
+                for (TopExp_Explorer it(extrudedShape, TopAbs_FACE); it.More(); it.Next()) {
+                    BRepAdaptor_Surface surface(TopoDS::Face(it.Current()));
+                    if (surface.GetType() == GeomAbs_Plane &&
+                        surface.Plane().Axis().Direction().IsParallel(toGpDir(dir), Precision::Angular()) &&
+                        surface.Plane().Distance(end) <= kBooleanTolerance)
+                        caps.push_back(it.Current());
+                }
+                if (!caps.empty()) farCap = collectShapes(caps);
+            }
             for (TopExp_Explorer it(split.Shape(), TopAbs_SOLID); it.More(); it.Next()) {
                 if (shapeDistance(it.Current(), startShape) > 1e-5) continue;
                 if (shapeDistance(it.Current(), farCap) <= 1e-5)
@@ -945,6 +1124,8 @@ Result<BrepBody> ModelingOps::extrude(
             }
             extrudedShape = collectShapes(kept);
         }
+        if ((params.thinWall || tapered) && !validSolidResult(extrudedShape))
+            throw std::runtime_error("Extrusion did not produce a valid wall or drafted solid");
         BrepBody toolResult(extrudedShape);
         if (params.booleanMode != BooleanMode::None && targetBody != nullptr && !targetBody->isNull()) {
             return booleanOp(*targetBody, toolResult, params.booleanMode);
@@ -967,21 +1148,12 @@ Result<BrepBody> ModelingOps::revolve(
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Revolve profile is null");
     }
     const double spanDegRaw = params.endAngleDeg - params.startAngleDeg;
-    if (std::abs(spanDegRaw) <= 1e-5) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Revolve angle span must be non-zero");
+    if (!std::isfinite(spanDegRaw) || !validDirection(params.axisDirection) || std::abs(spanDegRaw) <= 1e-5) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Revolve requires a valid axis and a finite, non-zero angle span");
     }
 
     try {
-        TopoDS_Shape baseShape = profileFaceOrWire.shape();
-        if (profileFaceOrWire.faceCount() == 0) {
-            const TopoDS_Wire w = extractSingleWire(baseShape);
-            if (!w.IsNull() && BRep_Tool::IsClosed(w)) {
-                BRepBuilderAPI_MakeFace mf(w, true);
-                if (mf.IsDone()) {
-                    baseShape = mf.Face();
-                }
-            }
-        }
+        TopoDS_Shape baseShape = promoteProfile(profileFaceOrWire);
 
         gp_Ax1 axis(toGpPnt(params.axisOrigin), toGpDir(params.axisDirection));
         if (std::abs(params.startAngleDeg) > 1e-6) {
@@ -1041,52 +1213,82 @@ Result<BrepBody> ModelingOps::sweepAlongPath(
 
     try {
         const TopoDS_Wire spine = extractSingleWire(spineWire.shape());
-        const TopoDS_Wire sectionWire = extractSingleWire(sectionWireOrFace.shape());
-        if (spine.IsNull() || sectionWire.IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sweep requires valid section and spine wires");
-        }
-
+        if (spine.IsNull() || BrepBody(spine).edgeCount() != spineWire.edgeCount())
+            throw std::invalid_argument("Sweep requires a single connected spine");
         gp_Pnt spineStart, spineEnd;
         gp_Dir startTan, endTan;
         const bool hasEnds = getWireStartAndEndTangent(spine, spineStart, startTan, spineEnd, endTan);
         const BoundingBox3D secBox = sectionWireOrFace.boundingBox();
-        const bool needContactAlign =
-            hasEnds && secBox.valid() &&
+        bool needContactAlign = hasEnds && secBox.valid() &&
             (secBox.center() - toVec3(spineStart)).length() > std::max(2.0, secBox.diagonal() * 1.5);
 
-        TopoDS_Shape swept;
-        bool pipeShellOk = false;
-        try {
-            BRepOffsetAPI_MakePipeShell pipeShell(spine);
-            pipeShell.SetMode(false); // Corrected Frenet
-            pipeShell.Add(sectionWire, needContactAlign, needContactAlign);
-            if (pipeShell.IsReady()) {
-                pipeShell.Build();
-                if (pipeShell.IsDone()) {
-                    if (makeSolid && BRep_Tool::IsClosed(sectionWire)) {
-                        pipeShell.MakeSolid();
-                    }
-                    swept = pipeShell.Shape();
-                    pipeShellOk = !swept.IsNull();
-                }
-            }
-        } catch (const Standard_Failure&) {
+        Section loops = classifySection(sectionWireOrFace.shape());
+        const bool solid = makeSolid && BRep_Tool::IsClosed(loops.front().wire);
+        if (needContactAlign && loops.size() > 1) {
+            // WithContact moves each profile independently. Place the whole
+            // section once to keep eccentric bores and multiple islands aligned.
+            const gp_Pln plane = BRepAdaptor_Surface(loops.front().disk).Plane();
+            gp_Dir normal = plane.Axis().Direction();
+            if (normal.Dot(startTan) < 0) normal.Reverse();
+            gp_Trsf placement;
+            placement.SetRotation(gp_Quaternion(gp_Vec(normal), gp_Vec(startTan)));
+            const gp_Pnt center = toGpPnt(secBox.center());
+            placement.SetTranslationPart(gp_Vec(center.Transformed(placement), spineStart));
+            const auto placed = BRepBuilderAPI_Transform(sectionWireOrFace.shape(), placement, true).Shape();
+            loops = classifySection(placed);
+            needContactAlign = false;
         }
 
-        if (!pipeShellOk) {
-            TopoDS_Shape profForPipe = sectionWireOrFace.shape();
-            if (makeSolid && sectionWireOrFace.faceCount() == 0 && BRep_Tool::IsClosed(sectionWire)) {
-                BRepBuilderAPI_MakeFace mf(sectionWire, true);
-                if (mf.IsDone()) {
-                    profForPipe = mf.Face();
+        TopoDS_Shape swept;
+        // A straight, normally incident sweep is exactly a prism. Keep analytic
+        // circles and all cap holes, without any coincident-cap boolean cuts.
+        if (solid && loops.size() > 1 && hasEnds && spineWire.edgeCount() == 1 &&
+            BRepAdaptor_Curve(spineWire.edgeAt(1)).GetType() == GeomAbs_Line) {
+            const gp_Pln plane = BRepAdaptor_Surface(loops.front().disk).Plane();
+            if (plane.Distance(spineStart) <= Precision::Confusion() &&
+                plane.Axis().Direction().IsParallel(startTan, Precision::Angular())) {
+                BRepPrimAPI_MakePrism prism(sectionFaces(loops), gp_Vec(spineStart, spineEnd), true);
+                if (prism.IsDone() && validSolidResult(prism.Shape())) {
+                    double area = 0;
+                    for (const auto& loop : loops) area += loop.depth % 2 ? -loop.area : loop.area;
+                    const double expected = area * spineStart.Distance(spineEnd);
+                    if (expected > 0 && std::abs(shapeVolume(prism.Shape()) - expected) <= 1e-8 * expected)
+                        swept = prism.Shape();
                 }
             }
-            BRepOffsetAPI_MakePipe fallbackPipe(spine, profForPipe);
-            fallbackPipe.Build();
-            if (!fallbackPipe.IsDone()) {
-                return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Sweep along path failed");
+        }
+        if (swept.IsNull()) {
+            std::vector<TopoDS_Shape> parts;
+            for (const auto& loop : loops) {
+                TopoDS_Shape part;
+                try {
+                    BRepOffsetAPI_MakePipeShell pipe(spine);
+                    pipe.SetMode(false);
+                    pipe.Add(loop.wire, needContactAlign, needContactAlign);
+                    if (pipe.IsReady()) {
+                        pipe.Build();
+                        if (pipe.IsDone() && (!solid || pipe.MakeSolid()) &&
+                            (!solid || validSolidResult(pipe.Shape()))) part = pipe.Shape();
+                    }
+                } catch (const Standard_Failure&) {
+                    // Retry this same boundary with the pipe builder below.
+                }
+                if (part.IsNull()) {
+                    TopoDS_Shape profile = loop.wire;
+                    if (solid) {
+                        BRepBuilderAPI_MakeFace disk(loop.wire, true);
+                        if (!disk.IsDone() || disk.Face().IsNull())
+                            throw std::invalid_argument("Cannot cap the sweep section");
+                        profile = disk.Face();
+                    }
+                    BRepOffsetAPI_MakePipe pipe(spine, profile);
+                    if (!pipe.IsDone() || pipe.Shape().IsNull() || (solid && !validSolidResult(pipe.Shape())))
+                        throw std::runtime_error("Failed to sweep a section boundary");
+                    part = pipe.Shape();
+                }
+                parts.push_back(part);
             }
-            swept = fallbackPipe.Shape();
+            swept = assembleSections(loops, std::move(parts), solid);
         }
 
         BrepBody sweptBody(swept);
@@ -1107,11 +1309,13 @@ Result<BrepBody> ModelingOps::makeTube(
     const BrepBody& spineWire,
     double outerDiameterMm,
     double innerDiameterMm) {
-    if (spineWire.isNull() || outerDiameterMm <= 1e-4) {
+    if (spineWire.isNull() || !std::isfinite(outerDiameterMm) || outerDiameterMm <= 1e-4) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Tube requires valid spine and positive outer diameter");
     }
-    if (innerDiameterMm >= outerDiameterMm - 1e-4) {
-        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Tube inner diameter must be smaller than outer diameter");
+    if (!std::isfinite(innerDiameterMm) || innerDiameterMm < 0 ||
+        (innerDiameterMm > 0 && innerDiameterMm <= 2 * Precision::Confusion()) ||
+        innerDiameterMm >= outerDiameterMm - 2 * Precision::Confusion()) {
+        return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid tube bore diameter or wall thickness");
     }
 
     try {
@@ -1130,67 +1334,9 @@ Result<BrepBody> ModelingOps::makeTube(
             return mw.Wire();
         };
 
-        auto sweepSolidPipe = [&spine](const TopoDS_Wire& circleWire) -> TopoDS_Shape {
-            try {
-                BRepOffsetAPI_MakePipeShell ps(spine);
-                ps.SetMode(false);
-                ps.Add(circleWire, false, false);
-                ps.Build();
-                if (ps.IsDone()) {
-                    ps.MakeSolid();
-                    return ps.Shape();
-                }
-            } catch (const Standard_Failure&) {
-            }
-            BRepBuilderAPI_MakeFace disk(circleWire, true);
-            BRepOffsetAPI_MakePipe mp(spine, disk.Face());
-            mp.Build();
-            return mp.IsDone() ? mp.Shape() : TopoDS_Shape();
-        };
-
-        const TopoDS_Shape outerSolid = sweepSolidPipe(makeCircleWire(startAx, outerDiameterMm * 0.5));
-        if (outerSolid.IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to sweep outer tube solid");
-        }
-
-        if (innerDiameterMm <= 1e-4) {
-            return Result<BrepBody>::success(BrepBody(outerSolid));
-        }
-
-        const double innerR = innerDiameterMm * 0.5;
-        TopoDS_Shape innerTool = sweepSolidPipe(makeCircleWire(startAx, innerR));
-        if (innerTool.IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to sweep inner tube bore");
-        }
-
-        // Extend open-spine inner tool slightly past both end caps so boolean Cut has no coplanar grazing caps
-        if (!BRep_Tool::IsClosed(spine)) {
-            const double pad = std::max(0.5, outerDiameterMm * 0.2);
-            gp_Ax2 capStartAx(
-                startPt.Translated(gp_Vec(startTan).Multiplied(-pad)),
-                startTan);
-            BRepPrimAPI_MakeCylinder startPlug(capStartAx, innerR, pad * 1.5);
-
-            gp_Ax2 capEndAx(
-                endPt.Translated(gp_Vec(endTan).Multiplied(-pad * 0.5)),
-                endTan);
-            BRepPrimAPI_MakeCylinder endPlug(capEndAx, innerR, pad * 1.5);
-
-            ShapeList args, tools;
-            args.Append(innerTool);
-            tools.Append(startPlug.Shape());
-            tools.Append(endPlug.Shape());
-            BRepAlgoAPI_Fuse extFuse;
-            extFuse.SetArguments(args);
-            extFuse.SetTools(tools);
-            extFuse.SetRunParallel(true);
-            extFuse.Build();
-            if (extFuse.IsDone()) {
-                innerTool = extFuse.Shape();
-            }
-        }
-
-        return booleanOp(BrepBody(outerSolid), BrepBody(innerTool), BooleanMode::Subtract);
+        std::vector<TopoDS_Shape> circles{makeCircleWire(startAx, outerDiameterMm * 0.5)};
+        if (innerDiameterMm > 0.0) circles.push_back(makeCircleWire(startAx, innerDiameterMm * 0.5));
+        return sweepAlongPath(BrepBody(collectShapes(circles)), spineWire, true);
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::DegenerateGeometry,
@@ -1209,36 +1355,39 @@ Result<BrepBody> ModelingOps::loftSections(
     }
 
     try {
-        BRepOffsetAPI_ThruSections loft(makeSolid, ruled, 1e-5);
-        loft.CheckCompatibility(true);
-
-        int added = 0;
-        for (const BrepBody& sec : sectionWires) {
-            if (sec.isNull()) {
+        std::vector<Section> sections;
+        Section previous;
+        for (std::size_t i = 0; i < sectionWires.size(); ++i) {
+            const auto& sec = sectionWires[i];
+            if (sec.isNull()) throw std::invalid_argument("Loft section is empty");
+            if (sec.shape().ShapeType() == TopAbs_VERTEX) {
+                if (i != 0 && i + 1 != sectionWires.size())
+                    throw std::invalid_argument("Only the ends of a loft may be points");
+                sections.emplace_back();
                 continue;
             }
-            if (sec.shape().ShapeType() == TopAbs_VERTEX) {
-                loft.AddVertex(TopoDS::Vertex(sec.shape()));
-                ++added;
-            } else {
-                const TopoDS_Wire w = extractSingleWire(sec.shape());
-                if (!w.IsNull()) {
-                    loft.AddWire(w);
-                    ++added;
-                }
+            Section loops = classifySection(sec.shape());
+            if (!previous.empty()) loops = matchSection(previous, loops);
+            previous = loops;
+            sections.push_back(std::move(loops));
+        }
+        if (previous.empty() || (previous.size() > 1 && (sections.front().empty() || sections.back().empty())))
+            throw std::invalid_argument("A point-ended loft requires a single contour");
+        std::vector<TopoDS_Shape> parts;
+        for (std::size_t j = 0; j < previous.size(); ++j) {
+            BRepOffsetAPI_ThruSections loft(makeSolid, ruled, kBooleanTolerance);
+            loft.SetMutableInput(false);
+            loft.CheckCompatibility(true);
+            for (std::size_t i = 0; i < sections.size(); ++i) {
+                if (sections[i].empty()) loft.AddVertex(TopoDS::Vertex(sectionWires[i].shape()));
+                else loft.AddWire(sections[i][j].wire);
             }
+            loft.Build();
+            if (!loft.IsDone() || loft.Shape().IsNull() || (makeSolid && !validSolidResult(loft.Shape())))
+                throw std::runtime_error("Failed to loft contour " + std::to_string(j + 1));
+            parts.push_back(loft.Shape());
         }
-
-        if (added < 2) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Insufficient valid section wires for loft");
-        }
-
-        loft.Build();
-        if (!loft.IsDone() || loft.Shape().IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "BRepOffsetAPI_ThruSections failed");
-        }
-
-        return Result<BrepBody>::success(BrepBody(loft.Shape()));
+        return Result<BrepBody>::success(BrepBody(assembleSections(previous, std::move(parts), makeSolid)));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::DegenerateGeometry,
@@ -1253,91 +1402,116 @@ Result<BrepBody> ModelingOps::loftSections(
 // ============================================================================
 
 Result<BrepBody> ModelingOps::makeHoles(const BrepBody& targetBody, const HoleParams& params) {
-    if (targetBody.isNull() || params.centers.empty() || params.diameterMm <= 1e-4) {
+    if (targetBody.isNull() || params.centers.empty() || !(params.diameterMm > 1e-4) ||
+        params.type < HoleType::Simple || params.type > HoleType::TappedMetric ||
+        !std::isfinite(params.diameterMm) || !std::all_of(params.centers.begin(), params.centers.end(), finitePoint) ||
+        (!params.throughAll && (!std::isfinite(params.depthMm) || params.depthMm <= Precision::Confusion() ||
+                                !std::isfinite(params.tipAngleDeg) || params.tipAngleDeg <= 0 || params.tipAngleDeg > 180)) ||
+        !(params.axisDirection.lengthSq() > 1e-16) || !std::isfinite(params.axisDirection.lengthSq())) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid target body or hole parameters");
     }
 
     try {
         const Vec3 axisDir = params.axisDirection.normalized();
-        const double diag = std::max(50.0, targetBody.boundingBox().diagonal());
+        Vec3 exitCorner;
+        if (params.throughAll) {
+            const auto bounds = targetBody.boundingBox();
+            if (!bounds.valid()) return Result<BrepBody>::failure(ErrorCode::InvalidInput, "孔目标包围盒无效");
+            // The support corner gives the farthest axial projection for all
+            // eight corners, even for an oblique bore or a translated part.
+            exitCorner = {axisDir.x < 0 ? bounds.minPt.x : bounds.maxPt.x,
+                          axisDir.y < 0 ? bounds.minPt.y : bounds.maxPt.y,
+                          axisDir.z < 0 ? bounds.minPt.z : bounds.maxPt.z};
+        }
 
         double nominalThreadDia = params.diameterMm;
         double threadPitch = params.threadPitchMm;
         double drillDia = params.diameterMm;
 
         if (params.type == HoleType::TappedMetric) {
-            parseMetricThreadDesignation(
-                params.threadDesignation,
-                params.diameterMm,
-                params.threadPitchMm,
-                nominalThreadDia,
-                threadPitch);
-            // ISO 68-1 / GB/T 196 tap drill minor diameter: D - 1.082532 * P
-            drillDia = std::max(0.4, nominalThreadDia - 1.08253175 * threadPitch);
+            if (!resolveMetricThread(params, nominalThreadDia, threadPitch))
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid metric thread designation or pitch");
+            drillDia = StandardsDb::metricMinorDiameterMm(nominalThreadDia, threadPitch);
+            if (!std::isfinite(drillDia) || drillDia <= 2 * Precision::Confusion())
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Metric thread requires a positive minor diameter");
+            if (params.modelHelicalThread && (!std::isfinite(params.threadDepthMm) || params.threadDepthMm <= 0))
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Thread depth must be positive");
         }
+        if (params.type == HoleType::Counterbore &&
+            (!std::isfinite(params.cboreDiameterMm) || params.cboreDiameterMm <= drillDia + Precision::Confusion() ||
+             !std::isfinite(params.cboreDepthMm) || params.cboreDepthMm <= Precision::Confusion() ||
+             (!params.throughAll && params.cboreDepthMm > params.depthMm)))
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid counterbore diameter or depth");
+        if (params.type == HoleType::Countersink &&
+            (!std::isfinite(params.csinkDiameterMm) || params.csinkDiameterMm <= drillDia + Precision::Confusion() ||
+             !std::isfinite(params.csinkAngleDeg) || params.csinkAngleDeg <= 0 || params.csinkAngleDeg >= 180))
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid countersink diameter or angle");
 
         const double drillR = drillDia * 0.5;
         const double entryPad = std::max(1.0, drillR * 0.25);
-        const double cylDepth = params.throughAll ? (diag * 2.0) : std::max(0.1, params.depthMm);
+        auto boreDepth = [&](const Vec3& center) {
+            return params.throughAll ? (exitCorner - center).dot(axisDir) + entryPad
+                                     : params.depthMm;
+        };
 
         ShapeList holeTools;
         for (const Vec3& center : params.centers) {
+            const double cylDepth = boreDepth(center);
+            if (!std::isfinite(cylDepth) || cylDepth <= 0)
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "孔轴方向未穿过目标体");
             const gp_Ax2 boreAx(toGpPnt(center - axisDir * entryPad), toGpDir(axisDir));
             TopoDS_Shape singleTool = BRepPrimAPI_MakeCylinder(boreAx, drillR, cylDepth + entryPad).Shape();
 
             // Conical twist-drill point tip (e.g. 118 deg) for blind holes
-            if (!params.throughAll && params.tipAngleDeg > 15.0 && params.tipAngleDeg < 179.9) {
+            if (!params.throughAll && params.tipAngleDeg < 180.0) {
                 const double halfTipRad = 0.5 * params.tipAngleDeg * kPi / 180.0;
                 const double tipH = drillR / std::tan(halfTipRad);
-                if (tipH > 1e-4) {
+                if (!std::isfinite(tipH))
+                    return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid drill tip height");
+                if (tipH > Precision::Confusion()) {
                     const gp_Ax2 tipAx(toGpPnt(center + axisDir * cylDepth), toGpDir(axisDir));
                     TopoDS_Shape tipCone = BRepPrimAPI_MakeCone(tipAx, drillR, 0.0, tipH).Shape();
                     BRepAlgoAPI_Fuse fuseTip(singleTool, tipCone);
-                    if (fuseTip.IsDone()) {
-                        singleTool = fuseTip.Shape();
-                    }
+                    if (!fuseTip.IsDone() || fuseTip.Shape().IsNull())
+                        return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to form drill point");
+                    singleTool = fuseTip.Shape();
                 }
             }
 
             // Counterbore
-            if (params.type == HoleType::Counterbore &&
-                params.cboreDiameterMm > drillDia + 1e-4 &&
-                params.cboreDepthMm > 1e-4) {
+            if (params.type == HoleType::Counterbore) {
                 const gp_Ax2 cbAx(toGpPnt(center - axisDir * entryPad), toGpDir(axisDir));
                 TopoDS_Shape cbCyl =
                     BRepPrimAPI_MakeCylinder(cbAx, params.cboreDiameterMm * 0.5, params.cboreDepthMm + entryPad).Shape();
                 BRepAlgoAPI_Fuse fuseCb(singleTool, cbCyl);
-                if (fuseCb.IsDone()) {
-                    singleTool = fuseCb.Shape();
-                }
+                if (!fuseCb.IsDone() || fuseCb.Shape().IsNull())
+                    return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "沉孔刀具构造失败");
+                singleTool = fuseCb.Shape();
             }
 
             // Countersink
-            if (params.type == HoleType::Countersink &&
-                params.csinkDiameterMm > drillDia + 1e-4 &&
-                params.csinkAngleDeg > 10.0 &&
-                params.csinkAngleDeg < 179.0) {
+            if (params.type == HoleType::Countersink) {
                 const double csinkR = params.csinkDiameterMm * 0.5;
                 const double halfCsinkRad = 0.5 * params.csinkAngleDeg * kPi / 180.0;
                 const double csinkH = (csinkR - drillR) / std::tan(halfCsinkRad);
-                if (csinkH > 1e-4) {
-                    const gp_Ax2 csConeAx(toGpPnt(center), toGpDir(axisDir));
-                    TopoDS_Shape csCone = BRepPrimAPI_MakeCone(csConeAx, csinkR, drillR, csinkH).Shape();
-                    const gp_Ax2 csPadAx(toGpPnt(center - axisDir * entryPad), toGpDir(axisDir));
-                    TopoDS_Shape csPad = BRepPrimAPI_MakeCylinder(csPadAx, csinkR, entryPad).Shape();
-
-                    ShapeList args, tools;
-                    args.Append(singleTool);
-                    tools.Append(csCone);
-                    tools.Append(csPad);
-                    BRepAlgoAPI_Fuse fuseCs;
-                    fuseCs.SetArguments(args);
-                    fuseCs.SetTools(tools);
-                    fuseCs.Build();
-                    if (fuseCs.IsDone()) {
-                        singleTool = fuseCs.Shape();
-                    }
-                }
+                if (!std::isfinite(csinkH) || csinkH <= Precision::Confusion() ||
+                    (!params.throughAll && csinkH > cylDepth + Precision::Confusion()))
+                    return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Countersink exceeds available hole depth");
+                const gp_Ax2 csConeAx(toGpPnt(center), toGpDir(axisDir));
+                TopoDS_Shape csCone = BRepPrimAPI_MakeCone(csConeAx, csinkR, drillR, csinkH).Shape();
+                const gp_Ax2 csPadAx(toGpPnt(center - axisDir * entryPad), toGpDir(axisDir));
+                TopoDS_Shape csPad = BRepPrimAPI_MakeCylinder(csPadAx, csinkR, entryPad).Shape();
+                ShapeList args, tools;
+                args.Append(singleTool);
+                tools.Append(csCone);
+                tools.Append(csPad);
+                BRepAlgoAPI_Fuse fuseCs;
+                fuseCs.SetArguments(args);
+                fuseCs.SetTools(tools);
+                fuseCs.Build();
+                if (!fuseCs.IsDone() || fuseCs.Shape().IsNull())
+                    return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to form countersink tool");
+                singleTool = fuseCs.Shape();
             }
 
             holeTools.Append(singleTool);
@@ -1349,28 +1523,26 @@ Result<BrepBody> ModelingOps::makeHoles(const BrepBody& targetBody, const HolePa
         cutOp.SetArguments(cutArgs);
         cutOp.SetTools(holeTools);
         cutOp.SetRunParallel(true);
-        cutOp.SetFuzzyValue(1e-5);
+        cutOp.SetNonDestructive(true);
+        cutOp.SetFuzzyValue(kBooleanTolerance);
         cutOp.Build();
-        if (!cutOp.IsDone()) {
-            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to cut holes from target body");
-        }
-        cutOp.SimplifyResult(true, true, Precision::Angular());
-
-        BrepBody resultBody(cutOp.Shape());
+        const auto cutShape = checkedBoolean(cutOp, targetBody.solidCount() > 0);
+        if (cutShape.IsNull() || (targetBody.solidCount() && !(shapeVolume(cutShape) < shapeVolume(targetBody.shape()))))
+            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Hole tools did not remove valid material");
+        BrepBody resultBody(cutShape);
 
         // Optional authentic 3D helical threads for TappedMetric holes
         if (params.type == HoleType::TappedMetric && params.modelHelicalThread) {
-            const double thLen = std::min(cylDepth, std::max(threadPitch * 1.5, params.threadDepthMm));
             const Vec3 xHint = (std::abs(axisDir.z) < 0.9) ? Vec3{0.0, 0.0, 1.0} : Vec3{1.0, 0.0, 0.0};
             const Vec3 xAxis = (xHint - axisDir * xHint.dot(axisDir)).normalized();
             const Vec3 yAxis = axisDir.cross(xAxis).normalized();
 
             for (const Vec3& center : params.centers) {
+                const double thLen = std::min(boreDepth(center), params.threadDepthMm);
                 CoordinateSystem thCsys{center, xAxis, yAxis, axisDir};
                 auto thRes = cutHelicalThread(resultBody, thCsys, nominalThreadDia, threadPitch, thLen, true);
-                if (thRes.ok()) {
-                    resultBody = std::move(*thRes.value);
-                }
+                if (!thRes.ok()) return thRes;
+                resultBody = std::move(*thRes.value);
             }
         }
 
@@ -1391,15 +1563,17 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
     double pitchMm,
     double lengthMm,
     bool internalThread) {
-    if (targetBody.isNull() || nominalDiaMm <= 0.5 || pitchMm <= 0.05 || lengthMm <= pitchMm * 0.25) {
+    const double minorDiaMm = StandardsDb::metricMinorDiameterMm(nominalDiaMm, pitchMm);
+    if (targetBody.isNull() || !std::isfinite(minorDiaMm) || minorDiaMm <= 2 * Precision::Confusion() ||
+        pitchMm <= Precision::Confusion() || !std::isfinite(lengthMm) || lengthMm <= pitchMm * 0.25 ||
+        !finitePoint(axisCsys.origin) || !validDirection(axisCsys.zAxis) ||
+        !validDirection(axisCsys.zAxis.cross(axisCsys.xAxis))) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid helical thread parameters");
     }
 
     try {
         const double rMajor = nominalDiaMm * 0.5;
-        const double hFund = (std::sqrt(3.0) * 0.5) * pitchMm; // ISO 60 deg fundamental triangle height
-        const double threadDepth = (5.0 / 8.0) * hFund;
-        const double rMinor = std::max(0.1, rMajor - threadDepth);
+        const double rMinor = minorDiaMm * 0.5;
 
         // Start 0.5 pitch before origin so thread lead-in cuts cleanly across entry plane
         const Vec3 zDir = axisCsys.zAxis.normalized();
@@ -1408,6 +1582,8 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
         const Vec3 startOrigin = axisCsys.origin - zDir * (0.5 * pitchMm);
         const double totalLen = lengthMm + 0.5 * pitchMm;
         const double turns = totalLen / pitchMm;
+        if (!std::isfinite(turns) || std::ceil(turns / 4.0) > std::numeric_limits<int>::max())
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Thread turn count is out of range");
 
         const CoordinateSystem helixFrame{startOrigin, xDir, yDir, zDir};
         const double spineR = internalThread ? rMinor : rMajor;
@@ -1426,30 +1602,27 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
             const double v1 = ((s + 1) * turnsPerSeg) * pitchMm;
 
             GC_MakeSegment2d seg2d(gp_Pnt2d(u0, v0), gp_Pnt2d(u1, v1));
-            if (!seg2d.IsDone()) {
-                continue;
-            }
+            if (!seg2d.IsDone())
+                return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Invalid helix segment");
             BRepBuilderAPI_MakeEdge edgeMaker(seg2d.Value(), cylSurf);
-            if (edgeMaker.IsDone()) {
-                const TopoDS_Edge& e = edgeMaker.Edge();
-                BRepLib::BuildCurve3d(e, 1e-5, GeomAbs_C1, 14, 0);
-                helixWireBuilder.Add(e);
-            }
+            if (!edgeMaker.IsDone() || !BRepLib::BuildCurve3d(edgeMaker.Edge(), 1e-6, GeomAbs_C1, 14, 0))
+                return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to construct helix edge");
+            helixWireBuilder.Add(edgeMaker.Edge());
+            if (!helixWireBuilder.IsDone())
+                return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Disconnected helix segments");
         }
 
-        if (!helixWireBuilder.IsDone()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to construct helical spine wire");
-        }
         const TopoDS_Wire helixWire = helixWireBuilder.Wire();
 
         // Build ISO 60 deg trapezoidal/triangular cutter section in (xDir, zDir) meridian plane at U = 0, V = 0
-        // Axial width strictly < pitchMm (0.84 * pitchMm) prevents adjacent coil self-intersection!
-        const double halfBaseZ = 0.42 * pitchMm;
-        const double halfCrestZ = 0.06 * pitchMm;
+        // Extend the flanks past the bore without changing their 60-degree angle.
+        const double clearance = internalThread ? std::min(0.08 * pitchMm, 0.5 * rMinor) : 0.08 * pitchMm;
+        const double halfCrestZ = pitchMm / 16.0;
+        const double halfBaseZ = halfCrestZ + (rMajor - rMinor + clearance) / std::sqrt(3.0);
 
         std::vector<gp_Pnt> profPts;
         if (internalThread) {
-            const double rInnerClear = std::max(0.05, rMinor - 0.08 * pitchMm);
+            const double rInnerClear = rMinor - clearance;
             const double rOuterCrest = rMajor;
             profPts = {
                 toGpPnt(helixFrame.origin + xDir * rInnerClear - zDir * halfBaseZ),
@@ -1458,7 +1631,7 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
                 toGpPnt(helixFrame.origin + xDir * rInnerClear + zDir * halfBaseZ),
             };
         } else {
-            const double rOuterClear = rMajor + 0.08 * pitchMm;
+            const double rOuterClear = rMajor + clearance;
             const double rInnerRoot = rMinor;
             profPts = {
                 toGpPnt(helixFrame.origin + xDir * rOuterClear - zDir * halfBaseZ),
@@ -1483,7 +1656,8 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
         if (!pipeShell.IsDone()) {
             return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to sweep helical thread coil");
         }
-        pipeShell.MakeSolid();
+        if (!pipeShell.MakeSolid() || !validSolidResult(pipeShell.Shape()))
+            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Invalid helical thread cutter");
 
         ShapeList args, tools;
         args.Append(targetBody.shape());
@@ -1493,13 +1667,13 @@ Result<BrepBody> ModelingOps::cutHelicalThread(
         cutOp.SetArguments(args);
         cutOp.SetTools(tools);
         cutOp.SetRunParallel(true);
-        cutOp.SetFuzzyValue(1e-5);
+        cutOp.SetNonDestructive(true);
+        cutOp.SetFuzzyValue(kBooleanTolerance);
         cutOp.Build();
-        if (!cutOp.IsDone()) {
-            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to cut helical thread into body");
-        }
-
-        return Result<BrepBody>::success(BrepBody(cutOp.Shape()));
+        const auto cutShape = checkedBoolean(cutOp, true, false);
+        if (cutShape.IsNull() || !(shapeVolume(cutShape) < shapeVolume(targetBody.shape())))
+            return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Helical cut did not remove valid material");
+        return Result<BrepBody>::success(BrepBody(cutShape));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::BooleanFailed,
@@ -1516,29 +1690,18 @@ Result<BrepBody> ModelingOps::edgeBlend(const BrepBody& targetBody, const std::v
 
     try {
         BRepFilletAPI_MakeFillet mkFillet(targetBody.shape());
-        int added = 0;
         const int nEdges = targetBody.edgeCount();
-
         for (const EdgeBlendItem& item : items) {
-            if (item.edgeIndex < 1 || item.edgeIndex > nEdges) {
-                continue;
-            }
-            const double r1 = std::max(1e-4, item.radiusStartMm);
-            const double r2 = std::max(1e-4, item.radiusEndMm);
+            const double r1 = item.radiusStartMm, r2 = item.radiusEndMm;
+            if (item.edgeIndex < 1 || item.edgeIndex > nEdges || !std::isfinite(r1) || !std::isfinite(r2) ||
+                r1 <= Precision::Confusion() || r2 <= Precision::Confusion())
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid blend edge or radius");
             const TopoDS_Edge& e = targetBody.edgeAt(item.edgeIndex);
-            if (e.IsNull()) {
-                continue;
-            }
             if (std::abs(r1 - r2) <= 1e-6) {
                 mkFillet.Add(r1, e);
             } else {
                 mkFillet.Add(r1, r2, e);
             }
-            ++added;
-        }
-
-        if (added == 0) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "No valid edge indices for EdgeBlend");
         }
 
         mkFillet.Build();
@@ -1566,49 +1729,31 @@ Result<BrepBody> ModelingOps::chamferEdges(const BrepBody& targetBody, const Cha
 
         BRepFilletAPI_MakeChamfer mkChamfer(targetBody.shape());
         const int nEdges = targetBody.edgeCount();
-        const double d1 = std::max(1e-4, params.distance1Mm);
-        const double d2 = std::max(1e-4, params.distance2Mm);
-        const double angRad = std::clamp(params.angleDeg, 1.0, 89.0) * kPi / 180.0;
+        const double d1 = params.distance1Mm, d2 = params.distance2Mm;
+        if (!std::isfinite(d1) || d1 <= Precision::Confusion() ||
+            (params.mode == ChamferMode::TwoDistances && (!std::isfinite(d2) || d2 <= Precision::Confusion())) ||
+            (params.mode == ChamferMode::OffsetAndAngle && !(params.angleDeg > 0 && params.angleDeg < 90)))
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid chamfer distances or angle");
+        const double angRad = params.angleDeg * kPi / 180.0;
 
-        int added = 0;
         for (const int idx : params.edgeIndices) {
-            if (idx < 1 || idx > nEdges) {
-                continue;
-            }
+            if (idx < 1 || idx > nEdges)
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid chamfer edge index");
             const TopoDS_Edge& e = targetBody.edgeAt(idx);
-            if (e.IsNull()) {
-                continue;
-            }
 
             TopoDS_Face refFace;
             if (edgeToFaces.Contains(e) && !edgeToFaces.FindFromKey(e).IsEmpty()) {
                 refFace = TopoDS::Face(edgeToFaces.FindFromKey(e).First());
             }
 
+            if (params.mode != ChamferMode::Symmetric && refFace.IsNull())
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Chamfer edge has no reference face");
             switch (params.mode) {
-                case ChamferMode::Symmetric:
-                    mkChamfer.Add(d1, e);
-                    break;
-                case ChamferMode::TwoDistances:
-                    if (!refFace.IsNull()) {
-                        mkChamfer.Add(d1, d2, e, refFace);
-                    } else {
-                        mkChamfer.Add(d1, e);
-                    }
-                    break;
-                case ChamferMode::OffsetAndAngle:
-                    if (!refFace.IsNull()) {
-                        mkChamfer.AddDA(d1, angRad, e, refFace);
-                    } else {
-                        mkChamfer.Add(d1, e);
-                    }
-                    break;
+                case ChamferMode::Symmetric: mkChamfer.Add(d1, e); break;
+                case ChamferMode::TwoDistances: mkChamfer.Add(d1, d2, e, refFace); break;
+                case ChamferMode::OffsetAndAngle: mkChamfer.AddDA(d1, angRad, e, refFace); break;
+                default: return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid chamfer mode");
             }
-            ++added;
-        }
-
-        if (added == 0) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "No valid edge indices for Chamfer");
         }
 
         mkChamfer.Build();
@@ -1626,7 +1771,8 @@ Result<BrepBody> ModelingOps::chamferEdges(const BrepBody& targetBody, const Cha
 }
 
 Result<BrepBody> ModelingOps::shellSolid(const BrepBody& targetBody, const ShellParams& params) {
-    if (targetBody.isNull() || std::abs(params.defaultThicknessMm) <= 1e-4) {
+    if (targetBody.isNull() || !std::isfinite(params.defaultThicknessMm) ||
+        std::abs(params.defaultThicknessMm) <= 1e-4) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Shell requires valid solid and non-zero thickness");
     }
 
@@ -1636,10 +1782,16 @@ Result<BrepBody> ModelingOps::shellSolid(const BrepBody& targetBody, const Shell
         const int nFaces = targetBody.faceCount();
 
         ShapeList closingFaces;
-        for (const int fIdx : params.openFaceIndices) {
-            if (fIdx >= 1 && fIdx <= nFaces) {
-                closingFaces.Append(targetBody.faceAt(fIdx));
-            }
+        std::set<int> openings;
+        for (const int index : params.openFaceIndices) {
+            if (index < 1 || index > nFaces)
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid shell opening face");
+            if (openings.insert(index).second) closingFaces.Append(targetBody.faceAt(index));
+        }
+        for (const auto& [index, thickness] : params.customFaceThicknesses) {
+            if (index < 1 || index > nFaces || openings.contains(index) ||
+                !std::isfinite(thickness) || std::abs(thickness) <= Precision::Confusion())
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid shell thickness or face");
         }
 
         // Closed hollow cavity (no pierced faces)
@@ -1693,9 +1845,7 @@ Result<BrepBody> ModelingOps::shellSolid(const BrepBody& targetBody, const Shell
                         mkThick.AddFace(TopoDS::Face(it.Value()));
                     }
                     for (const auto& [fIdx, customT] : params.customFaceThicknesses) {
-                        if (fIdx >= 1 && fIdx <= nFaces) {
-                            mkThick.SetOffsetOnFace(targetBody.faceAt(fIdx), -customT);
-                        }
+                        mkThick.SetOffsetOnFace(targetBody.faceAt(fIdx), -customT);
                     }
                     mkThick.MakeThickSolid();
                     if (mkThick.IsDone() && !mkThick.Shape().IsNull()) {
@@ -1742,40 +1892,58 @@ Result<BrepBody> ModelingOps::draftFaces(const BrepBody& targetBody, const Draft
     if (targetBody.isNull() || params.faceIndices.empty()) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Draft requires valid body and face indices");
     }
-    if (std::abs(params.angleDeg) <= 1e-6) {
-        return Result<BrepBody>::success(targetBody);
+    using R = Result<BrepBody>;
+    if (!validDirection(params.pullDirection) || !validDirection(params.neutralPlane.zAxis) ||
+        !finitePoint(params.neutralPlane.origin) || !std::isfinite(params.angleDeg) || std::abs(params.angleDeg) >= 90)
+        return R::failure(ErrorCode::InvalidInput, "Invalid draft plane, direction or angle");
+    for (int index : params.faceIndices) {
+        if (index < 1 || index > targetBody.faceCount())
+            return R::failure(ErrorCode::InvalidInput, "Draft face index out of range: " + std::to_string(index));
     }
+    if (std::abs(params.angleDeg) <= 1e-6) return R::success(targetBody);
 
     try {
         BRepOffsetAPI_DraftAngle draftAlgo(targetBody.shape());
         const gp_Dir pullDir = toGpDir(params.pullDirection);
-        const gp_Pln neutralPln(toGpAx3(params.neutralPlane));
+        const gp_Pln neutralPln(toGpPnt(params.neutralPlane.origin), toGpDir(params.neutralPlane.zAxis));
         const double angRad = params.angleDeg * kPi / 180.0;
-        const int nFaces = targetBody.faceCount();
-
-        int added = 0;
-        for (const int fIdx : params.faceIndices) {
-            if (fIdx < 1 || fIdx > nFaces) {
-                continue;
+        ShapeIndexedMap applied;
+        for (int index : params.faceIndices) {
+            const auto& face = targetBody.faceAt(index);
+            if (applied.Contains(face)) continue; // Already included by tangent propagation.
+            const std::string label = "Draft face " + std::to_string(index);
+            const BRepAdaptor_Surface surface(face);
+            if (surface.GetType() != GeomAbs_Plane && surface.GetType() != GeomAbs_Cylinder &&
+                surface.GetType() != GeomAbs_Cone)
+                return R::failure(ErrorCode::InvalidInput, label + " has an unsupported surface");
+            if (surface.GetType() == GeomAbs_Plane &&
+                surface.Plane().Axis().Direction().IsParallel(neutralPln.Axis().Direction(), Precision::Angular()))
+                return R::failure(ErrorCode::InvalidInput, label + " is parallel to the neutral plane");
+            try {
+                draftAlgo.Add(face, pullDir, angRad, neutralPln);
+                if (!draftAlgo.AddDone())
+                    return R::failure(ErrorCode::InvalidInput, label + " rejected by the draft builder");
+                for (const auto& modified : draftAlgo.ModifiedFaces()) applied.Add(modified);
+                if (!applied.Contains(face))
+                    return R::failure(ErrorCode::InvalidInput, label + " was not included in the draft");
+            } catch (const Standard_Failure& e) {
+                return R::failure(ErrorCode::DegenerateGeometry,
+                                  label + ": " + (e.GetMessageString() ? e.GetMessageString() : "draft failed"));
             }
-            const TopoDS_Face& f = targetBody.faceAt(fIdx);
-            draftAlgo.Add(f, pullDir, angRad, neutralPln);
-            if (!draftAlgo.AddDone()) {
-                draftAlgo.Remove(f);
-                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Draft face rejected by BRepOffsetAPI_DraftAngle");
-            }
-            ++added;
         }
-
-        if (added == 0) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "No valid faces selected for Draft");
-        }
-
         draftAlgo.Build();
         if (!draftAlgo.IsDone() || draftAlgo.Shape().IsNull()) {
-            return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Draft operation failed to build");
+            const auto& problem = draftAlgo.ProblematicShape();
+            for (int index : params.faceIndices)
+                if (targetBody.faceAt(index).IsSame(problem))
+                    return R::failure(ErrorCode::DegenerateGeometry, "Failed to draft face " + std::to_string(index));
+            return R::failure(ErrorCode::DegenerateGeometry, "Could not rebuild all requested draft faces");
         }
-        return Result<BrepBody>::success(BrepBody(draftAlgo.Shape()));
+        BrepBody result(draftAlgo.Shape());
+        if (result.solidCount() != targetBody.solidCount() ||
+            (targetBody.solidCount() ? !validSolidResult(result.shape()) : !BRepCheck_Analyzer(result.shape()).IsValid()))
+            return R::failure(ErrorCode::DegenerateGeometry, "Draft collapsed or invalidated the input geometry");
+        return R::success(std::move(result));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::DegenerateGeometry,
@@ -1791,7 +1959,8 @@ Result<BrepBody> ModelingOps::makeRib(
     const std::vector<Vec2>& openSpinePointsUV,
     double thicknessMm,
     double depthMm) {
-    if (targetBody.isNull() || openSpinePointsUV.size() < 2 || thicknessMm <= 1e-4 || depthMm <= 1e-4) {
+    if (targetBody.isNull() || openSpinePointsUV.size() < 2 || !std::isfinite(thicknessMm + depthMm) ||
+        thicknessMm <= 1e-4 || depthMm <= 1e-4) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid Rib spine, thickness, or depth");
     }
 
@@ -1799,6 +1968,8 @@ Result<BrepBody> ModelingOps::makeRib(
         std::vector<Vec2> spine;
         spine.reserve(openSpinePointsUV.size());
         for (const Vec2& p : openSpinePointsUV) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y))
+                return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Nonfinite rib spine point");
             if (spine.empty() || (p - spine.back()).length() > 1e-6) {
                 spine.push_back(p);
             }
@@ -1916,31 +2087,36 @@ Result<BrepBody> ModelingOps::booleanOp(
         args.Append(targetBody.shape());
         tools.Append(toolBody.shape());
 
-        auto runBoolean = [&](BRepAlgoAPI_BooleanOperation& op, double fuzzyTol) -> Result<BrepBody> {
-            op.SetArguments(args);
-            op.SetTools(tools);
-            op.SetRunParallel(true);
-            op.SetNonDestructive(true);
-            op.SetFuzzyValue(fuzzyTol);
-            op.Build();
-            if (!op.IsDone() || op.Shape().IsNull()) {
-                return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "OCCT Boolean operation failed");
-            }
-            try {
-                op.SimplifyResult(true, true, Precision::Angular());
-            } catch (const Standard_Failure&) {
-            }
-            return Result<BrepBody>::success(BrepBody(op.Shape()));
-        };
-
+        const bool requireSolid = targetBody.solidCount() > 0 && toolBody.solidCount() > 0;
         auto execWithFuzzyFallback = [&](auto makeOp) -> Result<BrepBody> {
-            {
-                auto op = makeOp();
-                auto r = runBoolean(op, 1e-5);
-                if (r.ok()) return r;
+            for (const double tolerance : {kBooleanTolerance, kMaxBooleanTolerance}) {
+                try {
+                    auto op = makeOp();
+                    op.SetArguments(args);
+                    op.SetTools(tools);
+                    op.SetRunParallel(true);
+                    op.SetNonDestructive(true);
+                    op.SetFuzzyValue(tolerance);
+                    op.Build();
+                    // Feature replay uses the empty difference to distinguish
+                    // material addition from removal. Preserve true empty sets
+                    // on the first pass, never accept one on a fuzzy retry.
+                    if (tolerance == kBooleanTolerance && mode != BooleanMode::Unite &&
+                        op.IsDone() && !op.HasErrors() && !op.Shape().IsNull() &&
+                        op.Shape().ShapeType() == TopAbs_COMPOUND && op.Shape().NbChildren() == 0)
+                        return Result<BrepBody>::success(BrepBody(op.Shape()));
+                    auto result = checkedBoolean(op, requireSolid);
+                    if (!result.IsNull()) return Result<BrepBody>::success(BrepBody(result));
+                    // A genuine empty intersection or complete subtraction must
+                    // not become material simply by changing the tolerance.
+                    if (requireSolid && op.IsDone() && !op.Shape().IsNull() &&
+                        !TopExp_Explorer(op.Shape(), TopAbs_SOLID).More()) break;
+                } catch (const Standard_Failure&) {
+                    if (tolerance == kMaxBooleanTolerance) throw;
+                }
             }
-            auto opRetry = makeOp();
-            return runBoolean(opRetry, 1e-3);
+            return Result<BrepBody>::failure(ErrorCode::BooleanFailed,
+                "Boolean produced an empty or invalid result within the 0.00005 mm tolerance limit");
         };
 
         switch (mode) {
@@ -1998,7 +2174,7 @@ Result<std::vector<BrepBody>> ModelingOps::splitBodyByPlane(
         splitter.SetTools(tools);
         splitter.SetRunParallel(true);
         splitter.SetNonDestructive(true);
-        splitter.SetFuzzyValue(1e-5);
+        splitter.SetFuzzyValue(kBooleanTolerance);
         splitter.Build();
         std::vector<BrepBody> pieces;
         if (splitter.IsDone() && !splitter.Shape().IsNull()) {
@@ -2074,12 +2250,17 @@ Result<std::vector<BrepBody>> ModelingOps::splitBodyByPlane(
 std::vector<RigidTransform> ModelingOps::computePatternTransforms(const PatternParams& params) {
     std::vector<RigidTransform> transforms;
     if (params.type == PatternParams::Type::Linear) {
+        if (!std::isfinite(params.pitch1Mm) || !std::isfinite(params.pitch2Mm) ||
+            (params.count1 > 1 && !validDirection(params.dir1)) ||
+            (params.count2 > 1 && !validDirection(params.dir2))) return {};
         const Vec3 step1 = params.dir1.normalized() * params.pitch1Mm;
         const Vec3 step2 = params.dir2.normalized() * params.pitch2Mm;
         for (int i = 0; i < std::max(1, params.count1); ++i)
             for (int j = 0; j < std::max(1, params.count2); ++j)
                 transforms.push_back(RigidTransform::translation(step1 * i + step2 * j));
     } else if (params.type == PatternParams::Type::Circular) {
+        if (!validDirection(params.axisDir) || !finitePoint(params.axisOrigin) || !std::isfinite(params.spanAngleDeg))
+            return {};
         const int count = std::max(1, params.circularCount);
         const bool full = std::abs(std::abs(params.spanAngleDeg) - 360.0) < 1e-4;
         const double step = params.spanAngleDeg * kPi / (180.0 * (full ? count : std::max(1, count - 1)));
@@ -2223,15 +2404,12 @@ Result<BrepBody> ModelingOps::patternBody(
             fuseOp.SetTools(tools);
             fuseOp.SetRunParallel(true);
             fuseOp.SetNonDestructive(true);
-            fuseOp.SetFuzzyValue(1e-5);
+            fuseOp.SetFuzzyValue(kBooleanTolerance);
             fuseOp.Build();
-            if (fuseOp.IsDone() && !fuseOp.Shape().IsNull()) {
-                try {
-                    fuseOp.SimplifyResult(true, true, Precision::Angular());
-                } catch (const Standard_Failure&) {
-                }
-                return Result<BrepBody>::success(BrepBody(fuseOp.Shape()));
-            }
+            const auto result = checkedBoolean(fuseOp, seedBody.solidCount() > 0);
+            if (result.IsNull())
+                return Result<BrepBody>::failure(ErrorCode::BooleanFailed, "Failed to unite pattern instances");
+            return Result<BrepBody>::success(BrepBody(result));
         }
 
         TopoDS_Compound compound;
@@ -2284,7 +2462,7 @@ Result<BrepBody> ModelingOps::scaleBodyUniform(
     const BrepBody& sourceBody,
     const Vec3& center,
     double scaleFactor) {
-    if (sourceBody.isNull() || scaleFactor <= 1e-6) {
+    if (sourceBody.isNull() || !finitePoint(center) || !std::isfinite(scaleFactor) || scaleFactor <= 1e-6) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Scale requires non-null body and positive scaleFactor");
     }
 
@@ -2393,11 +2571,18 @@ Result<BrepBody> ModelingOps::make3DTextOrEmboss(const TextEmbossParams& p, cons
     return runGeometry([&] {
         if (!qobject_cast<QGuiApplication*>(QCoreApplication::instance()))
             throw std::invalid_argument("Text outlines require a Qt GUI application");
-        if (p.text.empty() || !(p.fontHeightMm > 0 && p.thicknessOrDepthMm > 0))
+        if (p.text.empty() || !std::isfinite(p.fontHeightMm) || !std::isfinite(p.thicknessOrDepthMm) ||
+            (p.wrapOnCylinder && !std::isfinite(p.cylinderRadiusMm)) ||
+            !(p.fontHeightMm > 0 && p.thicknessOrDepthMm > 0))
             throw std::invalid_argument("Text, height and depth are required");
         if (p.booleanMode != BooleanMode::None && (!target || !target->solidCount()))
             throw std::invalid_argument("Emboss or engrave requires a solid target");
-        QFont font(QString::fromUtf8(p.fontFamily.c_str()));
+        auto family = QString::fromUtf8(p.fontFamily.c_str());
+#ifdef __APPLE__
+        if (family == QStringLiteral("Microsoft YaHei UI")) family = QStringLiteral("PingFang SC");
+        else if (family == QStringLiteral("Segoe UI")) family = QStringLiteral("Helvetica Neue");
+#endif
+        QFont font(family);
         font.setPixelSize(256);
         font.setBold(p.bold);
         font.setItalic(p.italic);
@@ -2457,7 +2642,8 @@ Result<BrepBody> ModelingOps::makeShaftGroove(const BrepBody& target, const Shaf
         const double surface = p.outerShaftDiaMm / 2, bottom = p.grooveBottomDiaMm / 2;
         const double sign = p.externalGroove ? -1.0 : 1.0;
         const double depth = (bottom - surface) * sign, half = p.grooveWidthMm / 2;
-        if (target.solidCount() == 0 || std::min({surface, bottom, half, depth}) <= Precision::Confusion())
+        if (target.solidCount() == 0 || !std::isfinite(surface + bottom + half) ||
+            std::min({surface, bottom, half, depth}) <= Precision::Confusion())
             throw std::invalid_argument("Invalid groove diameters, width or host solid");
         const auto& cs = p.cylinderAxisFrame;
         auto pt = [&](double r, double z) { return toGpPnt(cs.origin + cs.xAxis * r + cs.zAxis * z); };
@@ -2487,7 +2673,7 @@ Result<BrepBody> ModelingOps::makeShaftGroove(const BrepBody& target, const Shaf
 Result<BrepBody> ModelingOps::makeMachinedSlot(const BrepBody& target, const MachinedSlotParams& p) {
     return runGeometry([&] {
         const double l = p.lengthMm / 2, w = p.widthMm / 2, d = p.totalDepthMm;
-        if (!target.solidCount() || std::min({l, w, d}) <= Precision::Confusion())
+        if (!target.solidCount() || !std::isfinite(l + w + d) || std::min({l, w, d}) <= Precision::Confusion())
             throw std::invalid_argument("Slot requires a solid and positive dimensions");
         const auto& cs = p.placementFrame;
         auto pt = [&](double x, double y, double z) { return toGpPnt(cs.toWorld3({x, y, z})); };
@@ -2510,14 +2696,14 @@ Result<BrepBody> ModelingOps::makeMachinedSlot(const BrepBody& target, const Mac
                 case MachinedSlotKind::RectangularStraight: break;
                 case MachinedSlotKind::TSlot: {
                     base = p.bottomWidthMm / 2;
-                    if (base <= w || p.headHeightMm <= 0 || p.headHeightMm >= d)
+                    if (!std::isfinite(base + p.headHeightMm) || base <= w || p.headHeightMm <= 0 || p.headHeightMm >= d)
                         throw std::invalid_argument("Invalid T-slot head dimensions");
                     yz.emplace_back(w, p.headHeightMm - d);
                     yz.emplace_back(base, p.headHeightMm - d);
                     break;
                 }
                 case MachinedSlotKind::DovetailSlot: {
-                    if (p.dovetailAngleDeg <= 0 || p.dovetailAngleDeg >= 90)
+                    if (!std::isfinite(p.dovetailAngleDeg + p.bottomWidthMm) || p.dovetailAngleDeg <= 0 || p.dovetailAngleDeg >= 90)
                         throw std::invalid_argument("Dovetail flank angle must be between 0 and 90 degrees");
                     // A dimensioned base takes precedence. An unspecified base is derived from the flank angle.
                     base = p.bottomWidthMm > 0 ? p.bottomWidthMm / 2 : w + d / std::tan(p.dovetailAngleDeg * kPi / 180);
@@ -2646,7 +2832,7 @@ Result<BrepBody> ModelingOps::divideFaces(const BrepBody& target, const BrepBody
 Result<BrepBody> ModelingOps::faceBlend(const BrepBody& target, const std::vector<int>& a,
                                         const std::vector<int>& b, double radius) {
     return runGeometry([&] {
-        if (radius <= 0 || a.empty() || b.empty()) throw std::invalid_argument("Blend requires two face sets and positive radius");
+        if (!std::isfinite(radius) || radius <= 0 || a.empty() || b.empty()) throw std::invalid_argument("Blend requires two face sets and positive radius");
         std::set<int> edgesA, common;
         for (int face : a) {
             if (face < 1 || face > target.faceCount()) throw std::invalid_argument("Invalid first blend face");
@@ -2676,7 +2862,7 @@ Result<BrepBody> ModelingOps::faceBlend(const BrepBody& target, const std::vecto
 
 Result<BrepBody> ModelingOps::scaleBodyAnisotropic(const BrepBody& source, const Vec3& center, const Vec3& scale) {
     return runGeometry([&] {
-        if (source.isNull() || !(scale.x > 0 && scale.y > 0 && scale.z > 0))
+        if (source.isNull() || !finitePoint(center) || !finitePoint(scale) || !(scale.x > 0 && scale.y > 0 && scale.z > 0))
             throw std::invalid_argument("Scale factors must be positive");
         gp_GTrsf transform(gp_Mat(scale.x, 0, 0, 0, scale.y, 0, 0, 0, scale.z),
             gp_XYZ(center.x * (1 - scale.x), center.y * (1 - scale.y), center.z * (1 - scale.z)));

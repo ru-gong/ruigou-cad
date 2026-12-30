@@ -6,6 +6,7 @@
 #include "ugnx/assembly/assembly_doc.h"
 
 #include <BOPAlgo_ArgumentAnalyzer.hxx>
+#include <BOPTools_AlgoTools3D.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepAlgo_FaceRestrictor.hxx>
@@ -36,18 +37,24 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <DESTEP_Parameters.hxx>
+#include <ElSLib.hxx>
 #include <GProp_GProps.hxx>
+#include <GProp_PGProps.hxx>
 #include <Extrema_ExtPC.hxx>
 #include <Extrema_GenLocateExtPS.hxx>
 #include <GProp_PrincipalProps.hxx>
 #include <Geom2d_Curve.hxx>
 #include <GeomLib_IsPlanarSurface.hxx>
 #include <IFSelect_ReturnStatus.hxx>
+#include <IGESCAFControl_Reader.hxx>
+#include <IGESCAFControl_Writer.hxx>
 #include <IGESControl_Controller.hxx>
 #include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
+#include <IGESData_IGESEntity.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
-#include <Interface_Static.hxx>
+#include <IntTools_Context.hxx>
+#include <Interface_CheckIterator.hxx>
 #include <NCollection_CellFilter.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 #include <NCollection_IndexedMap.hxx>
@@ -68,7 +75,6 @@
 #include <STEPControl_StepModelType.hxx>
 #include <STEPControl_Writer.hxx>
 #include <ShapeAnalysis_FreeBounds.hxx>
-#include <ShapeAnalysis_Surface.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <Standard_Failure.hxx>
 #include <StlAPI_Writer.hxx>
@@ -83,6 +89,7 @@
 #include <TopAbs_ShapeEnum.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Datum3D.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
@@ -95,12 +102,16 @@
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <TransferBRep.hxx>
+#include <TransferBRep_ShapeMapper.hxx>
+#include <Transfer_FinderProcess.hxx>
 #include <UnitsMethods_LengthUnit.hxx>
 #include <XCAFApp_Application.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_ColorType.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
+#include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Mat.hxx>
@@ -113,6 +124,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -129,8 +143,15 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace ugnx {
 
@@ -171,32 +192,108 @@ bool ensureParentDirectory(const std::string& filePath, std::string* errorOut) {
     }
 }
 
-ScalarFieldStats finalizeScalarStats(RenderMesh& mesh, const std::string& unitLabel) {
-    mesh.bumpRevision();
+// No surface-based OCCT algorithm is safe on a compound containing even
+// one polygon-only face. Also catch malformed faces with neither representation.
+bool hasMissingSurface(const BrepBody& body) {
+    if (body.isTriangulationOnlyMesh()) return true;
+    TopLoc_Location loc;
+    for (int f = 1, n = body.faceCount(); f <= n; ++f) {
+        if (BRep_Tool::Surface(body.faceAt(f), loc).IsNull()) return true;
+    }
+    return false;
+}
+
+ExamineGeometryReport examineTriangulation(const BrepBody& body, double* signedVolume = nullptr);
+
+Vec3 meshPoint(const MeshVertex& vertex) { return {vertex.px, vertex.py, vertex.pz}; }
+
+void prepareScalarField(const BrepBody& body, RenderMesh& mesh) {
+    if (mesh.vertices.empty() && !body.isNull()) mesh = Tessellator::tessellate(body);
+    mesh.scalarValidMask.assign(mesh.vertices.size(), 0);
+    for (auto& vertex : mesh.vertices) vertex.scalarField = -1.0f;
+}
+
+void storeScalar(RenderMesh& mesh, std::size_t index, double value) {
+    if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) return;
+    mesh.vertices[index].scalarField = static_cast<float>(value);
+    mesh.scalarValidMask[index] = 1;
+}
+
+ScalarFieldStats finalizeScalarStats(RenderMesh& mesh, const std::string& unitLabel,
+                                    std::optional<double> threshold = std::nullopt) {
+    mesh.bumpScalarRevision();
     ScalarFieldStats stats;
     stats.unitLabel = unitLabel;
-    if (mesh.vertices.empty()) {
-        return stats;
+    std::vector<double> areas(mesh.vertices.size(), 0.0);
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        const auto a = mesh.indices[i], b = mesh.indices[i+1], c = mesh.indices[i+2];
+        if (a >= areas.size() || b >= areas.size() || c >= areas.size()) continue;
+        const Vec3 p = meshPoint(mesh.vertices[a]);
+        const double share = (meshPoint(mesh.vertices[b]) - p).cross(meshPoint(mesh.vertices[c]) - p).length() / 6.0;
+        if (!std::isfinite(share)) continue;
+        areas[a] += share;
+        areas[b] += share;
+        areas[c] += share;
     }
 
-    double minVal = std::numeric_limits<double>::max();
-    double maxVal = std::numeric_limits<double>::lowest();
-    double sumVal = 0.0;
-    std::size_t validCount = 0;
-
-    for (const MeshVertex& v : mesh.vertices) {
-        const double val = static_cast<double>(v.scalarField);
-        if (!std::isfinite(val)) continue;
-        minVal = std::min(minVal, val);
-        maxVal = std::max(maxVal, val);
-        sumVal += val;
-        ++validCount;
+    std::vector<std::pair<double, double>> samples;
+    samples.reserve(areas.size());
+    double sum = 0.0, m2 = 0.0, sumSquares = 0.0;
+    for (std::size_t i = 0; i < areas.size(); ++i) {
+        const auto& v = mesh.vertices[i];
+        const double value = v.scalarField, area = areas[i];
+        if (!std::isfinite(value) || (!mesh.scalarValidMask.empty() &&
+            (i >= mesh.scalarValidMask.size() || !mesh.scalarValidMask[i]))) {
+            ++stats.unknownSampleCount;
+            stats.unknownAreaMm2 += area;
+            continue;
+        }
+        if (!stats.validSampleCount || value < stats.minValue) {
+            stats.minValue = value;
+            stats.minSamplePoint = meshPoint(v);
+        }
+        if (!stats.validSampleCount || value > stats.maxValue) {
+            stats.maxValue = value;
+            stats.maxSamplePoint = meshPoint(v);
+        }
+        ++stats.validSampleCount;
+        sum += value;
+        samples.emplace_back(value, area);
+        if (area <= 0.0) continue;
+        stats.validAreaMm2 += area;
+        const double delta = value - stats.areaWeightedMean;
+        stats.areaWeightedMean += delta * (area / stats.validAreaMm2);
+        m2 += area * delta * (value - stats.areaWeightedMean);
+        sumSquares += area * value * value;
+        if (threshold) {
+            // Compare at field precision so a nominal 0.10 mm is in tolerance.
+            if (value > static_cast<float>(*threshold)) stats.aboveThresholdAreaMm2 += area;
+            else stats.belowThresholdAreaMm2 += area;
+        }
     }
-
-    if (validCount > 0) {
-        stats.minValue = minVal;
-        stats.maxValue = maxVal;
-        stats.meanValue = sumVal / static_cast<double>(validCount);
+    stats.totalAreaMm2 = stats.validAreaMm2 + stats.unknownAreaMm2;
+    if (samples.empty()) return stats;
+    if (stats.validAreaMm2 > 0.0) {
+        stats.coverageRatio = stats.validAreaMm2 / stats.totalAreaMm2;
+        stats.meanValue = stats.areaWeightedMean;
+        stats.areaWeightedStdDev = std::sqrt(std::max(0.0, m2 / stats.validAreaMm2));
+        stats.rmsValue = std::sqrt(sumSquares / stats.validAreaMm2);
+    } else {
+        // Point-only samples have no represented area.
+        stats.meanValue = sum / stats.validSampleCount;
+        for (const auto& sample : samples) sumSquares += sample.first * sample.first;
+        stats.rmsValue = std::sqrt(sumSquares / stats.validSampleCount);
+    }
+    std::sort(samples.begin(), samples.end());
+    const bool weighted = stats.validAreaMm2 > 0.0;
+    const double target = 0.95 * (weighted ? stats.validAreaMm2 : stats.validSampleCount);
+    double cumulative = 0.0;
+    for (const auto& [value, area] : samples) {
+        cumulative += weighted ? area : 1.0;
+        if (cumulative >= target) {
+            stats.p95Value = value;
+            break;
+        }
     }
     return stats;
 }
@@ -352,42 +449,6 @@ std::optional<Vec3> extractDirectionForExtrema(
     return std::nullopt;
 }
 
-// Möller-Trumbore ray-triangle intersection fallback for mesh wall thickness
-bool intersectRayTriangle(
-    const Vec3& orig,
-    const Vec3& dir,
-    const Vec3& v0,
-    const Vec3& v1,
-    const Vec3& v2,
-    double minT,
-    double maxT,
-    double& tOut) noexcept {
-    const Vec3 e1 = v1 - v0;
-    const Vec3 e2 = v2 - v0;
-    const Vec3 pvec = dir.cross(e2);
-    const double det = e1.dot(pvec);
-    if (std::abs(det) < 1e-12) {
-        return false;
-    }
-    const double invDet = 1.0 / det;
-    const Vec3 tvec = orig - v0;
-    const double u = tvec.dot(pvec) * invDet;
-    if (u < -1e-5 || u > 1.0 + 1e-5) {
-        return false;
-    }
-    const Vec3 qvec = tvec.cross(e1);
-    const double v = dir.dot(qvec) * invDet;
-    if (v < -1e-5 || u + v > 1.0 + 1e-5) {
-        return false;
-    }
-    const double t = e2.dot(qvec) * invDet;
-    if (t >= minT && t <= maxT) {
-        tOut = t;
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 // ============================================================================
@@ -422,91 +483,9 @@ Vec3 principalMoments(const std::array<double, 9>& t) {
     return {smallest, 3*q-smallest-largest, largest};
 }
 
-Vec3 meshPoint(const MeshVertex& vertex) { return {vertex.px, vertex.py, vertex.pz}; }
-} // namespace
-
-bool AnalysisOps::hasCachedMassProperties(const BrepBody& body) noexcept {
-    std::lock_guard lock(massCacheMutex);
-    return massCache.contains(body.shapeRevisionId());
-}
-
-MassProperties AnalysisOps::computeMassProperties(
-    const BrepBody& body,
-    const EngineeringMaterial& material) {
-    MassProperties mp;
-    if (body.isNull()) {
-        return mp;
-    }
-
-    const auto revision = body.shapeRevisionId();
-    {
-        std::lock_guard lock(massCacheMutex);
-        if (auto it = massCache.find(revision); it != massCache.end())
-            return applyDensity(it->second, material.densityKgPerM3);
-    }
-
-    try {
-        GProp_GProps sProps;
-        BRepGProp::SurfaceProperties(body.shape(), sProps, true, false);
-        mp.surfaceAreaMm2 = std::max(0.0, sProps.Mass());
-
-        GProp_GProps vProps;
-        if (!body.isSheetBody()) BRepGProp::VolumeProperties(body.shape(), vProps, false, true);
-        const double rawVol = vProps.Mass();
-
-        if (std::abs(rawVol) > 0.0) {
-            const double sign = (rawVol < 0.0) ? -1.0 : 1.0;
-            mp.volumeMm3 = std::abs(rawVol);
-
-            const gp_Pnt cog = vProps.CentreOfMass();
-            mp.centerOfGravity = fromGpPnt(cog);
-
-            const GProp_PrincipalProps pp = vProps.PrincipalProperties();
-            double i1 = 0.0, i2 = 0.0, i3 = 0.0;
-            pp.Moments(i1, i2, i3);
-            mp.principalMomentsKgMm2 = {
-                std::abs(i1),
-                std::abs(i2),
-                std::abs(i3),
-            };
-
-            const gp_Mat inertiaMat = vProps.MatrixOfInertia();
-            for (int r = 1; r <= 3; ++r) {
-                for (int c = 1; c <= 3; ++c) {
-                    mp.inertiaTensorKgMm2[(r - 1) * 3 + (c - 1)] =
-                        sign * inertiaMat.Value(r, c);
-                }
-            }
-        } else if (mp.surfaceAreaMm2 > 1e-9) {
-            mp.centerOfGravity = fromGpPnt(sProps.CentreOfMass());
-        }
-        if (revision) {
-            std::lock_guard lock(massCacheMutex);
-            if (massCache.size() >= 256 && !massCache.contains(revision)) massCache.erase(massCache.begin());
-            massCache.try_emplace(revision, mp);
-        }
-    } catch (const Standard_Failure&) {
-    }
-    return applyDensity(mp, material.densityKgPerM3);
-}
-
-MassProperties AnalysisOps::computeFastMassProperties(const BrepBody& body, const RenderMesh& mesh,
-        const EngineeringMaterial& material, bool* isApproximateOut) {
-    if (isApproximateOut) *isApproximateOut = false;
-    if (hasCachedMassProperties(body) || body.faceCount() <= 128 || mesh.indices.empty())
-        return computeMassProperties(body, material);
-
-    const auto key = std::pair{body.shapeRevisionId(), mesh.meshRevisionId};
-    if (mesh.meshRevisionId) {
-        std::lock_guard lock(massCacheMutex);
-        if (auto it = meshMassCache.find(key); it != meshMassCache.end()) {
-            if (isApproximateOut) *isApproximateOut = true;
-            return applyDensity(it->second, material.densityKgPerM3);
-        }
-    }
+MassProperties integrateMeshMass(const RenderMesh& mesh, bool sheet) {
     MassProperties geometry;
     const Vec3 origin = mesh.bounds.center();
-    const bool sheet = body.isSheetBody();
     Vec3 areaMoment{}, volumeMoment{};
     size_t coveredIndices = 0;
     for (const auto& face : mesh.faceRanges) {
@@ -520,7 +499,6 @@ MassProperties AnalysisOps::computeFastMassProperties(const BrepBody& body, cons
         areaMoment = {};
     } else if (sheet) {
         geometry.centerOfGravity = origin + areaMoment/geometry.surfaceAreaMm2;
-        if (isApproximateOut) *isApproximateOut = true;
         return geometry;
     }
     double volume = 0;
@@ -562,6 +540,99 @@ MassProperties AnalysisOps::computeFastMassProperties(const BrepBody& body, cons
     } else if (geometry.surfaceAreaMm2 > 0) {
         geometry.centerOfGravity = origin + areaMoment/geometry.surfaceAreaMm2;
     }
+    return geometry;
+}
+
+} // namespace
+
+bool AnalysisOps::hasCachedMassProperties(const BrepBody& body) noexcept {
+    std::lock_guard lock(massCacheMutex);
+    return massCache.contains(body.shapeRevisionId());
+}
+
+MassProperties AnalysisOps::computeMassProperties(
+    const BrepBody& body,
+    const EngineeringMaterial& material) {
+    MassProperties mp;
+    if (body.isNull()) {
+        return mp;
+    }
+
+    const auto revision = body.shapeRevisionId();
+    {
+        std::lock_guard lock(massCacheMutex);
+        if (auto it = massCache.find(revision); it != massCache.end())
+            return applyDensity(it->second, material.densityKgPerM3);
+    }
+
+    try {
+        if (body.isTriangulationOnlyMesh()) {
+            // Mesh-only faces have no differentiable surface for BRepGProp.
+            const auto mesh = Tessellator::tessellate(body);
+            const bool closed = examineTriangulation(body).isClosedWatertightSolid;
+            mp = integrateMeshMass(mesh, !closed);
+        } else {
+            GProp_GProps sProps;
+            BRepGProp::SurfaceProperties(body.shape(), sProps, true, false);
+            mp.surfaceAreaMm2 = std::max(0.0, sProps.Mass());
+
+            GProp_GProps vProps;
+            if (!body.isSheetBody()) BRepGProp::VolumeProperties(body.shape(), vProps, false, true);
+            const double rawVol = vProps.Mass();
+
+            if (std::abs(rawVol) > 0.0) {
+                const double sign = (rawVol < 0.0) ? -1.0 : 1.0;
+                mp.volumeMm3 = std::abs(rawVol);
+
+                const gp_Pnt cog = vProps.CentreOfMass();
+                mp.centerOfGravity = fromGpPnt(cog);
+
+                const GProp_PrincipalProps pp = vProps.PrincipalProperties();
+                double i1 = 0.0, i2 = 0.0, i3 = 0.0;
+                pp.Moments(i1, i2, i3);
+                mp.principalMomentsKgMm2 = {
+                    std::abs(i1),
+                    std::abs(i2),
+                    std::abs(i3),
+                };
+
+                const gp_Mat inertiaMat = vProps.MatrixOfInertia();
+                for (int r = 1; r <= 3; ++r) {
+                    for (int c = 1; c <= 3; ++c) {
+                        mp.inertiaTensorKgMm2[(r - 1) * 3 + (c - 1)] =
+                            sign * inertiaMat.Value(r, c);
+                    }
+                }
+            } else if (mp.surfaceAreaMm2 > 1e-9) {
+                mp.centerOfGravity = fromGpPnt(sProps.CentreOfMass());
+            }
+        }
+        if (revision) {
+            std::lock_guard lock(massCacheMutex);
+            if (massCache.size() >= 256 && !massCache.contains(revision)) massCache.erase(massCache.begin());
+            massCache.try_emplace(revision, mp);
+        }
+    } catch (const Standard_Failure&) {
+    }
+    return applyDensity(mp, material.densityKgPerM3);
+}
+
+MassProperties AnalysisOps::computeFastMassProperties(const BrepBody& body, const RenderMesh& mesh,
+        const EngineeringMaterial& material, bool* isApproximateOut) {
+    const bool polygonal = body.isTriangulationOnlyMesh();
+    if (isApproximateOut) *isApproximateOut = polygonal;
+    if (polygonal || hasCachedMassProperties(body) || body.faceCount() <= 128 || mesh.indices.empty())
+        return computeMassProperties(body, material);
+
+    const auto key = std::pair{body.shapeRevisionId(), mesh.meshRevisionId};
+    if (mesh.meshRevisionId) {
+        std::lock_guard lock(massCacheMutex);
+        if (auto it = meshMassCache.find(key); it != meshMassCache.end()) {
+            if (isApproximateOut) *isApproximateOut = true;
+            return applyDensity(it->second, material.densityKgPerM3);
+        }
+    }
+    const auto geometry = integrateMeshMass(mesh, body.isSheetBody());
     if (mesh.meshRevisionId) {
         std::lock_guard lock(massCacheMutex);
         if (meshMassCache.size() >= 256 && !meshMassCache.contains(key)) meshMassCache.erase(meshMassCache.begin());
@@ -1291,12 +1362,17 @@ double angleDegrees(Vec3 a, Vec3 b) {
     return std::atan2(a.cross(b).length(), a.dot(b)) * kRadToDeg;
 }
 
-TopoDS_Shape placedShape(const TopoDS_Shape& shape, const RigidTransform& xf) {
-    if (isRigidIdentity(xf) || shape.IsNull()) return shape;
+TopLoc_Location rigidLocation(const RigidTransform& xf) {
+    if (isRigidIdentity(xf)) return {};
     const auto& m = xf.rot;
     gp_Trsf t;
     t.SetValues(m[0],m[1],m[2],xf.trans.x, m[3],m[4],m[5],xf.trans.y, m[6],m[7],m[8],xf.trans.z);
-    return shape.Moved(TopLoc_Location(t));
+    if (std::abs(t.ScaleFactor() - 1.0) <= 1e-9) t.SetScaleFactor(1.0);
+    return TopLoc_Location(t);
+}
+
+TopoDS_Shape placedShape(const TopoDS_Shape& shape, const RigidTransform& xf) {
+    return shape.IsNull() ? shape : shape.Moved(rigidLocation(xf));
 }
 
 BoundingBox3D shapeBounds(const TopoDS_Shape& shape, bool precise = false) {
@@ -1431,6 +1507,63 @@ Result<AngleMeasureResult> AnalysisOps::measureAngleExtended(AngleMeasureMethod 
     } catch (const Standard_Failure&) { return Report::failure(ErrorCode::InvalidOutput, "角度测量失败"); }
 }
 
+namespace {
+struct PlacedMass {
+    MassProperties properties;
+    const RigidTransform& xf;
+};
+
+MassProperties combineMassProperties(const std::vector<PlacedMass>& placed) {
+    MassProperties sum;
+    Vec3 volumeCenter{}, areaCenter{};
+    for (const auto& [mp, xf] : placed) {
+        const Vec3 center = xf.applyPoint(mp.centerOfGravity);
+        sum.massKg += mp.massKg;
+        sum.surfaceAreaMm2 += mp.surfaceAreaMm2;
+        sum.volumeMm3 += mp.volumeMm3;
+        // Incremental moments keep small separations accurate far from the world origin.
+        if (mp.massKg > 0)
+            sum.centerOfGravity = sum.centerOfGravity + (center-sum.centerOfGravity)*(mp.massKg/sum.massKg);
+        if (mp.volumeMm3 > 0)
+            volumeCenter = volumeCenter + (center-volumeCenter)*(mp.volumeMm3/sum.volumeMm3);
+        if (mp.surfaceAreaMm2 > 0)
+            areaCenter = areaCenter + (center-areaCenter)*(mp.surfaceAreaMm2/sum.surfaceAreaMm2);
+    }
+    sum.massGrams = 1000*sum.massKg;
+    if (sum.massKg == 0) {
+        sum.centerOfGravity = sum.volumeMm3 > 0 ? volumeCenter : areaCenter;
+        return sum;
+    }
+    for (const auto& [mp, xf] : placed) {
+        if (mp.massKg == 0) continue;
+        const auto& rot = xf.rot;
+        const auto& t = mp.inertiaTensorKgMm2;
+        const Vec3 offset = xf.applyPoint(mp.centerOfGravity)-sum.centerOfGravity;
+        const double d[]{offset.x,offset.y,offset.z};
+        // Rotate each centroidal tensor into world axes, then shift to the shared mass center.
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+            double value = mp.massKg * (i == j ? d[(i+1)%3]*d[(i+1)%3] + d[(i+2)%3]*d[(i+2)%3]
+                                               : -d[i]*d[j]);
+            for (int k = 0; k < 3; ++k) for (int l = 0; l < 3; ++l)
+                value += rot[3*i+k]*t[3*k+l]*rot[3*j+l];
+            sum.inertiaTensorKgMm2[3*i+j] += value;
+        }
+    }
+    sum.principalMomentsKgMm2 = principalMoments(sum.inertiaTensorKgMm2);
+    return sum;
+}
+} // namespace
+
+MassProperties AnalysisOps::computeHeterogeneousMassProperties(const std::vector<WeightedBodyMassInput>& items) {
+    std::vector<PlacedMass> placed;
+    placed.reserve(items.size());
+    for (const auto& item : items) {
+        if (item.body.isNull()) continue;
+        placed.push_back({computeMassProperties(item.body, item.material), item.worldTransform});
+    }
+    return combineMassProperties(placed);
+}
+
 Result<MultiBodyMeasureResult> AnalysisOps::measureBodies(const std::vector<ResolvedEntityInput>& bodies,
         double density, bool allowApproximation) {
     using Report = Result<MultiBodyMeasureResult>;
@@ -1440,9 +1573,8 @@ Result<MultiBodyMeasureResult> AnalysisOps::measureBodies(const std::vector<Reso
     r.densityKgPerM3 = density;
     EngineeringMaterial material;
     material.densityKgPerM3 = density;
-    struct PlacedMass { MassProperties properties; Vec3 center; const RigidTransform& xf; };
     std::vector<PlacedMass> placed;
-    Vec3 volumeCenter{}, areaCenter{};
+    placed.reserve(bodies.size());
     try {
         for (const auto& e : bodies) {
             if (!e.body || e.body->isNull() || !e.body->faceCount())
@@ -1453,12 +1585,7 @@ Result<MultiBodyMeasureResult> AnalysisOps::measureBodies(const std::vector<Reso
             r.isApproximateMesh |= approximate;
             if (e.body->isSheetBody()) ++r.sheetCount;
             else ++r.solidCount;
-            const Vec3 g = e.worldXf.applyPoint(mp.centerOfGravity);
-            placed.push_back({mp,g,e.worldXf});
-            r.surfaceAreaMm2 += mp.surfaceAreaMm2;
-            r.volumeMm3 += mp.volumeMm3;
-            if (mp.volumeMm3 > 0) volumeCenter = volumeCenter + (g-volumeCenter)*(mp.volumeMm3/r.volumeMm3);
-            if (mp.surfaceAreaMm2 > 0) areaCenter = areaCenter + (g-areaCenter)*(mp.surfaceAreaMm2/r.surfaceAreaMm2);
+            placed.push_back({mp,e.worldXf});
             const auto localBounds = e.mesh && approximate && e.mesh->bounds.valid() ? e.mesh->bounds : e.body->boundingBox();
             if (e.worldXf.rot == RigidTransform::identity().rot) {
                 r.worldBounds.expand(worldBox(localBounds,e.worldXf));
@@ -1467,23 +1594,15 @@ Result<MultiBodyMeasureResult> AnalysisOps::measureBodies(const std::vector<Reso
             } else {
                 r.worldBounds.expand(shapeBounds(placedShape(e.body->shape(),e.worldXf),e.body->faceCount() <= 128));
             }
-            r.massKg += mp.massKg;
         }
-        r.massGrams = 1000*r.massKg;
-        r.centerOfGravityWorld = r.volumeMm3 > 0 ? volumeCenter : areaCenter;
-        for (const auto& body : placed) {
-            const auto& rot = body.xf.rot;
-            const auto& t = body.properties.inertiaTensorKgMm2;
-            const Vec3 offset = body.center-r.centerOfGravityWorld;
-            const double d[]{offset.x,offset.y,offset.z};
-            for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
-                double value = body.properties.massKg*((i == j ? offset.lengthSq() : 0)-d[i]*d[j]);
-                for (int k = 0; k < 3; ++k) for (int l = 0; l < 3; ++l)
-                    value += rot[3*i+k]*t[3*k+l]*rot[3*j+l];
-                r.inertiaTensorKgMm2[3*i+j] += value;
-            }
-        }
-        const Vec3 moments = principalMoments(r.inertiaTensorKgMm2);
+        const MassProperties sum = combineMassProperties(placed);
+        r.volumeMm3 = sum.volumeMm3;
+        r.surfaceAreaMm2 = sum.surfaceAreaMm2;
+        r.massKg = sum.massKg;
+        r.massGrams = sum.massGrams;
+        r.centerOfGravityWorld = sum.centerOfGravity;
+        r.inertiaTensorKgMm2 = sum.inertiaTensorKgMm2;
+        const Vec3 moments = sum.principalMomentsKgMm2;
         r.principalMomentsKgMm2 = {moments.x,moments.y,moments.z};
         r.summaryZh = std::string(r.isApproximateMesh ? "网格估算质量 " : "质量 ") + fmtDouble(r.massGrams) + " g";
         return Report::success(r);
@@ -1514,7 +1633,8 @@ double facePerimeter(const ResolvedEntityInput& e, int i) {
 Result<MultiFaceMeasureResult> AnalysisOps::measureFaces(const std::vector<ResolvedEntityInput>& faces,
         const Vec3& pull) {
     using Report = Result<MultiFaceMeasureResult>;
-    if (faces.empty() || !usableDirection(pull)) return Report::failure(ErrorCode::InvalidInput, "需要面和拔模方向");
+    if (faces.empty() || !std::isfinite(pull.lengthSq()) || pull.length() < 1e-9)
+        return Report::failure(ErrorCode::InvalidInput, "需要面和拔模方向");
     MultiFaceMeasureResult r;
     try {
         for (const auto& e : faces) {
@@ -1760,17 +1880,17 @@ struct BoxNode { BoundingBox3D box; int first, end, left = -1, right = -1; };
 struct BoxTree {
     std::vector<BoxItem> items;
     std::vector<BoxNode> nodes;
-    explicit BoxTree(std::vector<BoxItem> input) : items(std::move(input)) {
-        nodes.reserve(items.size()/3+1);
-        if (!items.empty()) build(0,static_cast<int>(items.size()));
+    explicit BoxTree(std::vector<BoxItem> input, int leafSize = 12) : items(std::move(input)) {
+        nodes.reserve(leafSize == 1 ? 2*items.size() : items.size()/3+1);
+        if (!items.empty()) build(0,static_cast<int>(items.size()),leafSize);
     }
 
-    int build(int first, int end) {
+    int build(int first, int end, int leafSize) {
         BoxNode node{{},first,end};
         for (int i = first; i < end; ++i) node.box.expand(items[i].box);
         int id = static_cast<int>(nodes.size());
         nodes.push_back(node);
-        if (end-first <= 12) return id;
+        if (end-first <= leafSize) return id;
         const Vec3 size = node.box.size();
         const int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
         const auto center = [axis](const BoundingBox3D& box) {
@@ -1781,8 +1901,8 @@ struct BoxTree {
         int mid = std::midpoint(first,end);
         std::nth_element(items.begin()+first,items.begin()+mid,items.begin()+end,
             [&](const BoxItem& a, const BoxItem& b) { return center(a.box) < center(b.box); });
-        nodes[id].left = build(first,mid);
-        nodes[id].right = build(mid,end);
+        nodes[id].left = build(first,mid,leafSize);
+        nodes[id].right = build(mid,end,leafSize);
         return id;
     }
 };
@@ -1795,22 +1915,66 @@ double boxDistance2(const BoundingBox3D& a, const BoundingBox3D& b, bool farthes
                 gap(a.minPt.z,a.maxPt.z,b.minPt.z,b.maxPt.z)}.lengthSq();
 }
 
-struct BoxPair { double priority; int a,b; std::size_t remaining = 1; };
-std::vector<BoxPair> bestBoxPairs(const BoxTree& a, const BoxTree& b, bool farthest, size_t count) {
-    std::vector<BoxPair> best;
-    if (a.nodes.empty() || b.nodes.empty()) return best;
-    auto priority = [farthest](const BoundingBox3D& lhs,const BoundingBox3D& rhs) {
-        double d = boxDistance2(lhs,rhs,farthest);
-        return farthest ? -d : d;
+// Ignore display triangulations here. Bnd_Box::Get includes the gap added by
+// BRepBndLib for shape tolerances, so box separation is a lower bound.
+BoundingBox3D conservativeBounds(const TopoDS_Shape& shape) {
+    Bnd_Box box;
+    BRepBndLib::Add(shape,box,false);
+    if (box.IsVoid()) box.SetWhole(); // Unknown bounds must never discard geometry.
+    BoundingBox3D bounds;
+    box.Get(bounds.minPt.x,bounds.minPt.y,bounds.minPt.z,bounds.maxPt.x,bounds.maxPt.y,bounds.maxPt.z);
+    return bounds;
+}
+
+BoxTree conservativeFaceTree(const BrepBody& body) {
+    std::vector<BoxItem> items;
+    const int count = body.faceCount();
+    items.reserve(count);
+    for (int i = 1; i <= count; ++i) {
+        const auto& face = body.faceAt(i);
+        TopLoc_Location loc;
+        if (!BRep_Tool::Surface(face, loc).IsNull())
+            items.push_back({conservativeBounds(face), i});
+    }
+    return BoxTree(std::move(items), 1);
+}
+
+// A projection may tighten the upper bound after every visited face. Traverse
+// the nearer child first without allocating a priority queue per mesh vertex.
+template<class Visitor>
+void visitNearestFaces(const BoxTree& tree, Vec3 point, const double& bestDistance, Visitor visit) {
+    if (tree.nodes.empty()) return;
+    auto lower2 = [&](int id) { return boxDistance2(tree.nodes[id].box, {point,point}, false); };
+    auto search = [&](auto&& self, int id, double lower) -> void {
+        if (lower > bestDistance*bestDistance) return;
+        const auto& node = tree.nodes[id];
+        if (node.left < 0) {
+            for (int i = node.first; i < node.end; ++i) visit(tree.items[i].index);
+            return;
+        }
+        const double l = lower2(node.left), r = lower2(node.right);
+        if (l <= r) {
+            self(self,node.left,l); self(self,node.right,r);
+        } else {
+            self(self,node.right,r); self(self,node.left,l);
+        }
     };
-    best.reserve(count+1);
+    search(search,0,lower2(0));
+}
+
+// The visitor tightens the cutoff only after evaluating a real witness.
+// Maximum-distance searches minimize the negative squared distance.
+template<class LowerBound, class Cutoff, class Visitor>
+bool visitBoxPairs(const BoxTree& a, const BoxTree& b, LowerBound bound, Cutoff cutoff, Visitor visit) {
+    if (a.nodes.empty() || b.nodes.empty()) return false;
+    struct BoxPair { double lowerBound; int a,b; std::size_t remaining; };
     auto cmp = [](const BoxPair& x,const BoxPair& y) {
-        return x.priority == y.priority ? x.remaining > y.remaining : x.priority > y.priority;
+        return x.lowerBound == y.lowerBound ? x.remaining > y.remaining : x.lowerBound > y.lowerBound;
     };
     std::priority_queue<BoxPair,std::vector<BoxPair>,decltype(cmp)> queue(cmp);
     auto enqueue = [&](int i,int j) {
-        double p = priority(a.nodes[i].box,b.nodes[j].box);
-        if (best.size() < count || p < best.back().priority) {
+        const double p = bound(a.nodes[i].box,b.nodes[j].box);
+        if (p < cutoff()) {
             const auto remaining = size_t(a.nodes[i].end-a.nodes[i].first) * size_t(b.nodes[j].end-b.nodes[j].first);
             queue.push({p,i,j,remaining});
         }
@@ -1818,7 +1982,7 @@ std::vector<BoxPair> bestBoxPairs(const BoxTree& a, const BoxTree& b, bool farth
     enqueue(0,0);
     while (!queue.empty()) {
         auto pair = queue.top(); queue.pop();
-        if (best.size() == count && pair.priority >= best.back().priority) break;
+        if (pair.lowerBound >= cutoff()) break;
         const auto& x = a.nodes[pair.a];
         const auto& y = b.nodes[pair.b];
         if (x.left >= 0 && (y.left < 0 || x.end-x.first >= y.end-y.first)) {
@@ -1828,16 +1992,12 @@ std::vector<BoxPair> bestBoxPairs(const BoxTree& a, const BoxTree& b, bool farth
         } else {
             for (int i = x.first; i < x.end; ++i) for (int j = y.first; j < y.end; ++j) {
                 const auto& lhs = a.items[i]; const auto& rhs = b.items[j];
-                const double p = priority(lhs.box,rhs.box);
-                if (best.size() == count && p >= best.back().priority) continue;
-                auto pos = std::upper_bound(best.begin(),best.end(),p,
-                    [](double v,const BoxPair& candidate) { return v < candidate.priority; });
-                best.insert(pos,{p,lhs.index,rhs.index});
-                if (best.size() > count) best.pop_back();
+                const double p = bound(lhs.box,rhs.box);
+                if (p < cutoff() && !visit(lhs.index,rhs.index,p)) return false;
             }
         }
     }
-    return best;
+    return true;
 }
 
 bool maximumWitness(const ResolvedEntityInput& a,const ResolvedEntityInput& b, ExtendedDistanceResult& r) {
@@ -1957,11 +2117,10 @@ bool maximumWitness(const ResolvedEntityInput& a,const ResolvedEntityInput& b, E
                     if (d > best) { best = d; ia = x.index; ib = y.index; }
                 }
             } else {
-                auto pairs = bestBoxPairs(BoxTree(std::move(lhs)),BoxTree(std::move(rhs)),true,1);
-                if (!pairs.empty() && -pairs.front().priority > best) {
-                    ia = pairs.front().a;
-                    ib = pairs.front().b;
-                }
+                visitBoxPairs(BoxTree(std::move(lhs)),BoxTree(std::move(rhs)),
+                    [](const auto& x,const auto& y) { return -boxDistance2(x,y,true); },
+                    [&] { return -best; },
+                    [&](int i,int j,double bound) { best = -bound; ia = i; ib = j; return true; });
             }
         }
     }
@@ -2025,7 +2184,7 @@ namespace {
 bool exactWitness(const TopoDS_Shape& a, const TopoDS_Shape& b, ExtendedDistanceResult& r) {
     if (a.IsNull() || b.IsNull()) return false;
     BRepExtrema_DistShapeShape dist(a,b);
-    if (!dist.IsDone() || dist.NbSolution() < 1) return false;
+    if (!dist.IsDone() || dist.NbSolution() < 1 || !std::isfinite(dist.Value())) return false;
     r.pointA = fromGpPnt(dist.PointOnShape1(1));
     r.pointB = fromGpPnt(dist.PointOnShape2(1));
     r.minDistanceMm = dist.InnerSolution() ? 0 : dist.Value();
@@ -2034,6 +2193,37 @@ bool exactWitness(const TopoDS_Shape& a, const TopoDS_Shape& b, ExtendedDistance
 
 Vec3 planeFoot(Vec3 p, Vec3 origin, Vec3 unitNormal) {
     return p-unitNormal*(p-origin).dot(unitNormal);
+}
+
+// Disjoint boundaries do not rule out containment. For compounds, the closest
+// boundary witness may belong to a different connected component.
+std::optional<Vec3> containedPoint(const TopoDS_Shape& container, const BoundingBox3D& bounds,
+                                   const TopoDS_Shape& other, Vec3 witness) {
+    TopExp_Explorer solids(container, TopAbs_SOLID);
+    if (!solids.More()) return {};
+    std::vector<Vec3> samples{witness};
+    if (other.ShapeType() <= TopAbs_SOLID) {
+        auto avoid = TopAbs_SHAPE;
+        for (TopAbs_ShapeEnum kind : {TopAbs_SHELL, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
+            for (TopExp_Explorer parts(other,kind,avoid); parts.More(); parts.Next()) {
+                TopExp_Explorer vertex(parts.Current(), TopAbs_VERTEX);
+                if (!vertex.More()) continue;
+                samples.push_back(fromGpPnt(BRep_Tool::Pnt(TopoDS::Vertex(vertex.Current()))));
+            }
+            avoid = kind;
+        }
+    }
+    for (; solids.More(); solids.Next()) {
+        const auto box = container.ShapeType() == TopAbs_SOLID ? bounds : conservativeBounds(solids.Current());
+        std::optional<BRepClass3d_SolidClassifier> classifier;
+        for (auto p : samples) {
+            if (boxDistance2(box,{p,p},false) > 0) continue;
+            if (!classifier) classifier.emplace(solids.Current());
+            classifier->Perform(gpPoint(p), Precision::Confusion());
+            if (classifier->State() == TopAbs_IN) return p;
+        }
+    }
+    return {};
 }
 
 bool minimumWitness(const ResolvedEntityInput& a, const ResolvedEntityInput& b, ExtendedDistanceResult& r) {
@@ -2064,47 +2254,48 @@ bool minimumWitness(const ResolvedEntityInput& a, const ResolvedEntityInput& b, 
         (a.isDatumPlane ? shapeA : shapeB) = BRepBuilderAPI_MakeFace(plane,-h,h,-h,h).Shape();
     }
     if (shapeA.IsNull() || shapeB.IsNull()) return false;
-    auto large = [](const ResolvedEntityInput& e) {
-        return !e.isDatumPlane && wholeBody(e.ref.kind) && e.body && e.body->faceCount() > 150 &&
-               e.mesh && e.mesh->faceRanges.size() > 1;
+    // Index the *selected, already placed* shapes, including indexed solids
+    // and shells, independently of display mesh resolution or availability.
+    const BrepBody lhs(shapeA), rhs(shapeB);
+    auto boxes = [](const BrepBody& body) {
+        if (body.faceCount() > 0) return conservativeFaceTree(body);
+        return BoxTree({{conservativeBounds(body.shape()),0}});
     };
-    if (!large(a) && !large(b)) return exactWitness(shapeA,shapeB,r);
+    const auto treeA = boxes(lhs), treeB = boxes(rhs);
+    if (treeA.items.size() < static_cast<std::size_t>(lhs.faceCount()) ||
+        treeB.items.size() < static_cast<std::size_t>(rhs.faceCount()))
+        return false; // Missing parametric surfaces cannot establish an exact minimum.
+    auto hasLooseGeometry = [](const BrepBody& body) {
+        return body.faceCount() && (TopExp_Explorer(body.shape(),TopAbs_EDGE,TopAbs_FACE).More() ||
+                                    TopExp_Explorer(body.shape(),TopAbs_VERTEX,TopAbs_EDGE).More());
+    };
+    if (hasLooseGeometry(lhs) || hasLooseGeometry(rhs)) return exactWitness(shapeA, shapeB, r);
 
-    auto boxes = [&](const ResolvedEntityInput& e,const TopoDS_Shape& target) {
-        std::vector<BoxItem> items;
-        if (large(e)) {
-            auto filter = selectedFaces(e);
-            const int end = std::min(e.body->faceCount()+1,int(e.mesh->faceRanges.size()));
-            for (int i = 1; i < end; ++i) {
-                const auto& box = e.mesh->faceRanges[i].bounds;
-                if (!box.valid() || (!filter.IsEmpty() && !filter.Contains(e.body->faceAt(i)))) continue;
-                items.push_back({worldBox(box,e.worldXf),i});
-            }
-        }
-        if (items.empty()) items.push_back({shapeBounds(target),0});
-        return BoxTree(std::move(items));
-    };
-    auto treeA = boxes(a,shapeA), treeB = boxes(b,shapeB);
-    auto candidates = bestBoxPairs(treeA,treeB,false,8);
     r.minDistanceMm = std::numeric_limits<double>::infinity();
-    for (const auto& pair : candidates) {
-        const auto sa = pair.a ? placedShape(a.body->faceAt(pair.a),a.worldXf) : shapeA;
-        const auto sb = pair.b ? placedShape(b.body->faceAt(pair.b),b.worldXf) : shapeB;
-        ExtendedDistanceResult candidate;
-        if (exactWitness(sa,sb,candidate) && candidate.minDistanceMm < r.minDistanceMm) {
-            r.minDistanceMm = candidate.minDistanceMm;
-            r.pointA = candidate.pointA; r.pointB = candidate.pointB;
-            if (r.minDistanceMm == 0) return true;
+    const bool solved = visitBoxPairs(treeA,treeB,
+        [](const auto& x, const auto& y) { return std::sqrt(boxDistance2(x,y,false)); },
+        [&] { return r.minDistanceMm - 1e-7; },
+        [&](int i, int j, double) {
+            ExtendedDistanceResult candidate;
+            if (!exactWitness(i ? lhs.faceAt(i) : lhs.shape(), j ? rhs.faceAt(j) : rhs.shape(), candidate))
+                return false;
+            if (candidate.minDistanceMm < r.minDistanceMm) {
+                r.minDistanceMm = candidate.minDistanceMm;
+                r.pointA = candidate.pointA;
+                r.pointB = candidate.pointB;
+            }
+            return true;
+        });
+    // An unsolved candidate invalidates a partial result, so retry the entire shapes.
+    if (!solved || !std::isfinite(r.minDistanceMm)) return exactWitness(shapeA,shapeB,r);
+    if (r.minDistanceMm > 0 && boxDistance2(treeA.nodes.front().box,treeB.nodes.front().box,false) == 0) {
+        auto inside = containedPoint(shapeA,treeA.nodes.front().box,shapeB,r.pointB);
+        if (!inside) inside = containedPoint(shapeB,treeB.nodes.front().box,shapeA,r.pointA);
+        if (inside) {
+            r.pointA = r.pointB = *inside;
+            r.minDistanceMm = 0;
         }
     }
-    if (!std::isfinite(r.minDistanceMm)) return false;
-    // The closest boundary faces of a contained body need not touch its enclosing solid.
-    auto inside = [&](const TopoDS_Shape& solid, const BoxTree& tree, Vec3 p) {
-        if (solid.ShapeType() != TopAbs_SOLID || boxDistance2(tree.nodes.front().box,{p,p},false) > 1e-14) return false;
-        return BRepClass3d_SolidClassifier(solid,gpPoint(p),Precision::Confusion()).State() == TopAbs_IN;
-    };
-    if (inside(shapeA,treeA,r.pointB)) { r.pointA = r.pointB; r.minDistanceMm = 0; }
-    else if (inside(shapeB,treeB,r.pointA)) { r.pointB = r.pointA; r.minDistanceMm = 0; }
     return true;
 }
 
@@ -2250,238 +2441,536 @@ Result<ExtendedDistanceResult> AnalysisOps::measureDistanceExtended(const Resolv
 
 InterferencePair AnalysisOps::checkInterference(
     SafeTag tagA, const std::string& nameA, const BrepBody& bodyA,
-    SafeTag tagB, const std::string& nameB, const BrepBody& bodyB) {
+    SafeTag tagB, const std::string& nameB, const BrepBody& bodyB,
+    double requiredClearanceMm) {
     InterferencePair pair;
     pair.bodyATag = tagA;
     pair.bodyBTag = tagB;
     pair.bodyAName = nameA;
     pair.bodyBName = nameB;
 
-    if (bodyA.isNull() || bodyB.isNull()) {
+    auto failed = [&](std::string message) {
+        pair.checkFailed = true;
+        pair.diagnostic = std::move(message);
         return pair;
-    }
+    };
+    if (bodyA.isNull() || bodyB.isNull()) return failed("干涉检查需要两个非空几何体");
+    if (!std::isfinite(requiredClearanceMm) || requiredClearanceMm < 0)
+        return failed("要求间隙必须为非负有限值");
 
     try {
+        if (hasMissingSurface(bodyA) || hasMissingSurface(bodyB))
+            return failed("几何体含无参数曲面，无法进行精确干涉检查");
         BRepExtrema_DistShapeShape distSS(bodyA.shape(), bodyB.shape());
-        if (distSS.IsDone()) {
-            pair.minClearanceMm = distSS.InnerSolution() ? 0.0 : std::max(0.0, distSS.Value());
-        }
+        if (!distSS.IsDone() || distSS.NbSolution() < 1 || !std::isfinite(distSS.Value()))
+            return failed("最小间隙求解失败");
+        pair.minClearanceMm = distSS.InnerSolution() ? 0.0 : std::max(0.0, distSS.Value());
 
-        if (pair.minClearanceMm <= 1e-3) {
+        if (pair.minClearanceMm <= 1e-5) {
             BRepAlgoAPI_Common commonOp(bodyA.shape(), bodyB.shape());
-            if (commonOp.IsDone() && !commonOp.Shape().IsNull()) {
-                GProp_GProps vProps;
-                BRepGProp::VolumeProperties(commonOp.Shape(), vProps, false, true, false);
-                const double vol = std::abs(vProps.Mass());
-                if (vol > 1e-5) {
-                    pair.interferes = true;
-                    pair.interferenceVolumeMm3 = vol;
-                    pair.minClearanceMm = 0.0;
-                    pair.interferenceVolumeBody = BrepBody(commonOp.Shape());
-                }
+            if (!commonOp.IsDone() || commonOp.HasErrors() || commonOp.Shape().IsNull())
+                return failed("干涉布尔求交失败");
+            GProp_GProps vProps;
+            BRepGProp::VolumeProperties(commonOp.Shape(), vProps, true, true, false);
+            const double vol = std::abs(vProps.Mass());
+            if (!std::isfinite(vol)) return failed("干涉体积求解失败");
+            if (vol > 0.0) {
+                pair.interferes = true;
+                pair.interferenceVolumeMm3 = vol;
+                pair.minClearanceMm = 0.0;
+                pair.interferenceVolumeBody = BrepBody(commonOp.Shape());
+            } else {
+                pair.isContact = true;
             }
         }
-    } catch (const Standard_Failure&) {
+        pair.belowRequiredClearance = pair.minClearanceMm > 0.0 && pair.minClearanceMm < requiredClearanceMm;
+    } catch (const Standard_Failure& ex) {
+        return failed(std::string("干涉检查失败 ") + ex.ExceptionType() + " " + ex.what());
+    } catch (const std::exception& ex) {
+        return failed(std::string("干涉检查失败 ") + ex.what());
     }
 
     return pair;
 }
 
 ScalarFieldStats AnalysisOps::computeDraftAngleMap(
-    const BrepBody& body,
-    RenderMesh& meshInOut,
-    const Vec3& pullDirection) {
-    if (meshInOut.vertices.empty() && !body.isNull()) {
-        meshInOut = Tessellator::tessellate(body);
+    const BrepBody& body, RenderMesh& mesh, const Vec3& pullDirection, const RigidTransform& bodyWorldXf) {
+    prepareScalarField(body, mesh);
+    const double length = pullDirection.length();
+    if (!std::isfinite(length) || length < 1e-9) return finalizeScalarStats(mesh, "deg");
+
+    const Vec3 pull = pullDirection / length;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto& v = mesh.vertices[i];
+        const Vec3 n = bodyWorldXf.applyVector({v.nx, v.ny, v.nz});
+        if (!std::isfinite(n.lengthSq()) || n.lengthSq() < 1e-18) continue;
+        storeScalar(mesh, i, std::asin(std::clamp(n.normalized().dot(pull), -1.0, 1.0)) * kRadToDeg);
     }
-    if (meshInOut.vertices.empty()) {
-        return {0.0, 0.0, 0.0, "deg"};
+    auto stats = finalizeScalarStats(mesh, "deg");
+    if (stats.validSampleCount) {
+        stats.minSamplePoint = bodyWorldXf.applyPoint(stats.minSamplePoint);
+        stats.maxSamplePoint = bodyWorldXf.applyPoint(stats.maxSamplePoint);
+    }
+    return stats;
+}
+
+namespace {
+// Project on the trimmed face, never the containing solid. A point inside a
+// solid can still be far from its surface. Cache trim classifiers per map.
+struct FaceProjector {
+    BRepAdaptor_Surface surface;
+    BRepTopAdaptor_FClass2d trim;
+
+    explicit FaceProjector(const TopoDS_Face& face)
+        : surface(face, false), trim(TopoDS::Face(face.Oriented(TopAbs_FORWARD)), Precision::PConfusion()) {}
+
+    std::optional<double> distance(const gp_Pnt& p, gp_Pnt* witness = nullptr) const {
+        double u = 0, v = 0;
+        bool analytic = true;
+        switch (surface.GetType()) {
+            case GeomAbs_Plane: ElSLib::Parameters(surface.Plane(), p, u, v); break;
+            case GeomAbs_Cylinder: ElSLib::Parameters(surface.Cylinder(), p, u, v); break;
+            case GeomAbs_Sphere: ElSLib::Parameters(surface.Sphere(), p, u, v); break;
+            default: analytic = false; break;
+        }
+        if (analytic) {
+            const auto state = trim.Perform({u, v});
+            if (state == TopAbs_IN || state == TopAbs_ON) {
+                const auto point = surface.Value(u, v);
+                if (witness) *witness = point;
+                return point.Distance(p);
+            }
+        }
+        // Holes, trim boundaries and spline extrema need a constrained solution.
+        const TopoDS_Vertex vertex = BRepBuilderAPI_MakeVertex(p);
+        BRepExtrema_DistShapeShape query(vertex, surface.Face());
+        if (query.IsDone() && query.NbSolution() > 0) {
+            if (witness) *witness = query.PointOnShape2(1);
+            return query.Value();
+        }
+        return std::nullopt;
+    }
+};
+
+// One interior sample for each oriented facet. The triangle area is the
+// integration weight, independent of duplicated vertices along a sharp seam.
+template<class Visit>
+void visitMeshFacets(const RenderMesh& mesh, Visit visit) {
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        const auto a = mesh.indices[i], b = mesh.indices[i+1], c = mesh.indices[i+2];
+        if (std::max({a,b,c}) >= mesh.vertices.size()) continue;
+        const Vec3 p = meshPoint(mesh.vertices[a]), q = meshPoint(mesh.vertices[b]), s = meshPoint(mesh.vertices[c]);
+        const Vec3 cross = (q - p).cross(s - p);
+        const double length = cross.length();
+        if (!(length > 0) || !std::isfinite(length)) continue;
+        visit(a, b, c, (p + q + s) / 3.0, cross / length, length * 0.5);
+    }
+}
+
+struct RollingClearance {
+    const BrepBody& body;
+    const RenderMesh& mesh;
+    std::optional<BoxTree> faces;
+    std::vector<std::unique_ptr<FaceProjector>> projectors;
+
+    RollingClearance(const BrepBody& source, const RenderMesh& samples, bool polygonal)
+        : body(source), mesh(samples) {
+        if (!polygonal) {
+            faces.emplace(conservativeFaceTree(body));
+            projectors.resize(body.faceCount()+1);
+        }
     }
 
-    const Vec3 pull = pullDirection.normalized();
-    for (MeshVertex& v : meshInOut.vertices) {
-        const Vec3 n = Vec3{v.nx, v.ny, v.nz}.normalized();
-        const double sinVal = std::clamp(n.dot(pull), -1.0, 1.0);
-        const double draftDeg = std::asin(sinVal) * kRadToDeg;
-        v.scalarField = static_cast<float>(draftDeg);
+    // A mesh chord on a smooth convex face can cut into every tangent ball.
+    // Use the exact trimmed surface BVH for B-Reps, the triangle BVH for meshes.
+    std::optional<Vec3> obstacle(Vec3 center, double cutoff) {
+        if (!faces) {
+            if (auto hit = Tessellator::nearestMeshPoint(mesh, center, cutoff)) return hit->hitPoint;
+            return {};
+        }
+        std::optional<Vec3> closest;
+        visitNearestFaces(*faces, center, cutoff, [&](int f) {
+            auto& projector = projectors[f];
+            if (!projector) projector = std::make_unique<FaceProjector>(body.faceAt(f));
+            gp_Pnt witness;
+            const auto d = projector->distance(gpPoint(center), &witness);
+            if (!d || !std::isfinite(*d)) throw Standard_Failure("Cannot verify sphere clearance");
+            if (*d < cutoff) {
+                cutoff = *d;
+                closest = fromGpPnt(witness);
+            }
+        });
+        return closest;
     }
 
-    return finalizeScalarStats(meshInOut, "deg");
+    std::optional<double> diameter(Vec3 p, Vec3 inward, double rayDistance, double limit, double tol) {
+        double lo = 0.0, hi = 0.5 * std::min(rayDistance, limit);
+        // Balls tangent at P are nested. A violating surface point Q implies
+        // r <= |Q-P|^2 / (2 (Q-P).inward), often solving a planar wall in one step.
+        double r = hi;
+        for (int iteration = 0; iteration < 48 && hi - lo > tol; ++iteration) {
+            const auto q = obstacle(p + inward * r, r - tol);
+            if (!q) {
+                if (iteration == 0 && rayDistance > limit) return {}; // search cap isn't a measured wall
+                lo = r;
+            } else {
+                const Vec3 delta = *q - p;
+                const double along = delta.dot(inward);
+                if (!(along > 0)) return {};
+                hi = std::min(r, delta.lengthSq() / (2.0 * along));
+                if (hi < lo) return {};
+                if (iteration < 6) {
+                    r = hi;
+                    continue;
+                }
+            }
+            r = std::midpoint(lo, hi);
+        }
+        if (lo <= 2 * tol || hi - lo > tol) return {};
+        return 2.0 * lo;
+    }
+};
+
+bool opposingFace(const IntCurvesFace_ShapeIntersector& hits, int i, const Vec3& inward) {
+    const auto& face = hits.Face(i);
+    const BRepAdaptor_Surface surface(face, false);
+    BRepLProp_SLProps props(surface, hits.UParameter(i), hits.VParameter(i), 1, Precision::Confusion());
+    if (!props.IsNormalDefined()) return false;
+    const auto& n = props.Normal();
+    const double orientation = face.Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
+    return orientation * inward.dot({n.X(), n.Y(), n.Z()}) > 0.0;
+}
+} // namespace
+
+ScalarFieldStats AnalysisOps::computeWallThicknessMap(
+    const BrepBody& body, RenderMesh& mesh, double maxDist) {
+    return computeWallThicknessMap(body, mesh, maxDist, WallThicknessMethod::NormalRay);
 }
 
 ScalarFieldStats AnalysisOps::computeWallThicknessMap(
-    const BrepBody& body,
-    RenderMesh& meshInOut,
-    double maxSearchThicknessMm) {
-    if (meshInOut.vertices.empty() && !body.isNull()) {
-        meshInOut = Tessellator::tessellate(body);
-    }
-    if (meshInOut.vertices.empty() || body.isNull()) {
-        return {0.0, 0.0, 0.0, "mm"};
-    }
+    const BrepBody& body, RenderMesh& mesh, double maxDist, WallThicknessMethod method, const Vec3& customDirection) {
+    prepareScalarField(body, mesh);
+    const bool directional = method == WallThicknessMethod::DirectionalRay;
+    const bool rolling = method == WallThicknessMethod::InscribedRollingBall;
+    if (body.isNull() || mesh.vertices.empty() || !std::isfinite(maxDist) || maxDist <= 0.0 ||
+        (directional && !usableDirection(customDirection)))
+        return finalizeScalarStats(mesh, "mm");
 
-    const double maxDist = std::max(0.1, maxSearchThicknessMm);
-    constexpr double kRayEps = 1e-3;
-
-    IntCurvesFace_ShapeIntersector intersector;
-    bool bRepReady = false;
+    const Vec3 axis = directional ? customDirection.normalized() : Vec3{};
+    const bool polygonal = hasMissingSurface(body);
+    double signedVolume = 0.0;
+    IntCurvesFace_ShapeIntersector hits;
+    BRepClass3d_SolidClassifier classifier;
+    std::optional<RollingClearance> clearance;
+    bool exact = false, classify = false;
+    double rayLimit = maxDist;
     try {
-        intersector.Load(body.shape(), 1e-4);
-        bRepReady = true;
+        if (polygonal) {
+            if (!examineTriangulation(body, &signedVolume).isClosedWatertightSolid)
+                return finalizeScalarStats(mesh, "mm");
+        } else if (!body.isValidSolid()) {
+            return finalizeScalarStats(mesh, "mm");
+        }
+        if (rolling) {
+            clearance.emplace(body, mesh, polygonal);
+            // A ray through a rib can exceed the search limit even though the
+            // tangent sphere hits its side wall well within that limit.
+            rayLimit = std::max(maxDist, body.boundingBox().diagonal() + Precision::Confusion());
+        }
     } catch (const Standard_Failure&) {
-        bRepReady = false;
+        return finalizeScalarStats(mesh, "mm");
     }
-
-    const std::size_t triCount = meshInOut.triangleCount();
-
-    for (MeshVertex& v : meshInOut.vertices) {
-        const Vec3 p{v.px, v.py, v.pz};
-        const Vec3 inward = (-Vec3{v.nx, v.ny, v.nz}).normalized();
-        double bestHitDist = maxDist;
-        bool foundHit = false;
-
-        if (bRepReady) {
+    if (!polygonal) {
+        try {
+            classifier.Load(body.shape());
+            classify = true;
+            hits.Load(body.shape(), Precision::Confusion());
+            exact = true;
+        } catch (const Standard_Failure&) {
+            // A valid solid with no analytic intersector can still use its facets.
+        }
+    }
+    const bool invert = signedVolume < 0.0;
+    auto rayThickness = [&](Vec3 p, Vec3 inward, double eps) -> std::optional<double> {
+        auto materialSegment = [&](double distance, bool opposing) {
+            if (!classify) return opposing;
+            classifier.Perform(gpPoint(p + inward * (0.5 * distance)), eps);
+            const auto state = classifier.State();
+            // A ray along a box edge lies ON. An OUT midpoint is exterior air.
+            return state == TopAbs_IN || (state == TopAbs_ON && opposing);
+        };
+        if (exact) {
             try {
-                const gp_Lin ray(gp_Pnt(p.x, p.y, p.z), gp_Dir(inward.x, inward.y, inward.z));
-                intersector.Perform(ray, kRayEps, maxDist);
-                if (intersector.IsDone()) {
-                    for (int i = 1; i <= intersector.NbPnt(); ++i) {
-                        const double w = intersector.WParameter(i);
-                        if (w > kRayEps && w < bestHitDist) {
-                            bestHitDist = w;
-                            foundHit = true;
+                hits.Perform(gp_Lin(gpPoint(p), gp_Dir(inward.x, inward.y, inward.z)), eps, rayLimit);
+                if (hits.IsDone()) {
+                    double first = std::numeric_limits<double>::infinity();
+                    for (int h = 1; h <= hits.NbPnt(); ++h) {
+                        const double w = hits.WParameter(h);
+                        if (w > eps && w <= rayLimit) first = std::min(first, w);
+                    }
+                    if (!std::isfinite(first)) return {};
+                    bool opposing = false;
+                    for (int h = 1; h <= hits.NbPnt(); ++h) {
+                        const double w = hits.WParameter(h);
+                        if (w >= first && w - first <= 1e-5 && opposingFace(hits, h, inward)) {
+                            opposing = true;
+                            break;
                         }
                     }
+                    // Only the first distinct crossing can close this wall.
+                    if (materialSegment(first, opposing)) return first;
+                    return {};
                 }
             } catch (const Standard_Failure&) {
+                // The BVH can recover singular normals and failed trim intersections.
             }
         }
-
-        // Mesh triangle raycast fallback when crease vertex normal misses analytic trim slightly
-        if (!foundHit && triCount > 0) {
-            for (std::size_t t = 0; t < triCount; ++t) {
-                const MeshVertex& a = meshInOut.vertices[meshInOut.indices[t * 3 + 0]];
-                const MeshVertex& b = meshInOut.vertices[meshInOut.indices[t * 3 + 1]];
-                const MeshVertex& c = meshInOut.vertices[meshInOut.indices[t * 3 + 2]];
-                if (v.faceIndex > 0 && a.faceIndex == v.faceIndex) {
-                    continue;
-                }
-                double tHit = 0.0;
-                if (intersectRayTriangle(
-                        p, inward,
-                        Vec3{a.px, a.py, a.pz},
-                        Vec3{b.px, b.py, b.pz},
-                        Vec3{c.px, c.py, c.pz},
-                        kRayEps, bestHitDist, tHit)) {
-                    bestHitDist = tHit;
-                    foundHit = true;
-                }
-            }
+        if (directional) {
+            // The normal-ray helper has an angular cutoff. Oblique directional
+            // exits must also stop at the first wall, even at grazing angles.
+            const auto crossings = Tessellator::pickBody(kNullTag, {}, body, mesh, {p, inward},
+                                                         0.0, true, false, false, {}, eps);
+            if (crossings.empty()) return {};
+            const auto& first = crossings.front();
+            if (first.distanceAlongRay <= rayLimit &&
+                materialSegment(first.distanceAlongRay, (invert ? -first.hitNormal : first.hitNormal).dot(inward) > 0))
+                return first.distanceAlongRay;
+            return {};
         }
+        if (const auto hit = Tessellator::firstOpposingMeshHit(mesh, {p, inward}, eps, rayLimit, invert))
+            if (materialSegment(hit->distanceAlongRay, true)) return hit->distanceAlongRay;
+        return {};
+    };
 
-        v.scalarField = static_cast<float>(bestHitDist);
+    auto measure = [&](Vec3 p, Vec3 normal, std::uint8_t* atCorner = nullptr) -> std::optional<double> {
+        if (!std::isfinite(p.lengthSq()) || !usableDirection(normal)) return {};
+        Vec3 inward = (invert ? normal : -normal).normalized();
+        if (directional) {
+            const double alignment = inward.dot(axis);
+            if (std::abs(alignment) <= 1e-9) return {};
+            inward = alignment > 0 ? axis : -axis;
+        }
+        const double eps = std::max(10 * Precision::Confusion(),
+            2 * std::numeric_limits<float>::epsilon() * std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}));
+        if (eps >= maxDist) return {};
+        try {
+            // Detect an adjacent wall at the very start of a tangent ball.
+            // Only these singular samples may borrow values from facet interiors.
+            if (atCorner && 16*eps < maxDist && clearance->obstacle(p + inward * (8*eps), 6*eps)) {
+                *atCorner = 1;
+                return {};
+            }
+            const auto distance = rayThickness(p, inward, eps);
+            if (!distance || !rolling) return distance;
+            return clearance->diameter(p, inward, *distance, maxDist, eps);
+        } catch (const Standard_Failure&) {
+            return {};
+        }
+    };
+
+    std::vector<std::uint8_t> corner(rolling && !mesh.indices.empty() ? mesh.vertices.size() : 0);
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto& v = mesh.vertices[i];
+        if (auto value = measure(meshPoint(v), {v.nx, v.ny, v.nz}, corner.empty() ? nullptr : &corner[i]))
+            storeScalar(mesh, i, *value);
     }
+    if (std::find(corner.begin(), corner.end(), 1) != corner.end()) {
+        // A sharp convex edge admits no positive ball tangent to just one side.
+        // A coarse plate may contain only such vertices. Use the area-weighted
+        // interior samples of its incident facets for the missing display values.
+        std::vector<double> sum(mesh.vertices.size()), weight(mesh.vertices.size());
+        visitMeshFacets(mesh, [&](auto a, auto b, auto c, Vec3 p, Vec3 n, double area) {
+            if (!corner[a] && !corner[b] && !corner[c]) return;
+            const int face = mesh.vertices[a].faceIndex;
+            if (!polygonal && face > 0 && face <= body.faceCount()) {
+                const auto sample = body.sampleFaceAtPoint(face, p);
+                if (!sample.valid) return;
+                p = sample.pointOnFace;
+                n = sample.outwardNormal;
+            }
+            if (auto value = measure(p, n)) {
+                for (auto i : {a,b,c}) {
+                    sum[i] += area * *value;
+                    weight[i] += area;
+                }
+            }
+        });
+        for (std::size_t i = 0; i < weight.size(); ++i)
+            if (corner[i] && weight[i] > 0) storeScalar(mesh, i, sum[i] / weight[i]);
+    }
+    return finalizeScalarStats(mesh, "mm");
+}
 
-    return finalizeScalarStats(meshInOut, "mm");
+MoldUndercutReport AnalysisOps::analyzeMoldUndercuts(
+    const BrepBody& body, RenderMesh& mesh, const Vec3& pullDirectionWorld, const RigidTransform& bodyWorldXf) {
+    MoldUndercutReport report;
+    double signedVolume = 0;
+    const bool invert = body.isTriangulationOnlyMesh() &&
+        examineTriangulation(body, &signedVolume).isClosedWatertightSolid && signedVolume < 0;
+    report.draftStats = computeDraftAngleMap(body, mesh, invert ? -pullDirectionWorld : pullDirectionWorld, bodyWorldXf);
+    const Vec3 local = bodyWorldXf.inverse().applyVector(pullDirectionWorld);
+    if (body.isNull() || !report.draftStats.validSampleCount || !usableDirection(local)) return report;
+    const auto pull = local.normalized();
+    const int count = body.faceCount();
+    std::vector<bool> blocked(count + 1);
+    visitMeshFacets(mesh, [&](auto a, auto b, auto c, Vec3 center, Vec3 normal, double area) {
+        const auto& vertex = mesh.vertices[a];
+        const int face = vertex.faceIndex > 0 ? vertex.faceIndex : (count == 1 ? 1 : 0);
+        if (face < 1 || face > count) return;
+        if (invert) normal = -normal;
+        const Vec3 direction = normal.dot(pull) < -1e-9 ? -pull : pull;
+        // Offset out of the source facet, especially on zero-draft walls.
+        // Use doubles here: both ray and blocker use the same mesh coordinates.
+        const double eps = std::max(10 * Precision::Confusion(),
+            64 * std::numeric_limits<double>::epsilon() * center.length());
+        // Four equal-area subtriangles capture partial shadowing of broad flats.
+        auto evaluate = [&](Vec3 p) {
+            const Ray3D ray{p + normal * eps, direction};
+            const auto hits = Tessellator::pickBody(kNullTag, {}, body, mesh, ray, 0.0,
+                                                     true, false, false, {}, eps);
+            report.totalEvaluatedAreaMm2 += area * 0.25;
+            // A blocker is entered from air. Do not discard the source face:
+            // a folded surface can shadow itself at another parameter.
+            if (std::any_of(hits.begin(), hits.end(), [&](const PickHit& hit) {
+                    return (invert ? -hit.hitNormal : hit.hitNormal).dot(direction) < -1e-9;
+                })) {
+                ++report.occludedSampleCount;
+                report.occludedAreaMm2 += area * 0.25;
+                blocked[face] = true;
+            }
+        };
+        evaluate(center);
+        for (auto i : {a,b,c}) evaluate((center + meshPoint(mesh.vertices[i])) * 0.5);
+    });
+    for (int f = 1; f <= count; ++f)
+        if (blocked[f]) report.undercutFaceIndices.push_back(f);
+    return report;
 }
 
 ScalarFieldStats AnalysisOps::computeSurfaceCurvatureMap(
-    const BrepBody& body,
-    RenderMesh& meshInOut,
-    bool gaussianCurvature) {
-    const std::string unit = gaussianCurvature ? "1/mm^2" : "1/mm";
-    if (meshInOut.vertices.empty() && !body.isNull()) {
-        meshInOut = Tessellator::tessellate(body);
-    }
-    if (meshInOut.vertices.empty() || body.isNull() || body.faceCount() == 0) {
-        return {0.0, 0.0, 0.0, unit};
-    }
-
-    const int nFaces = body.faceCount();
-    struct FaceCurvCache {
-        TopoDS_Face face;
-        std::unique_ptr<BRepAdaptor_Surface> adaptor;
-        occ::handle<ShapeAnalysis_Surface> sas;
-    };
-    std::vector<FaceCurvCache> caches(static_cast<std::size_t>(nFaces));
-    for (int f = 1; f <= nFaces; ++f) {
-        auto& item = caches[static_cast<std::size_t>(f - 1)];
-        item.face = body.faceAt(f);
-        item.adaptor = std::make_unique<BRepAdaptor_Surface>(item.face, false);
-        const occ::handle<Geom_Surface> surf = BRep_Tool::Surface(item.face);
-        if (!surf.IsNull()) {
-            item.sas = new ShapeAnalysis_Surface(surf);
+    const BrepBody& body, RenderMesh& mesh, bool gaussianCurvature) {
+    prepareScalarField(body, mesh);
+    const int count = body.faceCount();
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto& v = mesh.vertices[i];
+        const int f = v.faceIndex > 0 ? v.faceIndex : (count == 1 ? 1 : 0);
+        if (f < 1 || f > count) continue;
+        const auto sample = body.sampleFaceAtPoint(f, meshPoint(v), Vec2{v.u, v.v});
+        if (sample.valid && sample.hasCurvature) {
+            storeScalar(mesh, i, gaussianCurvature ? sample.gaussianCurvatureInvMm2 : sample.meanCurvatureInvMm);
         }
     }
-
-    for (MeshVertex& v : meshInOut.vertices) {
-        double curvVal = 0.0;
-        const int fIdx = (v.faceIndex >= 1 && v.faceIndex <= nFaces) ? v.faceIndex : 1;
-        auto& fc = caches[static_cast<std::size_t>(fIdx - 1)];
-
-        try {
-            double paramU = static_cast<double>(v.u);
-            double paramV = static_cast<double>(v.v);
-            const gp_Pnt worldPt(v.px, v.py, v.pz);
-
-            // Verify whether MeshVertex (u, v) already holds surface UV coordinates
-            if (fc.adaptor->Value(paramU, paramV).SquareDistance(worldPt) > 1e-2 && !fc.sas.IsNull()) {
-                TopLoc_Location loc;
-                BRep_Tool::Surface(fc.face, loc);
-                const gp_Pnt localPt = loc.IsIdentity() ? worldPt : worldPt.Transformed(loc.Transformation().Inverted());
-                const gp_Pnt2d uv = fc.sas->ValueOfUV(localPt, 1e-4);
-                paramU = uv.X();
-                paramV = uv.Y();
-            }
-
-            BRepLProp_SLProps props(*fc.adaptor, paramU, paramV, 2, 1e-6);
-            if (props.IsCurvatureDefined()) {
-                curvVal = gaussianCurvature ? props.GaussianCurvature() : props.MeanCurvature();
-                if (!std::isfinite(curvVal)) {
-                    curvVal = 0.0;
-                }
-            }
-        } catch (const Standard_Failure&) {
-            curvVal = 0.0;
-        }
-
-        v.scalarField = static_cast<float>(curvVal);
-    }
-
-    return finalizeScalarStats(meshInOut, unit);
+    return finalizeScalarStats(mesh, gaussianCurvature ? "1/mm^2" : "1/mm");
 }
 
-ScalarFieldStats AnalysisOps::computeBodyDeviationMap(
-    const BrepBody& referenceBody,
-    const BrepBody& comparedBody,
-    RenderMesh& comparedMeshInOut) {
-    if (comparedMeshInOut.vertices.empty() && !comparedBody.isNull()) {
-        comparedMeshInOut = Tessellator::tessellate(comparedBody);
-    }
-    if (comparedMeshInOut.vertices.empty() || referenceBody.isNull()) {
-        return {0.0, 0.0, 0.0, "mm"};
-    }
-
+namespace {
+ScalarFieldStats deviationToSurface(const BrepBody& reference, const RenderMesh& referenceMesh,
+                                    RenderMesh& samples, double limit, double threshold) {
+    if (reference.isNull() || samples.vertices.empty() || !std::isfinite(limit) || limit < 0.0 ||
+        !std::isfinite(threshold) || threshold < 0.0)
+        return finalizeScalarStats(samples, "mm");
     try {
-        BRepExtrema_DistShapeShape distTool;
-        distTool.LoadS1(referenceBody.shape());
+        const BoxTree faces = conservativeFaceTree(reference);
+        const int n = reference.faceCount();
+        std::vector<std::unique_ptr<FaceProjector>> projectors(n + 1);
+        std::vector<bool> analytic(n + 1, false);
+        for (const auto& item : faces.items) analytic[item.index] = true;
 
-        for (MeshVertex& v : comparedMeshInOut.vertices) {
-            double dev = 0.0;
-            try {
-                const TopoDS_Vertex vtx = BRepBuilderAPI_MakeVertex(gp_Pnt(v.px, v.py, v.pz));
-                distTool.LoadS2(vtx);
-                if (distTool.Perform() && distTool.IsDone() && distTool.NbSolution() >= 1) {
-                    dev = std::max(0.0, distTool.Value());
-                }
-            } catch (const Standard_Failure&) {
+        // In mixed compounds the closest display triangle can be analytic.
+        // Keep polygon-only candidates eligible even after exact refinement.
+        RenderMesh polygons;
+        if (!faces.items.empty() && faces.items.size() < static_cast<std::size_t>(n)) {
+            polygons.vertices = referenceMesh.vertices;
+            const auto& indices = referenceMesh.indices;
+            for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+                const int f = polygons.vertices[indices[i]].faceIndex;
+                if (f > 0 && f <= n && !analytic[f])
+                    polygons.indices.insert(polygons.indices.end(), indices.begin()+i, indices.begin()+i+3);
             }
-            v.scalarField = static_cast<float>(dev);
+        }
+        for (std::size_t i = 0; i < samples.vertices.size(); ++i) {
+            const Vec3 p = meshPoint(samples.vertices[i]);
+            if (!std::isfinite(p.lengthSq())) continue;
+            double best = limit;
+            bool valid = false, failed = false;
+            auto accept = [&](double distance) {
+                if (std::isfinite(distance) && distance >= 0.0 && distance <= best) {
+                    best = distance;
+                    valid = true;
+                }
+            };
+            auto project = [&](int f) {
+                if (valid && best == 0.0) return;
+                try {
+                    auto& projector = projectors[f];
+                    if (!projector) projector = std::make_unique<FaceProjector>(reference.faceAt(f));
+                    const auto d = projector->distance(gpPoint(p));
+                    if (!d || !std::isfinite(*d)) failed = true;
+                    else accept(*d);
+                } catch (const Standard_Failure&) {
+                    failed = true;
+                }
+            };
+
+            // Only an actual surface point gives an upper bound. A display
+            // facet on a curved face may be either closer or farther away.
+            int seed = 0;
+            if (const auto hit = Tessellator::nearestMeshPoint(referenceMesh, p, best)) {
+                seed = hit->subshapeIndex;
+                if (seed > 0 && seed <= n && analytic[seed]) {
+                    project(seed);
+                    if (!polygons.indices.empty()) {
+                        if (const auto other = Tessellator::nearestMeshPoint(polygons, p, best))
+                            accept(other->distanceAlongRay);
+                    }
+                } else if (seed > 0 && seed <= n) {
+                    accept(hit->distanceAlongRay);
+                }
+            }
+            visitNearestFaces(faces, p, best, [&](int f) { if (f != seed) project(f); });
+            if (valid && (!failed || best == 0.0)) storeScalar(samples, i, best);
         }
     } catch (const Standard_Failure&) {
+        // Unprocessed vertices retain their unknown mask.
     }
+    return finalizeScalarStats(samples, "mm", threshold);
+}
+} // namespace
 
-    return finalizeScalarStats(comparedMeshInOut, "mm");
+ScalarFieldStats AnalysisOps::computeBodyDeviationMap(
+    const BrepBody& referenceBody, const BrepBody& comparedBody, RenderMesh& comparedMeshInOut,
+    double maxSearchDistMm, double toleranceThresholdMm) {
+    prepareScalarField(comparedBody, comparedMeshInOut);
+    if (referenceBody.isNull() || comparedMeshInOut.vertices.empty())
+        return finalizeScalarStats(comparedMeshInOut, "mm");
+    const auto referenceMesh = Tessellator::tessellate(referenceBody);
+    return deviationToSurface(referenceBody, referenceMesh, comparedMeshInOut, maxSearchDistMm, toleranceThresholdMm);
+}
+
+BidirectionalDeviationReport AnalysisOps::computeBidirectionalDeviation(
+    const BrepBody& referenceA, const BrepBody& targetB, RenderMesh* targetBMeshOut,
+    double maxSearchDistMm, double toleranceThresholdMm) {
+    BidirectionalDeviationReport report;
+    RenderMesh meshA, meshB;
+    prepareScalarField(referenceA, meshA);
+    prepareScalarField(targetB, meshB);
+    report.aToB = deviationToSurface(targetB, meshB, meshA, maxSearchDistMm, toleranceThresholdMm);
+    report.bToA = deviationToSurface(referenceA, meshA, meshB, maxSearchDistMm, toleranceThresholdMm);
+    if (targetBMeshOut) *targetBMeshOut = std::move(meshB);
+    const auto& a = report.aToB;
+    const auto& b = report.bToA;
+    const double area = a.validAreaMm2 + b.validAreaMm2;
+    if (area > 0.0) {
+        report.symmetricRmsMm = std::sqrt((a.rmsValue*a.rmsValue*a.validAreaMm2 +
+                                           b.rmsValue*b.rmsValue*b.validAreaMm2) / area);
+        report.maxAbsDeviationMm = std::max(a.maxValue, b.maxValue);
+    }
+    report.valid = a.validAreaMm2 > 0.0 && b.validAreaMm2 > 0.0;
+    if (!report.valid) report.message = "至少一个方向没有有效的表面偏差采样。";
+    else if (a.unknownSampleCount || b.unknownSampleCount)
+        report.message = "部分采样超出搜索范围或投影失败，统计仅包含有效面积。";
+    else report.message = "双向表面偏差计算完成。";
+    return report;
 }
 
 std::vector<CurvatureCombTooth> AnalysisOps::computeEdgeCurvatureComb(
@@ -2560,44 +3049,82 @@ gp_Ax3 sectionAxes(const CoordinateSystem& frame) {
                   gp_Dir(frame.xAxis.x, frame.xAxis.y, frame.xAxis.z));
 }
 
-Result<TopoDS_Shape> slicePlanarFaces(const TopoDS_Shape& body, const gp_Pln& plane) {
+bool validRigidPose(const RigidTransform& xf) {
+    return validSectionFrame({xf.trans, xf.applyVector({1,0,0}), xf.applyVector({0,1,0}), xf.applyVector({0,0,1})});
+}
+
+Result<TopoDS_Shape> slicePlanarFaces(const BrepBody& body, const gp_Pln& plane) {
     using Slice = Result<TopoDS_Shape>;
     const TopoDS_Face support = BRepBuilderAPI_MakeFace(plane).Face();
-    BRepAlgoAPI_Section cut(body, support, false);
-    cut.SetNonDestructive(true);
-    cut.ComputePCurveOn2(true);
-    cut.Approximation(true);
-    cut.Build();
-    if (!cut.IsDone() || cut.Shape().IsNull()) {
-        return Slice::failure(ErrorCode::InvalidOutput, "OCCT could not intersect the section plane");
-    }
-
-    occ::handle<NCollection_HSequence<TopoDS_Shape>> edges = new NCollection_HSequence<TopoDS_Shape>();
-    for (TopExp_Explorer it(cut.Shape(), TopAbs_EDGE); it.More(); it.Next()) {
-        if (!BRep_Tool::Degenerated(TopoDS::Edge(it.Current()))) edges->Append(it.Current());
-    }
-    if (edges->IsEmpty()) {
-        return Slice::failure(ErrorCode::InvalidOutput, "Section plane does not enclose any material");
-    }
-    const auto wires = ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, Precision::Confusion(), false);
-    BRepAlgo_FaceRestrictor regions;
-    regions.Init(support, true, true); // Classify nested wires into outside contours, holes and islands.
-    for (int i = 1; i <= wires->Length(); ++i) {
-        TopoDS_Wire wire = TopoDS::Wire(wires->Value(i));
-        if (!BRep_Tool::IsClosed(wire)) {
-            return Slice::failure(ErrorCode::InvalidOutput, "Section contains an open contour");
-        }
-        regions.Add(wire);
-    }
-    regions.Perform();
-    if (!regions.IsDone() || !regions.More()) {
-        return Slice::failure(ErrorCode::InvalidOutput, "Section contours could not be made into faces");
-    }
     BRep_Builder builder;
-    TopoDS_Compound faces;
+    TopoDS_Compound faces, contours;
     builder.MakeCompound(faces);
-    for (; regions.More(); regions.Next()) builder.Add(faces, regions.Current());
-    return Slice::success(faces);
+    builder.MakeCompound(contours);
+    const occ::handle<IntTools_Context> context = new IntTools_Context();
+
+    // Keep separate solids independent. A nested component is not a hole in its
+    // neighbour, and an auxiliary shell or wire must not close a material loop.
+    auto intersect = [&](const TopoDS_Shape& shape, bool solid) {
+        BRepAlgoAPI_Section cut(shape, support, false);
+        cut.SetNonDestructive(true);
+        cut.ComputePCurveOn2(true);
+        cut.Approximation(true);
+        cut.Build();
+        if (!cut.IsDone() || cut.HasErrors() || cut.Shape().IsNull()) return false;
+        builder.Add(contours, cut.Shape());
+        if (!solid) return true;
+
+        occ::handle<NCollection_HSequence<TopoDS_Shape>> edges = new NCollection_HSequence<TopoDS_Shape>();
+        for (TopExp_Explorer it(cut.Shape(), TopAbs_EDGE); it.More(); it.Next()) {
+            if (!BRep_Tool::Degenerated(TopoDS::Edge(it.Current()))) edges->Append(it.Current());
+        }
+        if (edges->IsEmpty()) return true;
+        const auto wires = ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edges, Precision::Confusion(), false);
+        BRepAlgo_FaceRestrictor regions;
+        regions.Init(support, true, true); // Nested loops become trimmed holes and islands.
+        bool closed = false;
+        for (int i = 1; i <= wires->Length(); ++i) {
+            TopoDS_Wire wire = TopoDS::Wire(wires->Value(i));
+            if (!BRep_Tool::IsClosed(wire)) continue;
+            regions.Add(wire);
+            closed = true;
+        }
+        if (!closed) return true;
+        regions.Perform();
+        if (!regions.IsDone() || !regions.More()) return false;
+        BRepClass3d_SolidClassifier classifier(shape);
+        for (; regions.More(); regions.Next()) {
+            const TopoDS_Face face = regions.Current();
+            // A centroid may lie in a bore. Sample the actual trimmed domain.
+            gp_Pnt p;
+            gp_Pnt2d uv;
+            if (BOPTools_AlgoTools3D::PointInFace(face, p, uv, context) != 0) return false;
+            classifier.Perform(p, Precision::Confusion());
+            if (classifier.State() == TopAbs_UNKNOWN) return false;
+            if (classifier.State() == TopAbs_IN) builder.Add(faces, face);
+        }
+        return true;
+    };
+
+    if (body.solidCount() == 0) {
+        if (!hasMissingSurface(body) && !intersect(body.shape(), false))
+            return Slice::failure(ErrorCode::InvalidOutput, "Could not section sheet contours");
+    } else {
+        for (TopExp_Explorer it(body.shape(), TopAbs_SOLID); it.More(); it.Next()) {
+            TopLoc_Location location;
+            for (TopExp_Explorer f(it.Current(), TopAbs_FACE); f.More(); f.Next()) {
+                if (BRep_Tool::Surface(TopoDS::Face(f.Current()), location).IsNull())
+                    return Slice::failure(ErrorCode::InvalidInput, "Solid section requires surface geometry");
+            }
+            // Avoid invoking the section solver for distant assembly components.
+            Bnd_Box box;
+            BRepBndLib::Add(it.Current(), box, false);
+            if (!box.IsVoid() && box.IsOut(plane)) continue;
+            if (!intersect(it.Current(), true))
+                return Slice::failure(ErrorCode::InvalidOutput, "Could not verify section material");
+        }
+    }
+    return Slice::success(faces.NbChildren() ? faces : contours);
 }
 
 struct PlanarMoments {
@@ -2637,7 +3164,39 @@ PlanarMoments triangleMoments(const Vec2& a, const Vec2& b, const Vec2& c) {
     return triangle;
 }
 
+// Exact circular sections, including bores. Use differences of squares so
+// thin walls retain precision even when both radii are large.
+PlanarMoments annularMoments(Vec2 center, double outer, double inner) {
+    const double area = kPi * (outer - inner) * (outer + inner);
+    const double inertia = area * (outer * outer + inner * inner) / 4.0;
+    return {area, center, inertia, inertia, 0.0};
+}
+
+std::optional<PlanarMoments> circularSection(const TopoDS_Face& face) {
+    if (face.NbChildren() < 1 || face.NbChildren() > 2) return {};
+    Vec2 center;
+    double outer = 0.0, inner = 0.0;
+    for (TopExp_Explorer wires(face, TopAbs_WIRE); wires.More(); wires.Next()) {
+        const auto& wire = wires.Current();
+        if (wire.NbChildren() != 1) return {};
+        const TopoDS_Edge edge = TopoDS::Edge(TopoDS_Iterator(wire).Value());
+        if (BRep_Tool::Degenerated(edge)) return {};
+        const BRepAdaptor_Curve curve(edge);
+        if (curve.GetType() != GeomAbs_Circle ||
+            std::abs(curve.LastParameter() - curve.FirstParameter() - 2*kPi) > Precision::Angular()) return {};
+        const auto circle = curve.Circle();
+        const Vec2 c{circle.Location().X(), circle.Location().Y()};
+        if (outer == 0.0) center = c;
+        else if ((center - c).length() > Precision::Confusion()) return {};
+        inner = std::min(outer, circle.Radius());
+        outer = std::max(outer, circle.Radius());
+    }
+    if (!(outer > inner)) return {};
+    return annularMoments(center, outer, inner);
+}
+
 PlanarMoments sectionFaceMoments(const TopoDS_Face& localFace) {
+    if (const auto exact = circularSection(localFace)) return *exact;
     TopLoc_Location location;
     const auto mesh = BRep_Tool::Triangulation(localFace, location);
     PlanarMoments moments;
@@ -2705,9 +3264,15 @@ Result<SectionInertiaReport> AnalysisOps::computeSectionInertia(
         }
         const gp_Pln plane(sectionAxes(frame));
         if (sectionShape.IsNull()) {
-            auto slice = slicePlanarFaces(body.shape(), plane);
+            auto slice = slicePlanarFaces(body, plane);
             if (!slice.ok()) return Report::failure(slice.code, slice.message);
             sectionShape = *slice.value;
+            if (!TopExp_Explorer(sectionShape, TopAbs_FACE).More()) {
+                SectionInertiaReport empty;
+                if (TopExp_Explorer(sectionShape, TopAbs_EDGE).More())
+                    empty.sectionFaceBody = BrepBody(sectionShape);
+                return Report::success(std::move(empty), "Section contains no solid interior");
+            }
         }
         for (TopExp_Explorer it(sectionShape, TopAbs_FACE); it.More(); it.Next()) {
             const TopoDS_Face& face = TopoDS::Face(it.Current());
@@ -2799,6 +3364,29 @@ Result<SectionInertiaReport> AnalysisOps::computeSectionInertia(
     }
 }
 
+SectionInertiaReport AnalysisOps::computeMultiBodySectionInertia(
+    const std::vector<std::pair<BrepBody, RigidTransform>>& solidBodiesWorld,
+    const CoordinateSystem& sectionPlaneWorld) {
+    if (!validSectionFrame(sectionPlaneWorld)) return {};
+    try {
+        BRep_Builder builder;
+        TopoDS_Compound assembly;
+        builder.MakeCompound(assembly);
+        for (const auto& [body, pose] : solidBodiesWorld) {
+            if (body.isNull() || !body.solidCount()) continue;
+            if (!validRigidPose(pose)) return {};
+            builder.Add(assembly, placedShape(body.shape(), pose));
+        }
+        if (!assembly.NbChildren()) return {};
+        // Integrate once in common UV axes. PlanarMoments::add includes the
+        // parallel-axis terms, and the preview and extreme fibres stay in world space.
+        auto result = computeSectionInertia(BrepBody(assembly), 0, sectionPlaneWorld);
+        return result.ok() ? std::move(*result.value) : SectionInertiaReport{};
+    } catch (const Standard_Failure&) {
+        return {};
+    }
+}
+
 ExamineGeometryReport AnalysisOps::examineGeometry(const BrepBody& body, double tinyEdgeThresholdMm,
                                                    double tinyFaceAreaThresholdMm2) {
     using Kind = GeometryDefectItem::DefectKind;
@@ -2812,6 +3400,8 @@ ExamineGeometryReport AnalysisOps::examineGeometry(const BrepBody& body, double 
         if (body.isNull()) {
             report.bRepCheckValid = false;
             invalid(SubshapeKind::Solid, 0, {}, "输入模型为空，无法检查拓扑。");
+        } else if (hasMissingSurface(body)) {
+            return examineTriangulation(body);
         } else {
             const BRepCheck_Analyzer analyzer(body.shape(), false);
             report.bRepCheckValid = analyzer.IsValid();
@@ -2921,6 +3511,8 @@ bool sampleFaceRadii(const TopoDS_Face& face, const BRepAdaptor_Surface& surface
     const double orientation = face.Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
     bool evaluated = false;
     bool hasConcaveDirection = false;
+    struct Peak { double curvature = 0.0; gp_Pnt2d uv; };
+    Peak overall, concavePeak;
     auto recordRadius = [&](double radius, bool concave, const gp_Pnt& point) {
         if (report.minOverallFaceIndex == 0 || radius < report.minOverallRadiusMm) {
             report.minOverallRadiusMm = radius;
@@ -2945,6 +3537,8 @@ bool sampleFaceRadii(const TopoDS_Face& face, const BRepAdaptor_Surface& surface
                                 std::max(std::abs(kMin), std::abs(kMax));
             for (double k : {kMin, kMax}) {
                 if (std::abs(k) <= flat) continue;
+                if (std::abs(k) > overall.curvature) overall = {std::abs(k), uv};
+                if (orientation * k > concavePeak.curvature) concavePeak = {orientation * k, uv};
                 const double radius = 1.0 / std::abs(k);
                 if (!std::isfinite(radius)) continue;
                 // OCCT uses N dot D2. Positive oriented curvature bends toward the
@@ -2979,6 +3573,29 @@ bool sampleFaceRadii(const TopoDS_Face& face, const BRepAdaptor_Surface& surface
             if (constant && evaluated) return true;
         }
     }
+    // Follow each extremum independently. A small convex feature can otherwise
+    // hide the concave peak on the same trimmed spline. Shrink the search cell
+    // only when the current center wins, with a bounded cost per face.
+    auto refine = [&](const Peak& peak) {
+        if (peak.curvature <= 0.0) return;
+        double du = (uMax-uMin) / intervals, dv = (vMax-vMin) / intervals;
+        for (int step = 0; step < 20; ++step) {
+            const Peak center = peak;
+            for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) {
+                if (!i && !j) continue;
+                const gp_Pnt2d uv(std::clamp(center.uv.X() + i*du, uMin, uMax),
+                                  std::clamp(center.uv.Y() + j*dv, vMin, vMax));
+                const auto state = classifier.Perform(uv, false);
+                if (state == TopAbs_IN || state == TopAbs_ON) sample(uv);
+            }
+            if (peak.curvature <= center.curvature * (1.0 + 1e-10)) {
+                du *= 0.5;
+                dv *= 0.5;
+            }
+        }
+    };
+    refine(overall);
+    if (concavePeak.uv.SquareDistance(overall.uv) > 0.0) refine(concavePeak);
     // Curvature is singular at a cone apex. A face trimmed all the way to that vertex
     // has limiting radius zero, regardless of the spacing of the regular samples.
     if (evaluated && surface.GetType() == GeomAbs_Cone) {
@@ -2993,6 +3610,67 @@ bool sampleFaceRadii(const TopoDS_Face& face, const BRepAdaptor_Surface& surface
     return evaluated;
 }
 
+// For the boundary direction of the first oriented face, N1 x N2 points
+// along a convex edge and against a re-entrant edge. Skip seams and tangencies.
+bool findSharpConcaveEdge(const BrepBody& body, MinimumRadiusReport& report) {
+    EdgeFaceMap owners;
+    DiagnosticShapeMap faces;
+    TopExp::MapShapes(body.shape(), TopAbs_FACE, faces);
+    TopExp::MapShapesAndUniqueAncestors(body.shape(), TopAbs_EDGE, TopAbs_FACE, owners);
+    for (int i = 1; i <= owners.Extent(); ++i) {
+        const auto& pair = owners.FindFromIndex(i);
+        if (pair.Extent() != 2) continue;
+        const auto& first = TopoDS::Face(pair.First());
+        const auto& second = TopoDS::Face(pair.Last());
+        const auto& edge = TopoDS::Edge(owners.FindKey(i));
+        if (BRep_Tool::Degenerated(edge) || !BRep_Tool::IsGeometric(edge) ||
+            (BRep_Tool::HasContinuity(edge, first, second) &&
+             BRep_Tool::Continuity(edge, first, second) >= GeomAbs_G1)) continue;
+        TopLoc_Location loc;
+        if (BRep_Tool::Surface(first, loc).IsNull() || BRep_Tool::Surface(second, loc).IsNull()) continue;
+        TopExp_Explorer occurrence(first, TopAbs_EDGE);
+        while (occurrence.More() && !occurrence.Current().IsSame(edge)) occurrence.Next();
+        if (!occurrence.More()) continue;
+        const auto orientation = occurrence.Current().Orientation();
+        if (orientation != TopAbs_FORWARD && orientation != TopAbs_REVERSED) continue;
+        try {
+            const BRepAdaptor_Curve curve(edge);
+            const BRepAdaptor_Surface a(first, false), b(second, false);
+            auto normalAt = [&](const BRepAdaptor_Surface& surface, double t) -> std::optional<Vec3> {
+                const auto& face = surface.Face();
+                double start, end;
+                const auto pc = BRep_Tool::CurveOnSurface(edge, face, start, end);
+                if (pc.IsNull()) return {};
+                const auto uv = pc->Value(std::lerp(start, end, t));
+                BRepLProp_SLProps props(surface, uv.X(), uv.Y(), 1, Precision::Confusion());
+                if (!props.IsNormalDefined()) return {};
+                const auto& normal = props.Normal();
+                const Vec3 n{normal.X(), normal.Y(), normal.Z()};
+                return face.Orientation() == TopAbs_REVERSED ? -n : n;
+            };
+            for (double t : {0.5, 0.25, 0.75}) {
+                gp_Pnt p;
+                gp_Vec tangent;
+                curve.D1(std::lerp(curve.FirstParameter(), curve.LastParameter(), t), p, tangent);
+                if (tangent.SquareMagnitude() < 1e-18) continue;
+                if (orientation == TopAbs_REVERSED) tangent.Reverse();
+                const auto n1 = normalAt(a, t), n2 = normalAt(b, t);
+                if (!n1 || !n2) continue;
+                const Vec3 direction = Vec3{tangent.X(), tangent.Y(), tangent.Z()}.normalized();
+                if (n1->cross(*n2).dot(direction) >= -1e-5) continue;
+                report.foundConcave = true;
+                report.minConcaveRadiusMm = report.minOverallRadiusMm = 0.0;
+                report.minConcaveFaceIndex = report.minOverallFaceIndex = faces.FindIndex(first);
+                report.minConcavePointWorld = fromGpPnt(p);
+                return true;
+            }
+        } catch (const Standard_Failure&) {
+            // Other edges can still have a regular interior sample.
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 MinimumRadiusReport AnalysisOps::computeMinimumRadiusCheck(const BrepBody& body) {
@@ -3005,24 +3683,24 @@ MinimumRadiusReport AnalysisOps::computeMinimumRadiusCheck(const BrepBody& body)
     for (int i = 1; i <= body.faceCount(); ++i) {
         try {
             const TopoDS_Face& face = body.faceAt(i);
+            TopLoc_Location loc;
+            if (BRep_Tool::Surface(face, loc).IsNull()) { ++unavailable; continue; }
             const BRepAdaptor_Surface surface(face);
             switch (surface.GetType()) {
-                case GeomAbs_Cylinder:
-                case GeomAbs_Torus:
-                case GeomAbs_Sphere:
-                case GeomAbs_Cone:
-                case GeomAbs_BSplineSurface:
-                case GeomAbs_BezierSurface:
+                case GeomAbs_Plane: break;
+                default:
                     if (!sampleFaceRadii(face, surface, i, report)) ++unavailable;
                     break;
-                default: break;
             }
         } catch (const Standard_Failure&) {
             ++unavailable;
         }
     }
+    const bool sharp = findSharpConcaveEdge(body, report);
     std::ostringstream summary;
-    if (report.foundConcave) {
+    if (sharp) {
+        summary << "面 " << report.minConcaveFaceIndex << " 存在内凹锐边，局部半径为 0 mm。";
+    } else if (report.foundConcave) {
         report.maxRecommendedEndmillDiaMm = 2.0 * report.minConcaveRadiusMm;
         summary << "采样最小凹半径为 " << report.minConcaveRadiusMm << " mm，位于面 " << report.minConcaveFaceIndex
                 << "。按该半径推荐的立铣刀直径上限为 " << report.maxRecommendedEndmillDiaMm << " mm。";
@@ -3033,7 +3711,7 @@ MinimumRadiusReport AnalysisOps::computeMinimumRadiusCheck(const BrepBody& body)
         summary << "全部采样点的最小曲率半径为 " << report.minOverallRadiusMm << " mm，位于面 "
                 << report.minOverallFaceIndex << "。";
     }
-    if (report.minOverallFaceIndex > 0 && report.minOverallRadiusMm == 0.0) {
+    if (!sharp && report.minOverallFaceIndex > 0 && report.minOverallRadiusMm == 0.0) {
         summary << "圆锥尖点处按极限半径 0 mm 计。";
     }
     if (unavailable > 0) summary << "有 " << unavailable << " 个曲面未能完成曲率采样。";
@@ -3046,6 +3724,107 @@ MinimumRadiusReport AnalysisOps::computeMinimumRadiusCheck(const BrepBody& body)
 // ============================================================================
 
 namespace {
+
+// Reserve a unique sibling exclusively so the final rename stays on the same volume.
+class ExchangeOutput {
+public:
+    explicit ExchangeOutput(const std::filesystem::path& destination) : target(destination) {
+        const auto status = std::filesystem::symlink_status(target);
+        if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+            throw std::runtime_error("Exchange destination is not a regular file");
+#ifdef _WIN32
+        const auto parent = target.has_parent_path() ? target.parent_path() : std::filesystem::path(L".");
+        wchar_t buffer[MAX_PATH + 1]{};
+        if (!GetTempFileNameW(parent.c_str(), L"rg", 0, buffer))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Create exchange file");
+        temporary = buffer;
+#else
+        auto pattern = (target.parent_path() / ".rg-export-XXXXXX").native();
+        const int fd = ::mkstemp(pattern.data());
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "Create exchange file");
+        ::close(fd);
+        temporary = std::move(pattern);
+#endif
+    }
+
+    ExchangeOutput(const ExchangeOutput&) = delete;
+    ExchangeOutput& operator=(const ExchangeOutput&) = delete;
+    ~ExchangeOutput() {
+        std::error_code ignored;
+        if (!temporary.empty()) std::filesystem::remove(temporary, ignored);
+    }
+
+    [[nodiscard]] std::ofstream open() const {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot open temporary exchange file");
+        out.imbue(std::locale::classic());
+        return out;
+    }
+
+    void finish(std::ofstream& out) const {
+        out.flush();
+        out.close();
+        if (!out.good() || !std::filesystem::file_size(temporary))
+            throw std::runtime_error("Empty or incomplete exchange output");
+    }
+
+    void publish() {
+        // Never remove the destination first, even when replacing an existing file.
+#ifdef _WIN32
+        if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Replace exchange file");
+#else
+        std::filesystem::rename(temporary, target);
+#endif
+        temporary.clear();
+    }
+
+    void publishWithMaterials(ExchangeOutput& materials) {
+        // There is no single two-path rename. Keep a rollback copy until the OBJ commits.
+        static std::mutex commitMutex;
+        std::lock_guard lock(commitMutex);
+        std::optional<ExchangeOutput> backup;
+        if (std::filesystem::exists(materials.target)) {
+            backup.emplace(materials.target);
+            std::filesystem::copy_file(materials.target, backup->temporary,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+        materials.publish();
+        try {
+            publish();
+        } catch (...) {
+            if (backup) {
+                try {
+                    backup->publish();
+                } catch (...) {
+                    const auto saved = std::move(backup->temporary);
+                    backup->temporary.clear();
+                    throw std::runtime_error("Material rollback failed. Original preserved at " + saved.string());
+                }
+            } else {
+                std::filesystem::remove(materials.target);
+            }
+            throw;
+        }
+    }
+
+private:
+    std::filesystem::path target;
+    std::filesystem::path temporary;
+};
+
+struct XcafExchangeDocument {
+    occ::handle<XCAFApp_Application> app = XCAFApp_Application::GetApplication();
+    occ::handle<TDocStd_Document> doc;
+    XcafExchangeDocument() { app->NewDocument("MDTV-XCAF", doc); }
+    ~XcafExchangeDocument() {
+        try {
+            if (!doc.IsNull()) app->Close(doc);
+        } catch (const Standard_Failure&) {
+            // Cleanup must not mask a transfer failure or unwind a committed export.
+        }
+    }
+};
 
 std::string readLabelName(const TDF_Label& label) {
     occ::handle<TDataStd_Name> nameAttr;
@@ -3084,17 +3863,23 @@ struct StepStyles {
     ShapeMap faces;
     std::map<int, ColorRgba> faceColors;
     NCollection_IndexedDataMap<TopoDS_Shape, ColorRgba, TopTools_ShapeMapHasher> bodyColors;
+    NCollection_IndexedDataMap<TopoDS_Shape, std::string, TopTools_ShapeMapHasher> bodyNames;
 };
 
 StepStyles prototypeStyles(const occ::handle<XCAFDoc_ColorTool>& colors,
-                           const TDF_Label& prototype, const TopoDS_Shape& shape) {
+                           const TDF_Label& prototype, const TopoDS_Shape& shape, bool readBodyNames) {
     StepStyles styles;
     if (!prototype.HasChild()) return styles;
     for (TDF_ChildIterator labels(prototype, true); labels.More(); labels.Next()) {
         const auto color = readXcafColor(colors, labels.Value());
-        if (!color) continue;
+        if (!color && !readBodyNames) continue;
         const auto sub = XCAFDoc_ShapeTool::GetShape(labels.Value());
         if (sub.IsNull()) continue;
+        if (readBodyNames) {
+            const auto name = readLabelName(labels.Value());
+            if (!name.empty() && !name.starts_with("=>[")) styles.bodyNames.Add(sub, name);
+        }
+        if (!color) continue;
         styles.bodyColors.Add(sub,*color);
         if (styles.faces.IsEmpty()) TopExp::MapShapes(shape,TopAbs_FACE,styles.faces);
         for (TopExp_Explorer f(sub,TopAbs_FACE); f.More(); f.Next()) {
@@ -3120,7 +3905,7 @@ void applyFaceStyles(const StepStyles& styles, const TopoDS_Shape& shape,
             if (it != styles.faceColors.end()) item.faceColors.emplace(i,it->second);
         }
     }
-    if (!item.hasColor && !item.faceColors.empty() && item.faceColors.size() == count) {
+    if (!item.hasColor && !item.faceColors.empty() && item.faceColors.size() == static_cast<std::size_t>(count)) {
         const auto& first = item.faceColors.begin()->second;
         if (std::all_of(item.faceColors.begin(),item.faceColors.end(),
                 [&](const auto& entry) { return sameColor(first,entry.second); })) {
@@ -3139,12 +3924,16 @@ void collectStyledBodies(const StepStyles& styles, const TopoDS_Shape& prototype
     }
     if (!instanceOverride && (shape.ShapeType() == TopAbs_COMPOUND || shape.ShapeType() == TopAbs_COMPSOLID)) {
         const auto first = items.size();
-        for (TopoDS_Iterator child(shape); child.More(); child.Next())
-            collectStyledBodies(styles,prototype,child.Value(),location,name,color,false,items);
+        for (TopoDS_Iterator child(shape); child.More(); child.Next()) {
+            const int idx = styles.bodyNames.FindIndex(child.Value());
+            const auto& childName = idx ? styles.bodyNames.FindFromIndex(idx) : name;
+            collectStyledBodies(styles,prototype,child.Value(),location,childName,color,false,items);
+        }
         if (items.size() == first) return;
         const auto& base = items[first];
         const bool homogeneous = std::all_of(items.begin()+first, items.end(), [&](const ImportedStepItem& child) {
-            return child.body.shape().ShapeType() == base.body.shape().ShapeType() &&
+            return (styles.bodyNames.IsEmpty() || child.name == base.name) &&
+                   child.body.shape().ShapeType() == base.body.shape().ShapeType() &&
                    child.body.isSheetBody() == base.body.isSheetBody() &&
                    child.hasColor == base.hasColor && sameColor(child.color, base.color);
         });
@@ -3168,30 +3957,148 @@ void collectStyledBodies(const StepStyles& styles, const TopoDS_Shape& prototype
     items.push_back(std::move(item));
 }
 
+void stepWarning(StepImportReport& report, std::string message) {
+    if (report.status == StepImportStatus::Complete) report.status = StepImportStatus::PartialWithWarnings;
+    report.warnings.push_back(std::move(message));
+}
+
+using StepResult = Result<StepHierarchyImportResult>;
+
+StepResult stepFailure(StepImportReport& report, ErrorCode code, std::string message,
+                       StepImportStatus status = StepImportStatus::Failed) {
+    report.status = status;
+    report.warnings.push_back(message);
+    return StepResult::failure(code, std::move(message));
+}
+
+void readStepUnits(STEPControl_Reader& reader, StepImportReport& report) {
+    // FileUnits reports representation units. SystemLengthUnit describes the target,
+    // so let OCCT perform the conversion exactly once during transfer.
+    reader.SetSystemLengthUnit(1.0);
+    NCollection_Sequence<TCollection_AsciiString> lengths, angles, solidAngles;
+    try {
+        reader.FileUnits(lengths, angles, solidAngles);
+    } catch (const Standard_Failure&) {
+        // Missing or malformed unit metadata should not abort an otherwise usable transfer.
+        lengths.Clear();
+    }
+    static const std::map<std::string, std::pair<std::string, double>> units{
+        {"mm", {"mm", 1.0}}, {"millimeter", {"mm", 1.0}},
+        {"cm", {"cm", 10.0}}, {"centimeter", {"cm", 10.0}},
+        {"dm", {"dm", 100.0}}, {"decimeter", {"dm", 100.0}},
+        {"m", {"m", 1000.0}}, {"meter", {"m", 1000.0}},
+        {"km", {"km", 1e6}}, {"kilometer", {"km", 1e6}},
+        {"um", {"um", 0.001}}, {"micrometer", {"um", 0.001}}, {"micron", {"um", 0.001}},
+        {"nm", {"nm", 1e-6}}, {"nanometer", {"nm", 1e-6}},
+        {"in", {"in", 25.4}}, {"inch", {"in", 25.4}}, {"inches", {"in", 25.4}},
+        {"ft", {"ft", 304.8}}, {"foot", {"ft", 304.8}}, {"feet", {"ft", 304.8}},
+        {"mil", {"mil", 0.0254}}, {"microinch", {"microinch", 0.0000254}},
+        {"yd", {"yd", 914.4}}, {"yard", {"yd", 914.4}}, {"mile", {"mi", 1609344.0}}
+    };
+    report.detectedLengthUnit.clear();
+    for (int i = 1; i <= lengths.Length(); ++i) {
+        const auto& length = lengths.Value(i);
+        std::string key;
+        for (unsigned char ch : std::string_view(length.ToCString())) {
+            if (!std::isspace(ch)) key.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        if (key.ends_with("metre")) key.replace(key.size() - 5, 5, "meter");
+        const auto found = units.find(key);
+        if (found == units.end()) {
+            report.detectedLengthUnit = length.ToCString();
+            break;
+        }
+        const auto& [symbol, scale] = found->second;
+        if (!report.detectedLengthUnit.empty() && scale != report.unitScaleToMm) {
+            report.detectedLengthUnit = "mixed";
+            break;
+        }
+        report.detectedLengthUnit = symbol;
+        report.unitScaleToMm = scale;
+        if (i == lengths.Length()) return;
+    }
+    if (report.detectedLengthUnit.empty()) report.detectedLengthUnit = "unknown";
+    report.unitScaleToMm = 0.0;
+    report.status = StepImportStatus::UnknownUnits;
+    stepWarning(report, "No unique recognized STEP length unit (" + report.detectedLengthUnit + "). Verify dimensions.");
+}
+
+std::string stepEntry(const TDF_Label& label) {
+    TCollection_AsciiString entry;
+    TDF_Tool::Entry(label, entry);
+    return entry.ToCString();
+}
+
+bool hasStepGeometry(const TopoDS_Shape& shape) {
+    return !shape.IsNull() && (TopExp_Explorer(shape, TopAbs_FACE).More() ||
+                               TopExp_Explorer(shape, TopAbs_EDGE).More() ||
+                               TopExp_Explorer(shape, TopAbs_VERTEX).More());
+}
+
+// Only an empty source qualifies as a geometryless prototype. Once topology
+// exists, any failed conversion or regeneration is a failed definition.
+template<class Convert>
+bool convertStepPrototype(const TDF_Label& prototype, const std::string& name,
+                          StepImportReport& report, bool first, Convert convert) {
+    if (first) ++report.sourceDefinitions;
+    std::string failure;
+    try {
+        const auto shape = XCAFDoc_ShapeTool::GetShape(prototype);
+        if (!hasStepGeometry(shape)) {
+            if (first) {
+                ++report.skippedEmptyPrototypes;
+                stepWarning(report, "Skipped geometryless STEP prototype " + name);
+            }
+            return false;
+        }
+        convert(shape);
+        if (first) ++report.importedDefinitions;
+        return true;
+    } catch (const Standard_Failure& ex) {
+        failure = ex.GetMessageString() ? ex.GetMessageString() : "OCCT conversion exception";
+    } catch (const std::exception& ex) {
+        failure = ex.what();
+    }
+    if (first) ++report.failedDefinitions;
+    stepWarning(report, "Could not import STEP " + std::string(first ? "definition " : "occurrence ") +
+                name + " (" + stepEntry(prototype) + "): " + failure);
+    return false;
+}
+
 void collectStepBody(const occ::handle<XCAFDoc_ColorTool>& colors, const TDF_Label& prototype,
                      const TopoDS_Shape& shape, const TopLoc_Location& location, const std::string& name,
                      std::optional<ColorRgba> color, const std::optional<ColorRgba>& inheritedColor,
-                     bool instanceOverride, std::vector<ImportedStepItem>& items) {
-    if (shape.IsNull()) return;
-    const auto styles = prototypeStyles(colors,prototype,shape);
+                     bool instanceOverride, std::vector<ImportedStepItem>& items, bool readBodyNames = false) {
+    const auto before = items.size();
+    const auto styles = prototypeStyles(colors, prototype, shape, readBodyNames);
     collectStyledBodies(styles,shape,shape,location,name,color ? color : inheritedColor,instanceOverride,items);
+    items.erase(std::remove_if(items.begin() + before, items.end(), [](const ImportedStepItem& item) {
+        return item.body.isNull() || !hasStepGeometry(item.body.shape());
+    }), items.end());
+    if (items.size() == before) throw std::runtime_error("Non-empty shape conversion produced no bodies");
 }
 
-void collectXcafItemsRecursive(const occ::handle<XCAFDoc_ShapeTool>& shapes,
+void collectXcafItemsRecursive(std::map<std::string, bool>& definitions, StepImportReport& report,
                                const occ::handle<XCAFDoc_ColorTool>& colors, const TDF_Label& label,
                                const TopLoc_Location& parentLocation, const std::string& inheritedName,
-                               const std::optional<ColorRgba>& inheritedColor, std::vector<ImportedStepItem>& items) {
+                               const std::optional<ColorRgba>& inheritedColor, std::vector<ImportedStepItem>& items,
+                               bool readBodyNames = false) {
     TDF_Label prototype = label;
     TopLoc_Location location = parentLocation;
     auto color = readXcafColor(colors, label);
     bool instanceOverride = false;
     std::string name = readLabelName(label);
-    if (XCAFDoc_ShapeTool::IsReference(label) && XCAFDoc_ShapeTool::GetReferredShape(label, prototype)) {
+    if (XCAFDoc_ShapeTool::IsReference(label)) {
+        if (!XCAFDoc_ShapeTool::GetReferredShape(label, prototype)) {
+            ++report.sourceOccurrences;
+            stepWarning(report, "Unresolved STEP occurrence " + stepEntry(label));
+            return;
+        }
         location = parentLocation * XCAFDoc_ShapeTool::GetLocation(label);
-        const TopoDS_Shape instance = XCAFDoc_ShapeTool::GetShape(label).Moved(parentLocation);
+        const auto instance = XCAFDoc_ShapeTool::GetShape(label);
         Quantity_ColorRGBA instanceColor;
         for (const auto type : kStepColorTypes) {
-            if (colors->GetInstanceColor(instance, type, instanceColor)) {
+            if (!instance.IsNull() && colors->GetInstanceColor(instance.Moved(parentLocation), type, instanceColor)) {
                 color = fromXcafColor(instanceColor);
                 break;
             }
@@ -3205,13 +4112,23 @@ void collectXcafItemsRecursive(const occ::handle<XCAFDoc_ShapeTool>& shapes,
     if (XCAFDoc_ShapeTool::IsAssembly(prototype) && XCAFDoc_ShapeTool::GetComponents(prototype, children, false)
         && !children.IsEmpty()) {
         for (const auto& child : children) {
-            collectXcafItemsRecursive(shapes, colors, child, location, name, color ? color : inheritedColor, items);
+            collectXcafItemsRecursive(definitions, report, colors, child, location, name,
+                                      color ? color : inheritedColor, items, readBodyNames);
         }
         return;
     }
-    const TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(prototype);
-    if (!shape.IsNull()) {
-        collectStepBody(colors, prototype, shape, location, name, color, inheritedColor, instanceOverride, items);
+    ++report.sourceOccurrences;
+    const auto [it, first] = definitions.try_emplace(stepEntry(prototype), false);
+    if (!first && !it->second) return;
+    const auto before = items.size();
+    if (convertStepPrototype(prototype, name, report, first, [&](const TopoDS_Shape& shape) {
+            collectStepBody(colors, prototype, shape, location, name, color, inheritedColor, instanceOverride,
+                            items, readBodyNames);
+        })) {
+        it->second = true;
+        ++report.importedOccurrences;
+    } else {
+        items.resize(before);
     }
 }
 
@@ -3226,10 +4143,9 @@ RigidTransform rigidPlacement(const TopLoc_Location& location) {
 
 struct HierarchyReader {
     StepHierarchyImportResult& result;
-    occ::handle<XCAFDoc_ShapeTool> shapes;
+    StepImportReport& report;
     occ::handle<XCAFDoc_ColorTool> colors;
     std::map<std::string, std::shared_ptr<PartDocument>> prototypes;
-    std::set<std::string> emptyPrototypes;
 
     void visit(const TDF_Label& label, SafeTag parent, const TopLoc_Location& parentLocation,
                bool omitRoot, std::optional<ColorRgba> inherited) {
@@ -3237,14 +4153,17 @@ struct HierarchyReader {
         TopLoc_Location local;
         std::optional<ColorRgba> overrideColor;
         if (XCAFDoc_ShapeTool::IsReference(label)) {
-            if (!XCAFDoc_ShapeTool::GetReferredShape(label, prototype))
+            if (!XCAFDoc_ShapeTool::GetReferredShape(label, prototype)) {
+                ++report.sourceOccurrences;
+                stepWarning(report, "Unresolved STEP occurrence " + stepEntry(label));
                 return;
+            }
             local = XCAFDoc_ShapeTool::GetLocation(label);
             overrideColor = readXcafColor(colors, label);
-            const auto instance = XCAFDoc_ShapeTool::GetShape(label).Moved(parentLocation);
+            const auto instance = XCAFDoc_ShapeTool::GetShape(label);
             Quantity_ColorRGBA rgba;
             for (auto type : kStepColorTypes) {
-                if (colors->GetInstanceColor(instance, type, rgba)) {
+                if (!instance.IsNull() && colors->GetInstanceColor(instance.Moved(parentLocation), type, rgba)) {
                     overrideColor = fromXcafColor(rgba);
                     break;
                 }
@@ -3261,7 +4180,10 @@ struct HierarchyReader {
             const bool createdSubAssy = (!omitRoot || !local.IsIdentity());
             if (createdSubAssy) {
                 parent = result.assembly->createSubAssemblyNode(name, parent);
-                if (!parent) return;
+                if (!parent) {
+                    stepWarning(report, "Failed to create STEP subassembly " + name);
+                    return;
+                }
                 result.assembly->componentsMut().back().transform = rigidPlacement(local);
             }
             const std::size_t beforeChildren = result.assembly->components().size();
@@ -3274,53 +4196,46 @@ struct HierarchyReader {
             return;
         }
 
-        TCollection_AsciiString entry;
-        TDF_Tool::Entry(prototype, entry);
-        const std::string protoKey(entry.ToCString());
-        if (emptyPrototypes.contains(protoKey)) return;
-
-        auto& part = prototypes[protoKey];
-        if (!part) {
-            const TopoDS_Shape protoShape = XCAFDoc_ShapeTool::GetShape(prototype);
+        ++report.sourceOccurrences;
+        const auto [it, first] = prototypes.try_emplace(stepEntry(prototype));
+        auto& part = it->second;
+        if (prototypeName.empty()) prototypeName = name;
+        if (first) convertStepPrototype(prototype, prototypeName, report, true, [&](const TopoDS_Shape& protoShape) {
             std::vector<ImportedStepItem> items;
-            if (!protoShape.IsNull()) {
-                collectStepBody(colors, prototype, protoShape,
-                                {}, prototypeName.empty() ? name : prototypeName,
-                                readXcafColor(colors, prototype), {}, false, items);
-            }
-            std::erase_if(items, [](const ImportedStepItem& it) {
-                return it.body.isNull() ||
-                       (it.body.faceCount() == 0 && it.body.edgeCount() == 0 && it.body.vertexCount() == 0);
-            });
-            if (items.empty()) {
-                prototypes.erase(protoKey);
-                emptyPrototypes.insert(protoKey);
-                return;
-            }
-            auto candidate = std::make_shared<PartDocument>(prototypeName.empty() ? name : prototypeName);
+            collectStepBody(colors, prototype, protoShape, {}, prototypeName, readXcafColor(colors, prototype),
+                            {}, false, items);
+            auto candidate = std::make_shared<PartDocument>(prototypeName);
             for (auto& item : items) {
                 FeatureRecord feature;
                 feature.kind = FeatureKind::ImportedBody;
                 feature.name = item.name;
                 feature.importedSourceBody = std::move(item.body);
                 auto tag = candidate->addFeature(std::move(feature), false);
+                if (!tag) throw std::runtime_error("Cannot create imported body feature");
                 auto props = candidate->layers().objectProps(tag);
                 props.hasCustomColor = item.hasColor;
                 props.color = item.color;
                 props.faceColors = std::move(item.faceColors);
                 candidate->layers().setObjectProps(tag, props);
             }
-            if (candidate->regenerateAll(nullptr) != ErrorCode::Ok || candidate->activeBodies().empty()) {
-                prototypes.erase(protoKey);
-                emptyPrototypes.insert(protoKey);
-                return;
+            std::string error;
+            if (const auto status = candidate->regenerateAll(&error); status != ErrorCode::Ok) {
+                if (error.empty()) error = "error code " + std::to_string(static_cast<std::uint32_t>(status));
+                throw std::runtime_error("Geometry rebuild failed: " + error);
             }
+            if (candidate->activeBodies().empty())
+                throw std::runtime_error("Geometry rebuild produced no active bodies");
             candidate->recenterDefaultDatumCsysToGeometry(false);
+            result.uniqueParts.push_back(candidate);
             part = std::move(candidate);
-            result.uniqueParts.push_back(part);
-        }
-        if (!result.assembly->addComponentUnder(parent,part,name,rigidPlacement(local)))
+        });
+        // An absent cached part has already been diagnosed on its first occurrence.
+        if (!part) return;
+        if (!result.assembly->addComponentUnder(parent,part,name,rigidPlacement(local))) {
+            stepWarning(report, "Failed to place STEP occurrence " + name);
             return;
+        }
+        ++report.importedOccurrences;
         if (overrideColor) {
             auto& occurrence = result.assembly->componentsMut().back();
             occurrence.overrideColor = *overrideColor;
@@ -3346,115 +4261,80 @@ std::string sanitizeObjToken(const std::string& raw, std::size_t fallbackIdx) {
     return out;
 }
 
-} // namespace
+StepResult readPlainStep(const std::string& filePath, StepImportReport& report) {
+    STEPControl_Reader reader;
+    const auto status = reader.ReadFile(filePath.c_str());
+    if (status == IFSelect_RetStop)
+        return stepFailure(report, ErrorCode::IoError, "STEP import cancelled", StepImportStatus::Cancelled);
+    if (status != IFSelect_RetDone)
+        return stepFailure(report, ErrorCode::IoError, "Failed to parse STEP file");
 
-Result<std::vector<ImportedStepItem>> CadExchange::importStep(const std::string& filePath) {
-    if (filePath.empty() || !std::filesystem::exists(toFsPath(filePath))) {
-        return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "STEP file does not exist: " + filePath);
+    if (report.detectedLengthUnit.empty()) readStepUnits(reader, report);
+    else reader.SetSystemLengthUnit(1.0);
+    const int roots = reader.NbRootsForTransfer();
+    reader.TransferRoots();
+    StepHierarchyImportResult result;
+    for (int i = 1; i <= reader.NbShapes(); ++i) {
+        const auto& shape = reader.Shape(i);
+        if (shape.IsNull()) continue;
+        if (!hasStepGeometry(shape)) {
+            ++report.skippedEmptyPrototypes;
+            stepWarning(report, "Skipped geometryless STEP root " + std::to_string(i));
+            continue;
+        }
+        ImportedStepItem item;
+        item.name = "STEP_Body_" + std::to_string(i);
+        item.body = BrepBody(shape);
+        result.flatItems.push_back(std::move(item));
     }
-
-    try {
-        STEPControl_Controller::Init();
-
-        // 1. Primary path: XCAF STEP reader preserving part names, hierarchy, and colors
-        occ::handle<XCAFApp_Application> app = XCAFApp_Application::GetApplication();
-        occ::handle<TDocStd_Document> doc;
-        app->NewDocument("MDTV-XCAF", doc);
-
-        STEPCAFControl_Reader cafReader;
-        cafReader.SetColorMode(true);
-        cafReader.SetNameMode(true);
-        cafReader.SetLayerMode(false);
-        cafReader.SetSHUOMode(false);
-        cafReader.SetPropsMode(false);
-
-        if (cafReader.ReadFile(filePath.c_str()) == IFSelect_RetDone && cafReader.Transfer(doc)) {
-            occ::handle<XCAFDoc_ShapeTool> shapeTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
-            occ::handle<XCAFDoc_ColorTool> colorTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
-
-            NCollection_Sequence<TDF_Label> freeLabels;
-            shapeTool->GetFreeShapes(freeLabels);
-
-            std::vector<ImportedStepItem> items;
-            for (int i = 1; i <= freeLabels.Length(); ++i) {
-                collectXcafItemsRecursive(
-                    shapeTool,
-                    colorTool,
-                    freeLabels.Value(i),
-                    TopLoc_Location(),
-                    {},
-                    std::nullopt,
-                    items);
-            }
-            if (!doc.IsNull()) {
-                app->Close(doc);
-            }
-            if (!items.empty()) {
-                return Result<std::vector<ImportedStepItem>>::success(std::move(items));
-            }
-        } else if (!doc.IsNull()) {
-            app->Close(doc);
-        }
-
-        // 2. Fallback path: plain STEPControl_Reader
-        STEPControl_Reader plainReader;
-        if (plainReader.ReadFile(filePath.c_str()) != IFSelect_RetDone) {
-            return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "Failed to parse STEP file");
-        }
-        plainReader.TransferRoots();
-        const int nbShapes = plainReader.NbShapes();
-        std::vector<ImportedStepItem> fallbackItems;
-        for (int i = 1; i <= nbShapes; ++i) {
-            const TopoDS_Shape sh = plainReader.Shape(i);
-            if (sh.IsNull()) continue;
-            ImportedStepItem item;
-            item.name = "STEP_Body_" + std::to_string(i);
-            item.body = BrepBody(sh);
-            fallbackItems.push_back(std::move(item));
-        }
-
-        if (fallbackItems.empty()) {
-            return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::InvalidOutput, "STEP file contained no valid B-Rep shapes");
-        }
-        return Result<std::vector<ImportedStepItem>>::success(std::move(fallbackItems));
-    } catch (const Standard_Failure& ex) {
-        return Result<std::vector<ImportedStepItem>>::failure(
-            ErrorCode::IoError,
-            std::string("OCCT STEP import exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : ""));
-    }
+    // Only root-level information is available on the plain reader path.
+    report.importedDefinitions = report.importedOccurrences = static_cast<int>(result.flatItems.size());
+    report.sourceDefinitions = report.sourceOccurrences = std::max(roots, reader.NbShapes());
+    report.failedDefinitions = report.sourceDefinitions - report.importedDefinitions - report.skippedEmptyPrototypes;
+    if (result.flatItems.empty())
+        return stepFailure(report, ErrorCode::InvalidOutput, "STEP file contained no valid B-Rep shapes");
+    stepWarning(report, "Used plain STEP roots. Names, colors, and occurrences may be incomplete.");
+    if (report.failedDefinitions)
+        stepWarning(report, "Failed to transfer " + std::to_string(report.failedDefinitions) + " STEP roots");
+    return StepResult::success(std::move(result));
 }
 
-Result<StepHierarchyImportResult> CadExchange::importStepHierarchy(const std::string& filePath) {
-    using Import = Result<StepHierarchyImportResult>;
+StepResult readStepFile(const std::string& filePath, bool preserveHierarchy, StepImportReport& report) {
+    report = {};
+    report.detectedLengthUnit.clear();
+    report.unitScaleToMm = 0.0;
     try {
         const auto path = toFsPath(filePath);
-        if (!std::filesystem::exists(path)) return Import::failure(ErrorCode::IoError, "STEP file does not exist");
+        if (filePath.empty() || !std::filesystem::exists(path))
+            return stepFailure(report, ErrorCode::IoError, "STEP file does not exist: " + filePath);
         STEPControl_Controller::Init();
         STEPCAFControl_Reader reader;
         reader.SetColorMode(true);
         reader.SetNameMode(true);
         reader.SetLayerMode(false);
-        reader.SetSHUOMode(false);
+        reader.SetSHUOMode(true);
         reader.SetPropsMode(false);
-        if (reader.ReadFile(filePath.c_str()) != IFSelect_RetDone)
-            return Import::failure(ErrorCode::IoError, "Failed to parse STEP file");
-        auto app = XCAFApp_Application::GetApplication();
-        occ::handle<TDocStd_Document> doc;
-        app->NewDocument("MDTV-XCAF", doc);
-        struct CloseDocument {
-            occ::handle<XCAFApp_Application> app;
-            occ::handle<TDocStd_Document> doc;
-            ~CloseDocument() { app->Close(doc); }
-        } close{app, doc};
-        if (!reader.Transfer(doc)) return Import::failure(ErrorCode::InvalidOutput, "STEP transfer failed");
-        auto shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
-        auto colors = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+        const auto status = reader.ReadFile(filePath.c_str());
+        if (status == IFSelect_RetStop)
+            return stepFailure(report, ErrorCode::IoError, "STEP import cancelled", StepImportStatus::Cancelled);
+        if (status != IFSelect_RetDone) {
+            if (!preserveHierarchy) return readPlainStep(filePath, report);
+            return stepFailure(report, ErrorCode::IoError, "Failed to parse STEP file");
+        }
+        readStepUnits(reader.ChangeReader(), report);
+        XcafExchangeDocument document;
+        if (!reader.Transfer(document.doc)) {
+            if (!preserveHierarchy) return readPlainStep(filePath, report);
+            return stepFailure(report, ErrorCode::InvalidOutput, "STEP transfer failed");
+        }
+        const auto shapes = XCAFDoc_DocumentTool::ShapeTool(document.doc->Main());
+        const auto colors = XCAFDoc_DocumentTool::ColorTool(document.doc->Main());
         NCollection_Sequence<TDF_Label> roots;
         shapes->GetFreeShapes(roots);
-        if (roots.IsEmpty()) return Import::failure(ErrorCode::InvalidOutput, "STEP contains no root product");
+        if (roots.IsEmpty()) return readPlainStep(filePath, report);
 
         StepHierarchyImportResult result;
-        result.isAssemblyStructure = std::any_of(roots.begin(), roots.end(), [](const TDF_Label& root) {
+        result.isAssemblyStructure = preserveHierarchy && std::any_of(roots.begin(), roots.end(), [](const TDF_Label& root) {
             return XCAFDoc_ShapeTool::IsAssembly(root) || XCAFDoc_ShapeTool::IsReference(root) ||
                    XCAFDoc_ShapeTool::NbComponents(root) > 0;
         });
@@ -3466,6 +4346,7 @@ Result<StepHierarchyImportResult> CadExchange::importStepHierarchy(const std::st
             bool hasOccurrence = false;
             for (int i = 1; i <= model->NbEntities() && products <= 1 && !hasOccurrence; ++i) {
                 const auto& entity = model->Value(i);
+                if (entity.IsNull()) continue;
                 if (entity->IsKind(STANDARD_TYPE(StepBasic_Product))) ++products;
                 else if (entity->IsKind(STANDARD_TYPE(StepRepr_AssemblyComponentUsage))) hasOccurrence = true;
             }
@@ -3474,37 +4355,178 @@ Result<StepHierarchyImportResult> CadExchange::importStepHierarchy(const std::st
         if (result.isAssemblyStructure) {
             const auto stem = path.stem().u8string();
             result.assembly = std::make_shared<AssemblyDocument>(std::string(stem.begin(), stem.end()));
-            HierarchyReader hierarchy{result, shapes, colors, {}, {}};
+            HierarchyReader hierarchy{result, report, colors, {}};
             for (const auto& root : roots) hierarchy.visit(root, kNullTag, {}, roots.Length() == 1, {});
-            if (result.uniqueParts.empty()) {
-                result.assembly.reset();
-                result.isAssemblyStructure = false;
-                for (const auto& root : roots)
-                    collectXcafItemsRecursive(shapes, colors, root, {}, {}, {}, result.flatItems);
-                if (result.flatItems.empty()) {
-                    auto flatFallback = CadExchange::importStep(filePath);
-                    if (!flatFallback.ok()) return Import::failure(flatFallback.code, flatFallback.message);
-                    result.flatItems = std::move(*flatFallback.value);
-                }
-            } else {
-                result.assembly->recenterReferenceCsysToGeometry();
-            }
+            if (report.importedOccurrences > 0) result.assembly->recenterReferenceCsysToGeometry();
         } else {
+            std::map<std::string, bool> definitions;
             for (const auto& root : roots)
-                collectXcafItemsRecursive(shapes, colors, root, {}, {}, {}, result.flatItems);
-            if (result.flatItems.empty()) {
-                auto flatFallback = CadExchange::importStep(filePath);
-                if (!flatFallback.ok()) return Import::failure(flatFallback.code, flatFallback.message);
-                result.flatItems = std::move(*flatFallback.value);
-            }
+                collectXcafItemsRecursive(definitions, report, colors, root, {}, {}, {}, result.flatItems);
         }
-        return Import::success(std::move(result));
+        if (report.importedOccurrences == 0) {
+            // A flat retry must never hide a failed regeneration of a non-empty prototype.
+            if (!report.sourceDefinitions && !report.sourceOccurrences) return readPlainStep(filePath, report);
+            return stepFailure(report, ErrorCode::InvalidOutput, "No STEP occurrence could be imported");
+        }
+        return StepResult::success(std::move(result));
     } catch (const Standard_Failure& ex) {
-        return Import::failure(ErrorCode::IoError, ex.GetMessageString() ? ex.GetMessageString() : "STEP error");
+        return stepFailure(report, ErrorCode::IoError,
+                                       ex.GetMessageString() ? ex.GetMessageString() : "STEP error");
     } catch (const std::exception& ex) {
-        return Import::failure(ErrorCode::InvalidOutput, ex.what());
+        return stepFailure(report, ErrorCode::InvalidOutput, ex.what());
     }
 }
+
+} // namespace
+
+Result<std::vector<ImportedStepItem>> CadExchange::importStep(const std::string& filePath, StepImportReport* reportOut) {
+    using Import = Result<std::vector<ImportedStepItem>>;
+    StepImportReport local;
+    auto result = readStepFile(filePath, false, reportOut ? *reportOut : local);
+    if (!result.ok()) return Import::failure(result.code, std::move(result.message));
+    return Import::success(std::move(result.value->flatItems));
+}
+
+Result<StepHierarchyImportResult> CadExchange::importStepToAssembly(const std::string& filePath,
+                                                                   StepImportReport* reportOut) {
+    StepImportReport local;
+    return readStepFile(filePath, true, reportOut ? *reportOut : local);
+}
+
+Result<StepHierarchyImportResult> CadExchange::importStepHierarchy(const std::string& filePath,
+                                                                  StepImportReport* reportOut) {
+    return importStepToAssembly(filePath, reportOut);
+}
+
+namespace {
+
+DESTEP_Parameters stepWriteParameters(StepSchemaVersion schema) {
+    STEPControl_Controller::Init();
+    DESTEP_Parameters params;
+    params.InitFromStatic();
+    // Keep schema and units local to the transfer, including simultaneous exports.
+    params.WriteSchema = schema == StepSchemaVersion::AP203 ? DESTEP_Parameters::WriteMode_StepSchema_AP203
+        : schema == StepSchemaVersion::AP214 ? DESTEP_Parameters::WriteMode_StepSchema_AP214CD
+        : DESTEP_Parameters::WriteMode_StepSchema_AP242DIS;
+    params.WriteAssembly = DESTEP_Parameters::WriteMode_Assembly_Auto;
+    params.WriteUnit = UnitsMethods_LengthUnit_Millimeter;
+    params.WriteColor = true;
+    params.WriteName = true;
+    return params;
+}
+
+void setStepHeader(STEPControl_Writer& writer) {
+    const auto model = writer.Model();
+    APIHeaderSection_MakeHeader header(model);
+    header.SetAuthorValue(1, new TCollection_HAsciiString("RuGong"));
+    header.SetOrganizationValue(1, new TCollection_HAsciiString(brand::kStudioEn));
+    const auto product = std::string(brand::kProductEn) + " " + brand::version();
+    header.SetOriginatingSystem(new TCollection_HAsciiString(product.c_str()));
+    header.SetAuthorisation(new TCollection_HAsciiString("Copyright (C) 2026 RuGong Studio. All rights reserved."));
+    header.Apply(model);
+}
+
+Quantity_ColorRGBA xcafColor(ColorRgba color) {
+    const Quantity_Color rgb(std::clamp(color.r, 0.0f, 1.0f), std::clamp(color.g, 0.0f, 1.0f),
+                             std::clamp(color.b, 0.0f, 1.0f), Quantity_TOC_sRGB);
+    return Quantity_ColorRGBA(rgb, std::clamp(color.a, 0.0f, 1.0f));
+}
+
+void setXcafName(const TDF_Label& label, const std::string& name) {
+    if (label.IsNull()) throw std::runtime_error("Could not create XCAF label for " + name);
+    TDataStd_Name::Set(label, TCollection_ExtendedString(name.c_str(), true));
+}
+
+struct XcafExportDocument : XcafExchangeDocument {
+    occ::handle<XCAFDoc_ShapeTool> shapes = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+    occ::handle<XCAFDoc_ColorTool> colors = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+    ShapeMap writtenBodies;
+
+    TopoDS_Shape distinctBody(TopoDS_Shape body) {
+        // Only distinct definitions sharing the same shape need separate style
+        // identities. Occurrences never pass through this path.
+        if (writtenBodies.Contains(body)) body = BRepBuilderAPI_Copy(body).Shape();
+        writtenBodies.Add(body);
+        return body;
+    }
+
+    TDF_Label definition(const TopoDS_Shape& shape, const std::string& name) {
+        // AddShape can turn a located body into a reference. Keep an explicit
+        // simple definition so subshape labels attach to the intended product.
+        const auto label = shapes->NewShape();
+        shapes->SetShape(label, shape);
+        setXcafName(label, name);
+        return label;
+    }
+
+    void setColor(const TDF_Label& label, ColorRgba color) {
+        const auto rgba = xcafColor(color);
+        colors->SetColor(label, rgba, XCAFDoc_ColorGen);
+        colors->SetColor(label, rgba, XCAFDoc_ColorSurf);
+    }
+
+    template<class FaceColors>
+    void setFaces(const TDF_Label& label, const TopoDS_Shape& body, const FaceColors& faceColors) {
+        if (faceColors.empty()) return;
+        const auto product = XCAFDoc_ShapeTool::GetShape(label);
+        ShapeMap faces;
+        TopExp::MapShapes(body, TopAbs_FACE, faces);
+        for (const auto& [index, color] : faceColors) {
+            if (index < 1 || index > faces.Extent())
+                throw std::invalid_argument("XCAF face color index out of range: " + std::to_string(index));
+            const auto face = faces(index).IsSame(product) ? label : shapes->AddSubShape(label, faces(index));
+            if (face.IsNull()) throw std::runtime_error("Cannot attach XCAF face color");
+            colors->SetColor(face, xcafColor(color), XCAFDoc_ColorSurf);
+        }
+    }
+};
+
+struct StepExportDocument : XcafExportDocument {
+    TDF_Label addPrototype(const StepExportPrototype& part) {
+        if (part.bodies.empty() || part.bodyFaceColors.size() > part.bodies.size())
+            throw std::invalid_argument("Invalid STEP body list for " + part.prototypeId);
+        std::vector<TopoDS_Shape> bodies;
+        bodies.reserve(part.bodies.size());
+        for (const auto& body : part.bodies) {
+            if (body.isNull() || !hasStepGeometry(body.shape()) || hasMissingSurface(body))
+                throw std::invalid_argument("Missing STEP prototype geometry for " + part.prototypeId);
+            bodies.push_back(distinctBody(body.shape()));
+        }
+        TopoDS_Shape product = bodies.front();
+        if (bodies.size() > 1 || !product.Location().IsIdentity()) {
+            BRep_Builder builder;
+            TopoDS_Compound compound;
+            builder.MakeCompound(compound);
+            for (const auto& body : bodies) builder.Add(compound, body);
+            product = compound;
+        }
+        const auto label = definition(product, part.partName.empty() ? part.prototypeId : part.partName);
+        if (part.hasBaseColor) setColor(label, part.baseColor);
+        for (std::size_t i = 0; i < part.bodyFaceColors.size(); ++i)
+            setFaces(label, bodies[i], part.bodyFaceColors[i]);
+        return label;
+    }
+
+    bool write(ExchangeOutput& output, const DESTEP_Parameters& params, const TDF_Label& root = {}) {
+        shapes->UpdateAssemblies();
+        STEPCAFControl_Writer writer;
+        writer.SetColorMode(true);
+        writer.SetNameMode(true);
+        writer.SetSHUOMode(true);
+        // Transferring the assembly root excludes unused catalogue definitions.
+        const bool transferred = root.IsNull() ? writer.Transfer(doc, params, STEPControl_AsIs)
+                                               : writer.Transfer(root, params, STEPControl_AsIs);
+        if (!transferred) return false;
+        setStepHeader(writer.ChangeWriter());
+        auto out = output.open();
+        if (writer.WriteStream(out) != IFSelect_RetDone) return false;
+        output.finish(out);
+        output.publish();
+        return true;
+    }
+};
+
+} // namespace
 
 ErrorCode CadExchange::exportStep(
     const std::string& filePath,
@@ -3519,117 +4541,30 @@ ErrorCode CadExchange::exportStep(
         return ErrorCode::IoError;
     }
 
-    const char* schemaStr = "AP242DIS";
-    DESTEP_Parameters::WriteMode_StepSchema schemaMode = DESTEP_Parameters::WriteMode_StepSchema_AP242DIS;
-    switch (schema) {
-        case StepSchemaVersion::AP203:
-            schemaStr = "AP203";
-            schemaMode = DESTEP_Parameters::WriteMode_StepSchema_AP203;
-            break;
-        case StepSchemaVersion::AP214:
-            schemaStr = "AP214CD";
-            schemaMode = DESTEP_Parameters::WriteMode_StepSchema_AP214CD;
-            break;
-        case StepSchemaVersion::AP242:
-            schemaStr = "AP242DIS";
-            schemaMode = DESTEP_Parameters::WriteMode_StepSchema_AP242DIS;
-            break;
-    }
-
     try {
-        STEPControl_Controller::Init();
-        Interface_Static::SetCVal("write.step.schema", schemaStr);
-        Interface_Static::SetCVal("write.step.unit", "MM");
-
+        const auto stepParams = stepWriteParameters(schema);
         std::vector<std::pair<const ImportedStepItem*, BrepBody>> placedBodies;
         for (const ImportedStepItem& item : items) {
             if (item.body.isNull()) continue;
             BrepBody placed = isRigidIdentity(item.placement) ? item.body : item.body.transformed(item.placement);
-            if (!placed.isNull()) {
-                placedBodies.emplace_back(&item, std::move(placed));
-            }
+            if (placed.isNull()) throw std::runtime_error("Cannot place STEP body for export");
+            placedBodies.emplace_back(&item, std::move(placed));
         }
         if (placedBodies.empty()) {
             if (errorOut) *errorOut = "No non-null B-Rep bodies to export";
             return ErrorCode::InvalidInput;
         }
 
-        // 1. Primary path: XCAF STEP writer preserving names and RGB colors
-        occ::handle<XCAFApp_Application> app = XCAFApp_Application::GetApplication();
-        occ::handle<TDocStd_Document> doc;
-        app->NewDocument("MDTV-XCAF", doc);
-
-        occ::handle<XCAFDoc_ShapeTool> shapeTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
-        occ::handle<XCAFDoc_ColorTool> colorTool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
-
-        NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> writtenShapes;
+        StepExportDocument document;
         for (std::size_t idx = 0; idx < placedBodies.size(); ++idx) {
-            const ImportedStepItem& src = *placedBodies[idx].first;
-            TopoDS_Shape sh = placedBodies[idx].second.shape();
-            if (writtenShapes.Contains(sh)) sh = BRepBuilderAPI_Copy(sh).Shape();
-            writtenShapes.Add(sh);
-
-            const TDF_Label shapeLabel = shapeTool->AddShape(sh, false, false);
-            const std::string partName = src.name.empty() ? ("Part_" + std::to_string(idx + 1)) : src.name;
-            TDataStd_Name::Set(shapeLabel, TCollection_ExtendedString(partName.c_str(), true));
-
-            auto xcafColor = [](ColorRgba color) {
-                const Quantity_Color qCol(
-                    std::clamp(static_cast<double>(color.r), 0.0, 1.0),
-                    std::clamp(static_cast<double>(color.g), 0.0, 1.0),
-                    std::clamp(static_cast<double>(color.b), 0.0, 1.0),
-                    Quantity_TOC_sRGB);
-                return Quantity_ColorRGBA(qCol, std::clamp(color.a, 0.0f, 1.0f));
-            };
-            if (src.hasColor) {
-                const auto rgba = xcafColor(src.color);
-                colorTool->SetColor(shapeLabel, rgba, XCAFDoc_ColorGen);
-                colorTool->SetColor(shapeLabel, rgba, XCAFDoc_ColorSurf);
-            }
-            if (!src.faceColors.empty()) {
-                ShapeMap faces;
-                TopExp::MapShapes(sh,TopAbs_FACE,faces);
-                for (const auto& [index,color] : src.faceColors) {
-                    if (index < 1 || index > faces.Extent()) continue;
-                    auto label = shapeTool->AddSubShape(shapeLabel,faces(index));
-                    if (!label.IsNull()) colorTool->SetColor(label,xcafColor(color),XCAFDoc_ColorSurf);
-                }
-            }
+            const auto& src = *placedBodies[idx].first;
+            const auto shape = document.distinctBody(placedBodies[idx].second.shape());
+            const auto label = document.definition(shape, src.name.empty() ? "Part_" + std::to_string(idx+1) : src.name);
+            if (src.hasColor) document.setColor(label, src.color);
+            document.setFaces(label, shape, src.faceColors);
         }
-        shapeTool->UpdateAssemblies();
-
-        DESTEP_Parameters stepParams;
-        stepParams.InitFromStatic();
-        stepParams.WriteSchema = schemaMode;
-        stepParams.WriteUnit = UnitsMethods_LengthUnit_Millimeter;
-        stepParams.WriteColor = true;
-        stepParams.WriteName = true;
-
-        STEPCAFControl_Writer cafWriter;
-        cafWriter.SetColorMode(true);
-        cafWriter.SetNameMode(true);
-
-        auto setStepHeader = [](STEPControl_Writer& writer) {
-            const auto model = writer.Model();
-            APIHeaderSection_MakeHeader header(model);
-            header.SetAuthorValue(1, new TCollection_HAsciiString("RuGong"));
-            header.SetOrganizationValue(1, new TCollection_HAsciiString(brand::kStudioEn));
-            const auto product = std::string(brand::kProductEn) + " " + brand::version();
-            header.SetOriginatingSystem(new TCollection_HAsciiString(product.c_str()));
-            header.SetAuthorisation(new TCollection_HAsciiString("Copyright (C) 2026 RuGong Studio. All rights reserved."));
-            header.Apply(model);
-        };
-        bool cafOk = cafWriter.Transfer(doc, stepParams, STEPControl_AsIs);
-        if (cafOk) {
-            setStepHeader(cafWriter.ChangeWriter());
-            cafOk = cafWriter.Write(filePath.c_str()) == IFSelect_RetDone;
-        }
-        if (!doc.IsNull()) {
-            app->Close(doc);
-        }
-        if (cafOk) {
-            return ErrorCode::Ok;
-        }
+        ExchangeOutput output(toFsPath(filePath));
+        if (document.write(output, stepParams)) return ErrorCode::Ok;
         if (std::any_of(placedBodies.begin(), placedBodies.end(), [](const auto& entry) {
                 return entry.first->hasColor || !entry.first->faceColors.empty();
             })) {
@@ -3639,7 +4574,6 @@ ErrorCode CadExchange::exportStep(
 
         // 2. Fallback path: STEPControl_Writer
         STEPControl_Writer plainWriter;
-        Interface_Static::SetCVal("write.step.schema", schemaStr);
         for (const auto& entry : placedBodies) {
             if (plainWriter.Transfer(entry.second.shape(), STEPControl_AsIs, stepParams) != IFSelect_RetDone) {
                 if (errorOut) *errorOut = "STEPControl_Writer shape transfer failed";
@@ -3647,26 +4581,142 @@ ErrorCode CadExchange::exportStep(
             }
         }
         setStepHeader(plainWriter);
-        if (plainWriter.Write(filePath.c_str()) != IFSelect_RetDone) {
+        auto out = output.open();
+        if (plainWriter.WriteStream(out) != IFSelect_RetDone) {
             if (errorOut) *errorOut = "STEPControl_Writer failed writing output file";
             return ErrorCode::IoError;
         }
+        output.finish(out);
+        output.publish();
         return ErrorCode::Ok;
+    } catch (const std::invalid_argument& ex) {
+        if (errorOut) *errorOut = ex.what();
+        return ErrorCode::InvalidInput;
     } catch (const Standard_Failure& ex) {
         if (errorOut) {
             *errorOut = std::string("OCCT STEP export exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "");
         }
         return ErrorCode::IoError;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = ex.what();
+        return ErrorCode::IoError;
+    }
+}
+
+ErrorCode CadExchange::exportStepHierarchy(
+    const std::string& filePath, const std::string& rootAssemblyName,
+    const std::vector<StepExportPrototype>& prototypes,
+    const std::vector<StepExportOccurrence>& occurrences,
+    StepSchemaVersion schema, std::string* errorOut) {
+    auto fail = [&](ErrorCode code, const std::string& message) {
+        if (errorOut) *errorOut = message;
+        return code;
+    };
+    if (filePath.empty() || prototypes.empty() || occurrences.empty())
+        return fail(ErrorCode::InvalidInput, "STEP assembly requires a path, prototypes and occurrences");
+    try {
+        std::unordered_map<std::string, TDF_Label> definitions;
+        for (const auto& part : prototypes) {
+            if (part.prototypeId.empty() || !definitions.try_emplace(part.prototypeId).second)
+                return fail(ErrorCode::InvalidInput, "Missing or duplicate STEP prototype ID: " + part.prototypeId);
+        }
+
+        // Parents may follow their children in the input. Walk from the synthetic
+        // root first, before handing any references (especially cycles) to XCAF.
+        const std::size_t root = occurrences.size();
+        std::vector<std::vector<std::size_t>> children(root + 1);
+        for (std::size_t i = 0; i < root; ++i) {
+            const auto& occ = occurrences[i];
+            const int parent = occ.parentOccurrenceIndex;
+            if (parent < -1 || (parent >= 0 && (std::size_t(parent) >= root || !occurrences[parent].isSubAssembly)))
+                return fail(ErrorCode::InvalidInput, "Invalid STEP parent at occurrence " + std::to_string(i));
+            if (!validRigidPose(occ.localTransform))
+                return fail(ErrorCode::InvalidInput, "Non-rigid STEP placement at occurrence " + std::to_string(i));
+            if (!occ.isSubAssembly && !definitions.contains(occ.prototypeId))
+                return fail(ErrorCode::InvalidInput, "Unknown STEP prototype: " + occ.prototypeId);
+            children[parent == -1 ? root : std::size_t(parent)].push_back(i);
+        }
+        std::vector<std::size_t> order{root};
+        order.reserve(root + 1);
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            const auto i = order[k];
+            if (i != root && occurrences[i].isSubAssembly && children[i].empty())
+                return fail(ErrorCode::InvalidInput, "Empty STEP subassembly at occurrence " + std::to_string(i));
+            order.insert(order.end(), children[i].begin(), children[i].end());
+        }
+        if (order.size() != root + 1)
+            return fail(ErrorCode::InvalidInput, "Cyclic STEP occurrence hierarchy");
+
+        const auto params = stepWriteParameters(schema);
+        StepExportDocument document;
+        for (const auto& part : prototypes) definitions.at(part.prototypeId) = document.addPrototype(part);
+        std::vector<TDF_Label> assemblies(root + 1);
+        assemblies[root] = document.shapes->NewShape();
+        setXcafName(assemblies[root], rootAssemblyName.empty() ? "Assembly" : rootAssemblyName);
+        for (const auto parent : order) {
+            for (const auto i : children[parent]) {
+                const auto& occ = occurrences[i];
+                const auto name = !occ.instanceName.empty() ? occ.instanceName
+                    : (occ.isSubAssembly ? "Assembly_" + std::to_string(i+1) : occ.prototypeId);
+                TDF_Label target;
+                if (occ.isSubAssembly) {
+                    target = assemblies[i] = document.shapes->NewShape();
+                    setXcafName(target, name);
+                } else {
+                    target = definitions.at(occ.prototypeId);
+                }
+                auto location = rigidLocation(occ.localTransform);
+                // Preserve a distinct location key even at the origin. Otherwise
+                // shape-based style lookup can conflate the reference and prototype.
+                if (location.IsIdentity()) location = TopLoc_Location(new TopLoc_Datum3D());
+                const auto component = document.shapes->AddComponent(assemblies[parent], target, location);
+                setXcafName(component, name);
+                if (occ.hasOverrideColor) document.setColor(component, occ.overrideColor);
+            }
+        }
+        if (!ensureParentDirectory(filePath, errorOut)) return ErrorCode::IoError;
+        ExchangeOutput output(toFsPath(filePath));
+        if (!document.write(output, params, assemblies[root]))
+            return fail(ErrorCode::IoError, "XCAF failed to write STEP hierarchy");
+        return ErrorCode::Ok;
+    } catch (const std::invalid_argument& ex) {
+        return fail(ErrorCode::InvalidInput, ex.what());
+    } catch (const Standard_Failure& ex) {
+        return fail(ErrorCode::IoError, ex.GetMessageString() ? ex.GetMessageString() : "OCCT assembly export failed");
+    } catch (const std::exception& ex) {
+        return fail(ErrorCode::IoError, ex.what());
     }
 }
 
 Result<std::vector<ImportedStepItem>> CadExchange::importIges(const std::string& filePath) {
-    if (filePath.empty() || !std::filesystem::exists(toFsPath(filePath))) {
-        return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "IGES file does not exist: " + filePath);
-    }
-
     try {
+        if (filePath.empty() || !std::filesystem::exists(toFsPath(filePath)))
+            return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "IGES file does not exist: " + filePath);
         IGESControl_Controller::Init();
+        try {
+            IGESCAFControl_Reader caf;
+            caf.SetColorMode(true);
+            caf.SetNameMode(true);
+            caf.SetLayerMode(false);
+            XcafExchangeDocument document;
+            if (caf.ReadFile(filePath.c_str()) == IFSelect_RetDone && caf.Transfer(document.doc)) {
+                const auto shapes = XCAFDoc_DocumentTool::ShapeTool(document.doc->Main());
+                const auto colors = XCAFDoc_DocumentTool::ColorTool(document.doc->Main());
+                NCollection_Sequence<TDF_Label> roots;
+                shapes->GetFreeShapes(roots);
+                std::vector<ImportedStepItem> styled;
+                std::map<std::string, bool> definitions;
+                StepImportReport report;
+                for (const auto& root : roots)
+                    collectXcafItemsRecursive(definitions, report, colors, root, {}, {}, {}, styled, true);
+                if (!styled.empty() && !report.failedDefinitions &&
+                    report.importedOccurrences + report.skippedEmptyPrototypes == report.sourceOccurrences)
+                    return Result<std::vector<ImportedStepItem>>::success(std::move(styled));
+            }
+        } catch (const Standard_Failure&) {
+            // Some suppliers' presentation entities fail XCAF transfer. Retry
+            // geometry in an independent reader so failed labels cannot leak in.
+        }
         IGESControl_Reader reader;
         if (reader.ReadFile(filePath.c_str()) != IFSelect_RetDone) {
             return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "Failed to read IGES file");
@@ -3697,11 +4747,14 @@ Result<std::vector<ImportedStepItem>> CadExchange::importIges(const std::string&
         if (items.empty()) {
             return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::InvalidOutput, "IGES file contained no shapes");
         }
-        return Result<std::vector<ImportedStepItem>>::success(std::move(items));
+        return Result<std::vector<ImportedStepItem>>::success(
+            std::move(items), "IGES geometry imported using fallback reader without names or colors");
     } catch (const Standard_Failure& ex) {
         return Result<std::vector<ImportedStepItem>>::failure(
             ErrorCode::IoError,
             std::string("OCCT IGES import exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : ""));
+    } catch (const std::exception& ex) {
+        return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, ex.what());
     }
 }
 
@@ -3719,8 +4772,32 @@ ErrorCode CadExchange::exportIges(
 
     try {
         IGESControl_Controller::Init();
-        // Mode 1 = IGES 5.3 Manifold Solid B-Rep entities
-        IGESControl_Writer writer("MM", 1);
+        XcafExportDocument document;
+        XCAFDoc_DocumentTool::SetLengthUnit(document.doc, 1.0, UnitsMethods_LengthUnit_Millimeter);
+        NCollection_Sequence<TDF_Label> labels;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto& item = items[i];
+            if (item.body.isNull() || !hasStepGeometry(item.body.shape()) || hasMissingSurface(item.body)) {
+                if (errorOut) *errorOut = "Invalid IGES B-Rep at item " + std::to_string(i + 1);
+                return ErrorCode::InvalidInput;
+            }
+            const BrepBody placed = isRigidIdentity(item.placement) ? item.body : item.body.transformed(item.placement);
+            if (placed.isNull()) throw std::runtime_error("Cannot place IGES item " + std::to_string(i + 1));
+            const auto shape = document.distinctBody(placed.shape());
+            const auto label = document.definition(shape, item.name.empty() ? "IGES_Body_" + std::to_string(i+1) : item.name);
+            if (item.hasColor) document.setColor(label, item.color);
+            document.setFaces(label, shape, item.faceColors);
+            labels.Append(label);
+        }
+
+        IGESCAFControl_Writer writer;
+        // OCCT 8 exposes the explicit B-Rep mode constructor only on the base.
+        // Configure this fresh writer locally instead of changing process-wide
+        // write.iges.brep.mode. Face mode would discard the solid topology.
+        static_cast<IGESControl_Writer&>(writer) = IGESControl_Writer("MM", 1);
+        writer.SetColorMode(true);
+        writer.SetNameMode(true);
+        writer.SetLayerMode(false);
         auto& header = writer.Model()->ChangeGlobalSection();
         header.SetAuthorName(new TCollection_HAsciiString("RuGong"));
         header.SetCompanyName(new TCollection_HAsciiString(brand::kStudioEn));
@@ -3728,31 +4805,46 @@ ErrorCode CadExchange::exportIges(
         const occ::handle<TCollection_HAsciiString> system = new TCollection_HAsciiString(product.c_str());
         header.SetSendName(system);
         header.SetSystemId(system);
-        int addedCount = 0;
 
-        for (const ImportedStepItem& item : items) {
-            if (item.body.isNull()) continue;
-            const BrepBody placed = isRigidIdentity(item.placement) ? item.body : item.body.transformed(item.placement);
-            if (!placed.isNull() && writer.AddShape(placed.shape())) {
-                ++addedCount;
-            }
+        // NameMode writes both the eight-character directory label and the
+        // full 406/15 Name property read by IGESCAFControl_Reader.
+        if (!writer.Transfer(labels)) throw std::runtime_error("IGES XCAF transfer failed");
+        const auto& process = writer.TransferProcess();
+        if (writer.Model()->NbEntities() == 0 || process.IsNull() || !process->CheckList(true).IsEmpty(true))
+            throw std::runtime_error("Incomplete IGES geometry transfer");
+        // CAF transfer can succeed even when an individual AddShape failed.
+        for (int i = 1; i <= labels.Length(); ++i) {
+            const auto shape = XCAFDoc_ShapeTool::GetShape(labels.Value(i));
+            const auto mapper = TransferBRep::ShapeMapper(process, shape);
+            occ::handle<IGESData_IGESEntity> entity;
+            if (!process->FindTypedTransient(mapper, STANDARD_TYPE(IGESData_IGESEntity), entity) ||
+                entity.IsNull() || !writer.Model()->Number(entity))
+                throw std::runtime_error("Cannot transfer IGES item " + std::to_string(i));
+            if (!items[i-1].name.empty() && !entity->HasName())
+                throw std::runtime_error("Missing IGES name for item " + std::to_string(i));
+            if (items[i-1].hasColor && shape.ShapeType() == TopAbs_SOLID &&
+                entity->DefColor() != IGESData_DefValue && entity->DefColor() != IGESData_DefReference)
+                throw std::runtime_error("Missing IGES solid color for item " + std::to_string(i));
         }
-
-        if (addedCount == 0) {
-            if (errorOut) *errorOut = "No valid B-Rep shapes added to IGES writer";
-            return ErrorCode::InvalidInput;
-        }
-
-        writer.ComputeModel();
-        if (!writer.Write(filePath.c_str())) {
+        ExchangeOutput output(toFsPath(filePath));
+        auto out = output.open();
+        if (!writer.Write(out)) {
             if (errorOut) *errorOut = "Failed writing IGES output file";
             return ErrorCode::IoError;
         }
+        output.finish(out);
+        output.publish();
         return ErrorCode::Ok;
+    } catch (const std::invalid_argument& ex) {
+        if (errorOut) *errorOut = ex.what();
+        return ErrorCode::InvalidInput;
     } catch (const Standard_Failure& ex) {
         if (errorOut) {
             *errorOut = std::string("OCCT IGES export exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "");
         }
+        return ErrorCode::IoError;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = ex.what();
         return ErrorCode::IoError;
     }
 }
@@ -3793,22 +4885,19 @@ ErrorCode CadExchange::exportBrep(const std::string& filePath, const BrepBody& b
     }
 
     try {
-        std::ofstream ofs(toFsPath(filePath), std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            if (errorOut) *errorOut = "Cannot open BREP file for writing";
-            return ErrorCode::IoError;
-        }
+        ExchangeOutput output(toFsPath(filePath));
+        auto ofs = output.open();
         BRepTools::Write(body.shape(), ofs);
-        ofs.flush();
-        if (ofs.fail()) {
-            if (errorOut) *errorOut = "Stream error while writing BREP file";
-            return ErrorCode::IoError;
-        }
+        output.finish(ofs);
+        output.publish();
         return ErrorCode::Ok;
     } catch (const Standard_Failure& ex) {
         if (errorOut) {
             *errorOut = std::string("OCCT BREP export exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "");
         }
+        return ErrorCode::IoError;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = ex.what();
         return ErrorCode::IoError;
     }
 }
@@ -3837,7 +4926,8 @@ struct MeshNodeInspector {
 };
 
 occ::handle<Poly_Triangulation> weldMesh(const std::vector<gp_Pnt>& vertices,
-                                        const std::vector<TriangleIndices>& triangles) {
+                                        const std::vector<TriangleIndices>& triangles,
+                                        std::vector<std::size_t>* degenerate = nullptr) {
     double maxCoord = 1.0;
     for (const auto& triangle : triangles) {
         for (const int index : triangle) {
@@ -3871,13 +4961,15 @@ occ::handle<Poly_Triangulation> weldMesh(const std::vector<gp_Pnt>& vertices,
 
     std::vector<Poly_Triangle> facets;
     facets.reserve(triangles.size());
-    for (const auto& t : triangles) {
+    for (std::size_t i = 0; i < triangles.size(); ++i) {
+        const auto& t = triangles[i];
         const int a = nodeIndex(t[0]), b = nodeIndex(t[1]), c = nodeIndex(t[2]);
-        if (a == b || b == c || c == a) continue;
         const auto ab = inspector.nodes[b - 1].XYZ() - inspector.nodes[a - 1].XYZ();
         const auto ac = inspector.nodes[c - 1].XYZ() - inspector.nodes[a - 1].XYZ();
         if (ab.Crossed(ac).SquareModulus() > 0.0) facets.emplace_back(a, b, c);
+        else if (degenerate) degenerate->push_back(i);
     }
+    if (facets.empty() && degenerate) return {};
     if (facets.empty()) throw std::runtime_error("Mesh contains no non-degenerate triangles");
     if (facets.size() != triangles.size()) {
         // Nodes belonging only to discarded facets must not enlarge the bounds.
@@ -3902,6 +4994,115 @@ occ::handle<Poly_Triangulation> weldMesh(const std::vector<gp_Pnt>& vertices,
     for (int i = 1; i <= mesh->NbTriangles(); ++i) mesh->SetTriangle(i, facets[i - 1]);
     mesh->UpdateCachedMinMax();
     return mesh;
+}
+
+ExamineGeometryReport examineTriangulation(const BrepBody& body, double* signedVolume) {
+    using Kind = GeometryDefectItem::DefectKind;
+    ExamineGeometryReport report;
+    std::vector<gp_Pnt> nodes;
+    std::vector<TriangleIndices> facets;
+    std::vector<int> owners;
+    auto invalid = [&](int face, Vec3 where, const char* reason) {
+        report.defects.push_back({Kind::InvalidTopology, SubshapeKind::Face, face, where, 0.0, reason});
+        ++report.invalidShapeCount;
+    };
+    for (int f = 1, n = body.faceCount(); f <= n; ++f) {
+        const auto& face = body.faceAt(f);
+        TopLoc_Location location;
+        const auto& tri = BRep_Tool::Triangulation(face, location);
+        if (tri.IsNull() || !tri->HasGeometry() || tri->NbTriangles() == 0) {
+            invalid(f, {}, "面缺少可检查的三角网格。");
+            continue;
+        }
+        const int base = static_cast<int>(nodes.size());
+        const auto transform = location.Transformation();
+        for (int i = 1; i <= tri->NbNodes(); ++i)
+            nodes.push_back(tri->Node(i).Transformed(transform));
+        for (int i = 1; i <= tri->NbTriangles(); ++i) {
+            int a, b, c;
+            tri->Triangle(i).Get(a, b, c);
+            if (std::min({a,b,c}) < 1 || std::max({a,b,c}) > tri->NbNodes()) {
+                invalid(f, {}, "三角形顶点索引越界。");
+                continue;
+            }
+            if (face.Orientation() == TopAbs_REVERSED) std::swap(b, c);
+            facets.push_back({base+a-1, base+b-1, base+c-1});
+            owners.push_back(f);
+        }
+    }
+
+    std::vector<std::size_t> degenerate;
+    occ::handle<Poly_Triangulation> mesh;
+    try {
+        mesh = weldMesh(nodes, facets, &degenerate);
+    } catch (const std::runtime_error&) {
+        invalid(0, {}, "网格顶点坐标无效，无法合并重合点。");
+    }
+    for (auto index : degenerate) {
+        report.defects.push_back({Kind::TinySliverFace, SubshapeKind::Face, owners[index],
+                                  fromGpPnt(nodes[facets[index][0]]), 0.0, "合并重合点后，三角形面积为零。"});
+        ++report.tinyFaceCount;
+    }
+
+    struct EdgeUse { int count = 0, balance = 0, face = 0; };
+    std::unordered_map<std::uint64_t, EdgeUse> edges;
+    const int triCount = mesh.IsNull() ? 0 : mesh->NbTriangles();
+    edges.reserve(2ULL * triCount);
+    double volume = 0.0;
+    // Subtract a common origin before accumulating triple products, especially
+    // for mesh parts far from the assembly origin.
+    const Vec3 origin = triCount ? fromGpPnt(mesh->Node(1)) : Vec3{};
+    std::size_t skipped = 0;
+    for (int i = 1; i <= triCount; ++i) {
+        const auto& t = mesh->Triangle(i);
+        while (skipped < degenerate.size() && degenerate[skipped] == i - 1 + skipped) ++skipped;
+        const int owner = owners[i - 1 + skipped];
+        const Vec3 a = fromGpPnt(mesh->Node(t.Value(1))) - origin;
+        const Vec3 b = fromGpPnt(mesh->Node(t.Value(2))) - origin;
+        const Vec3 c = fromGpPnt(mesh->Node(t.Value(3))) - origin;
+        volume += a.dot(b.cross(c)) / 6.0;
+        for (int k = 1; k <= 3; ++k) {
+            const int u = t.Value(k), v = t.Value(k % 3 + 1);
+            auto& use = edges[(std::uint64_t(std::min(u, v)) << 32) | std::uint32_t(std::max(u, v))];
+            ++use.count;
+            use.balance += u < v ? 1 : -1;
+            use.face = owner;
+        }
+    }
+    int nonManifold = 0, inconsistent = 0;
+    for (const auto& [key, use] : edges) {
+        if (use.count == 2 && use.balance == 0) continue;
+        const Vec3 a = fromGpPnt(mesh->Node(static_cast<int>(key >> 32)));
+        const Vec3 b = fromGpPnt(mesh->Node(static_cast<int>(key & 0xffffffffU)));
+        const Vec3 mid = (a + b) * 0.5;
+        // Polygon edges have no TopoDS_Edge index. Link to their owning face.
+        if (use.count == 1) {
+            ++report.openFreeEdgeCount;
+            report.defects.push_back({Kind::OpenFreeEdge, SubshapeKind::Face, use.face, mid,
+                                      (a-b).length(), "网格自由边仅连接一个三角形。"});
+        } else if (use.count > 2) {
+            ++nonManifold;
+            invalid(use.face, mid, "网格非流形边连接了两个以上的三角形。");
+        } else {
+            ++inconsistent;
+            invalid(use.face, mid, "相邻三角形的绕序不一致。");
+        }
+    }
+    if (signedVolume) *signedVolume = volume;
+    if (!triCount || !std::isfinite(volume)) invalid(0, {}, "网格无有效三角形或体积计算失败。");
+    report.bRepCheckValid = report.invalidShapeCount == 0;
+    report.isClosedWatertightSolid = triCount >= 4 && report.openFreeEdgeCount == 0 &&
+        nonManifold == 0 && report.bRepCheckValid && std::abs(volume) > 1e-9;
+    report.passedClean = report.isClosedWatertightSolid && report.defects.empty();
+    std::ostringstream summary;
+    summary << "网格检查" << (report.passedClean ? "通过" : "未通过")
+            << "。有效三角形 " << triCount << " 个，退化三角形 " << report.tinyFaceCount
+            << " 个，自由边 " << report.openFreeEdgeCount << " 条，非流形边 " << nonManifold
+            << " 条，绕序异常 " << inconsistent << " 条。"
+            << (report.isClosedWatertightSolid ? "闭合水密，有向体积 " : "未确认为闭合水密实体。");
+    if (report.isClosedWatertightSolid) summary << volume << " mm³。";
+    report.summaryReportZh = summary.str();
+    return report;
 }
 
 TopoDS_Shape promoteClosedShells(const TopoDS_Shape& shape) {
@@ -4020,6 +5221,86 @@ int objVertexIndex(const std::string& token, std::size_t count) {
     }
     return static_cast<int>(resolved);
 }
+
+void triangulateObjFace(const std::vector<gp_Pnt>& vertices, std::vector<int>& face,
+                        std::vector<TriangleIndices>& triangles) {
+    if (face.size() == 3) {
+        triangles.push_back({face[0], face[1], face[2]});
+        return;
+    }
+    auto same = [&](int a, int b) { return vertices[a].IsEqual(vertices[b], kMeshWeldTolerance); };
+    face.erase(std::unique(face.begin(), face.end(), same), face.end());
+    if (face.size() > 1 && same(face.front(), face.back())) face.pop_back();
+    const auto n = face.size();
+    if (n < 3) throw std::runtime_error("Degenerate OBJ polygon");
+
+    // The largest principal moment of a point cloud is normal to its
+    // least-squares plane. Recenter and scale before fitting translated parts.
+    const auto origin = fromGpPnt(vertices[face.front()]);
+    double scale = 0;
+    for (int i : face) scale = std::max(scale, (fromGpPnt(vertices[i]) - origin).length());
+    if (!std::isfinite(scale) || scale <= 0) throw std::runtime_error("Invalid OBJ polygon extent");
+    auto local = [&](int i) { return gpPoint((fromGpPnt(vertices[i]) - origin) / scale); };
+    GProp_PGProps cloud;
+    for (int i : face) cloud.AddPoint(local(i));
+    const auto principal = cloud.PrincipalProperties();
+    double x, y, z;
+    principal.Moments(x, y, z);
+    const auto& normal = x >= y && x >= z ? principal.FirstAxisOfInertia()
+                       : y >= z ? principal.SecondAxisOfInertia() : principal.ThirdAxisOfInertia();
+    const gp_Pln plane(cloud.CentreOfMass(), gp_Dir(normal));
+    std::vector<Vec2> uv(n);
+    for (std::size_t i = 0; i < n; ++i)
+        ElSLib::Parameters(plane, local(face[i]), uv[i].x, uv[i].y);
+
+    constexpr double tol = 64 * std::numeric_limits<double>::epsilon();
+    double twiceArea = 0.0;
+    for (std::size_t i = 0; i < n; ++i) twiceArea += uv[i].cross(uv[(i+1)%n]);
+    if (!std::isfinite(twiceArea) || std::abs(twiceArea) <= tol)
+        throw std::runtime_error("OBJ polygon has no projected area");
+    const double winding = std::copysign(1.0, twiceArea);
+    auto turn = [&](std::size_t a, std::size_t b, std::size_t c) {
+        return winding * (uv[b] - uv[a]).cross(uv[c] - uv[a]);
+    };
+
+    // Reject crossings before clipping. A self-intersecting path has no unique
+    // interior and can admit apparently convex ears on overlapping lobes.
+    auto straddles = [&](std::size_t a, std::size_t b, std::size_t c, std::size_t d) {
+        const double s = turn(a,b,c), t = turn(a,b,d);
+        if ((s > tol && t < -tol) || (s < -tol && t > tol)) return true;
+        return (std::abs(s) <= tol && (uv[c]-uv[a]).dot(uv[c]-uv[b]) <= tol) ||
+               (std::abs(t) <= tol && (uv[d]-uv[a]).dot(uv[d]-uv[b]) <= tol);
+    };
+    for (std::size_t a = 0; a < n; ++a) {
+        const auto b = (a+1)%n;
+        for (std::size_t c = a+2; c < n; ++c) {
+            const auto d = (c+1)%n;
+            if (d != a && straddles(a,b,c,d) && straddles(c,d,a,b))
+                throw std::runtime_error("Self-intersecting OBJ polygon");
+        }
+    }
+
+    std::vector<std::size_t> next(n);
+    std::iota(next.begin(), next.end(), std::size_t{1});
+    next.back() = 0;
+    std::size_t a = 0, remaining = n, rejected = 0;
+    while (remaining >= 3) {
+        const auto b = next[a], c = next[b];
+        bool ear = turn(a,b,c) > tol;
+        // Include points ON the diagonal to retain collinear boundary vertices.
+        for (auto p = next[c]; ear && p != a; p = next[p])
+            if (turn(a,b,p) >= -tol && turn(b,c,p) >= -tol && turn(c,a,p) >= -tol) ear = false;
+        if (!ear) {
+            if (++rejected >= remaining) throw std::runtime_error("Cannot triangulate OBJ polygon without overlap");
+            a = b;
+            continue;
+        }
+        triangles.push_back({face[a], face[b], face[c]});
+        next[a] = c;
+        rejected = 0;
+        --remaining;
+    }
+}
 } // namespace
 
 MeshImportResult CadExchange::importStl(const std::string& filePath) {
@@ -4104,10 +5385,7 @@ MeshImportResult CadExchange::importObj(const std::string& filePath) {
                 if (face.size() < 3) throw std::runtime_error("OBJ face has fewer than three vertices");
                 auto [it, inserted] = groupIndices.try_emplace(key, groups.size());
                 if (inserted) groups.push_back({key, {}});
-                auto& triangles = groups[it->second].triangles;
-                for (std::size_t i = 2; i < face.size(); ++i) {
-                    triangles.push_back({face[0], face[i - 1], face[i]});
-                }
+                triangulateObjFace(vertices, face, groups[it->second].triangles);
             }
         }
         if (input.bad()) return MeshImportResult::failure(ErrorCode::IoError, "Error reading OBJ");
@@ -4326,45 +5604,57 @@ ErrorCode CadExchange::exportStl(
     }
 
     try {
-        std::vector<TopoDS_Shape> validShapes;
-        for (const BrepBody& b : bodies) {
-            if (!b.isNull()) {
-                validShapes.push_back(b.shape());
+        TopoDS_Compound targetShape, toMesh;
+        BRep_Builder builder;
+        builder.MakeCompound(targetShape);
+        builder.MakeCompound(toMesh);
+        for (const auto& body : bodies) {
+            if (body.isNull()) continue;
+            builder.Add(targetShape, body.shape());
+            if (!body.isTriangulationOnlyMesh()) {
+                builder.Add(toMesh, body.shape());
+                continue;
+            }
+            // Meshing a surface-less face can discard its only representation.
+            for (TopExp_Explorer f(body.shape(), TopAbs_FACE); f.More(); f.Next()) {
+                TopLoc_Location location;
+                if (!BRep_Tool::Surface(TopoDS::Face(f.Current()), location).IsNull())
+                    builder.Add(toMesh, f.Current());
             }
         }
-        if (validShapes.empty()) {
+        if (!TopExp_Explorer(targetShape, TopAbs_FACE).More()) {
             if (errorOut) *errorOut = "No valid shapes provided for STL export";
             return ErrorCode::InvalidInput;
         }
-
-        TopoDS_Shape targetShape;
-        if (validShapes.size() == 1) {
-            targetShape = validShapes.front();
-        } else {
-            TopoDS_Compound comp;
-            BRep_Builder builder;
-            builder.MakeCompound(comp);
-            for (const TopoDS_Shape& s : validShapes) {
-                builder.Add(comp, s);
-            }
-            targetShape = comp;
+        if (toMesh.NbChildren()) {
+            BRepMesh_IncrementalMesh mesher(toMesh, std::max(1e-3, linearDeflectionMm), false, 0.20, false);
+            if (!mesher.IsDone()) throw std::runtime_error("STL triangulation failed");
         }
-
-        const double linDefl = std::max(1e-3, linearDeflectionMm);
-        BRepMesh_IncrementalMesh mesher(targetShape, linDefl, false, 0.20, false);
-        (void)mesher;
+        for (TopExp_Explorer f(targetShape, TopAbs_FACE); f.More(); f.Next()) {
+            TopLoc_Location location;
+            const auto& triangles = BRep_Tool::Triangulation(TopoDS::Face(f.Current()), location);
+            if (triangles.IsNull() || triangles->NbTriangles() == 0)
+                throw std::runtime_error("STL face has no triangles");
+        }
 
         StlAPI_Writer stlWriter;
         stlWriter.ASCIIMode() = !binaryMode;
-        if (!stlWriter.Write(targetShape, filePath.c_str())) {
+        ExchangeOutput output(toFsPath(filePath));
+        auto out = output.open();
+        if (!stlWriter.Write(targetShape, out)) {
             if (errorOut) *errorOut = "StlAPI_Writer failed to write STL file";
             return ErrorCode::IoError;
         }
+        output.finish(out);
+        output.publish();
         return ErrorCode::Ok;
     } catch (const Standard_Failure& ex) {
         if (errorOut) {
             *errorOut = std::string("OCCT STL export exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : "");
         }
+        return ErrorCode::IoError;
+    } catch (const std::exception& ex) {
+        if (errorOut) *errorOut = ex.what();
         return ErrorCode::IoError;
     }
 }
@@ -4389,12 +5679,15 @@ ErrorCode CadExchange::exportObj(
         const auto mtlU8 = mtlPath.filename().u8string();
         const std::string mtlFileName(reinterpret_cast<const char*>(mtlU8.data()), mtlU8.size());
 
-        std::ofstream objOut(objPath, std::ios::out | std::ios::trunc);
-        std::ofstream mtlOut(mtlPath, std::ios::out | std::ios::trunc);
-        if (!objOut.is_open() || !mtlOut.is_open()) {
-            if (errorOut) *errorOut = "Failed to open OBJ or MTL file for writing";
-            return ErrorCode::IoError;
+        auto extension = objPath.extension().u8string();
+        for (auto& c : extension) c = static_cast<char8_t>(std::tolower(static_cast<unsigned char>(c)));
+        if (extension == u8".mtl") {
+            if (errorOut) *errorOut = "OBJ and material paths must be distinct";
+            return ErrorCode::InvalidInput;
         }
+        ExchangeOutput obj(objPath), mtl(mtlPath);
+        auto objOut = obj.open();
+        auto mtlOut = mtl.open();
 
         objOut << std::fixed << std::setprecision(6);
         mtlOut << std::fixed << std::setprecision(4);
@@ -4419,8 +5712,10 @@ ErrorCode CadExchange::exportObj(
             if (item.body.isNull()) continue;
 
             const BrepBody placed = isRigidIdentity(item.placement) ? item.body : item.body.transformed(item.placement);
+            if (placed.isNull()) throw std::runtime_error("Cannot place OBJ body for export");
             const RenderMesh mesh = Tessellator::tessellate(placed, tessOpts);
             if (mesh.vertices.empty() || mesh.indices.size() < 3) {
+                if (placed.faceCount()) throw std::runtime_error("OBJ triangulation failed");
                 continue;
             }
 
@@ -4466,12 +5761,9 @@ ErrorCode CadExchange::exportObj(
             return ErrorCode::InvalidOutput;
         }
 
-        objOut.flush();
-        mtlOut.flush();
-        if (objOut.fail() || mtlOut.fail()) {
-            if (errorOut) *errorOut = "Stream error while writing OBJ/MTL files";
-            return ErrorCode::IoError;
-        }
+        obj.finish(objOut);
+        mtl.finish(mtlOut);
+        obj.publishWithMaterials(mtl);
         return ErrorCode::Ok;
     } catch (const Standard_Failure& ex) {
         if (errorOut) {

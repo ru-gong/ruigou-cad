@@ -145,6 +145,7 @@ public:
     [[nodiscard]] bool isNull() const noexcept;
     [[nodiscard]] bool isValidSolid() const;
     [[nodiscard]] bool isSheetBody() const; // Open shell or single face without closed solid
+    [[nodiscard]] bool isTriangulationOnlyMesh() const noexcept;
 
     [[nodiscard]] const TopoDS_Shape& shape() const;
     void setShape(const TopoDS_Shape& shape);
@@ -188,6 +189,7 @@ public:
     [[nodiscard]] int resolveVertexRef(const TopoRef& ref) const;
 
     [[nodiscard]] BoundingBox3D boundingBox() const;
+    [[nodiscard]] Result<BrepBody> tryTransformed(const RigidTransform& xf) const;
     [[nodiscard]] BrepBody transformed(const RigidTransform& xf) const;
 
     // Native BREP string serialization for .ugnx archive & fast Undo snapshots

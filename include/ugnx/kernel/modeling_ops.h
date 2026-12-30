@@ -49,7 +49,7 @@ enum class HoleType {
     Simple,
     Counterbore,
     Countersink,
-    TappedMetric, // M2..M36 ISO/GB standard tap drill + optional cosmetic/modeled thread
+    TappedMetric, // ISO basic minor diameter, optionally with a modeled helical cut
 };
 
 struct HoleParams {
@@ -66,7 +66,8 @@ struct HoleParams {
     // Countersink
     double csinkDiameterMm = 18.0;
     double csinkAngleDeg = 90.0;
-    // Metric Thread (e.g. "M8x1.25")
+    // An explicit pitch in the designation wins. Use an empty designation
+    // to specify a custom numeric diameter and pitch without a catalog lookup.
     std::string threadDesignation = "M8";
     double threadPitchMm = 1.25;
     double threadDepthMm = 16.0;
@@ -127,7 +128,11 @@ struct PatternParams {
 
 struct TextEmbossParams {
     std::string text = "RUGONG";
+#ifdef __APPLE__
+    std::string fontFamily = "PingFang SC";
+#else
     std::string fontFamily = "Microsoft YaHei UI";
+#endif
     double fontHeightMm = 12.0;
     double thicknessOrDepthMm = 2.0;
     bool bold = true;
@@ -173,7 +178,7 @@ public:
     static Result<BrepBody> makeSphere(const Vec3& center, double diameter);
     static Result<BrepBody> makeTorus(const CoordinateSystem& csys, double majorRadius, double minorRadius);
 
-    // Planar Wire / Face Construction from closed 2D polygon/curves
+    // Nested loops alternate material and void. Disjoint regions form a compound.
     static Result<BrepBody> makePlanarProfileFace(
         const CoordinateSystem& plane,
         const std::vector<std::vector<Vec2>>& closedLoopsUV);
@@ -201,6 +206,7 @@ public:
         double outerDiameterMm,
         double innerDiameterMm = 0.0);
 
+    // Multi-loop sections must have corresponding outer, hole and island loops.
     static Result<BrepBody> loftSections(
         const std::vector<BrepBody>& sectionWires,
         bool makeSolid = true,

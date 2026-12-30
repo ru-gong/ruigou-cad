@@ -6,6 +6,7 @@
 #include "ugnx/kernel/tessellator.h"
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ugnx {
@@ -51,6 +52,12 @@ struct InterferencePair {
     double interferenceVolumeMm3 = 0.0;
     double minClearanceMm = 0.0;
     BrepBody interferenceVolumeBody; // Highlighted in bright red in 3D viewport!
+    SafeTag subBodyATag = kNullTag;
+    SafeTag subBodyBTag = kNullTag;
+    bool belowRequiredClearance = false;
+    bool isContact = false;
+    bool checkFailed = false;
+    std::string diagnostic{};
 };
 
 struct ScalarFieldStats {
@@ -58,7 +65,43 @@ struct ScalarFieldStats {
     double maxValue = 0.0;
     double meanValue = 0.0;
     std::string unitLabel;
+    int validSampleCount = 0;
+    int unknownSampleCount = 0;
+    double totalAreaMm2 = 0.0;
+    double validAreaMm2 = 0.0;
+    double unknownAreaMm2 = 0.0;
+    double coverageRatio = 0.0;
+    double areaWeightedMean = 0.0;
+    double areaWeightedStdDev = 0.0;
+    double rmsValue = 0.0;
+    double p95Value = 0.0;
+    double belowThresholdAreaMm2 = 0.0;
+    double aboveThresholdAreaMm2 = 0.0;
+    Vec3 minSamplePoint{0.0, 0.0, 0.0};
+    Vec3 maxSamplePoint{0.0, 0.0, 0.0};
 };
+
+enum class WallThicknessMethod {
+    NormalRay,
+    DirectionalRay,
+    InscribedRollingBall,
+};
+
+struct MoldUndercutReport {
+    ScalarFieldStats draftStats;
+    int occludedSampleCount = 0;
+    double occludedAreaMm2 = 0.0;
+    double totalEvaluatedAreaMm2 = 0.0;
+    std::vector<int> undercutFaceIndices{}; // 1-based faces with pull-direction occlusion
+};
+
+struct WeightedBodyMassInput {
+    BrepBody body;
+    EngineeringMaterial material;
+    RigidTransform worldTransform = RigidTransform::identity();
+};
+
+struct BidirectionalDeviationReport;
 
 struct CurvatureCombTooth {
     Vec3 curvePoint;
@@ -86,7 +129,7 @@ struct SectionInertiaReport {
     double sectionModulusWyMm3 = 0.0;
     double radiusOfGyrationRxMm = 0.0;
     double radiusOfGyrationRyMm = 0.0;
-    BrepBody sectionFaceBody; // Planar section face used for calculation & 3D preview!
+    BrepBody sectionFaceBody; // Material faces, or contour edges only for a zero-area slice.
 };
 
 struct GeometryDefectItem {
@@ -232,6 +275,7 @@ public:
     static MassProperties computeMassProperties(
         const BrepBody& body,
         const EngineeringMaterial& material = MaterialLibrary::defaultMaterial());
+    static MassProperties computeHeterogeneousMassProperties(const std::vector<WeightedBodyMassInput>& items);
 
     [[nodiscard]] static bool hasCachedMassProperties(const BrepBody& body) noexcept;
     static MassProperties computeFastMassProperties(const BrepBody& body, const RenderMesh& mesh,
@@ -284,28 +328,64 @@ public:
     // Assembly / Multi-body clearance & exact boolean intersection interference check
     static InterferencePair checkInterference(
         SafeTag tagA, const std::string& nameA, const BrepBody& bodyA,
-        SafeTag tagB, const std::string& nameB, const BrepBody& bodyB);
+        SafeTag tagB, const std::string& nameB, const BrepBody& bodyB,
+        double requiredClearanceMm = 0.0);
 
     // Populates RenderMesh::vertices[*].scalarField for 3D Viewport Color Heatmaps!
     static ScalarFieldStats computeDraftAngleMap(
         const BrepBody& body,
         RenderMesh& meshInOut,
-        const Vec3& pullDirection);
+        const Vec3& pullDirection,
+        const RigidTransform& bodyWorldXf = RigidTransform::identity());
 
     static ScalarFieldStats computeWallThicknessMap(
         const BrepBody& body,
         RenderMesh& meshInOut,
         double maxSearchThicknessMm = 50.0);
 
+    // DirectionalRay uses the material-facing sign of a body-local direction.
+    // Rolling-ball values at sharp corners use incident facet interior samples.
+    static ScalarFieldStats computeWallThicknessMap(
+        const BrepBody& body,
+        RenderMesh& meshInOut,
+        double maxSearchDistMm,
+        WallThicknessMethod method,
+        const Vec3& customDirection = {0.0, 0.0, 1.0});
+
+    // Retains draft angles in the scalar field. Occluded areas use four pull
+    // samples per triangle and depend on the supplied mesh resolution.
+    static MoldUndercutReport analyzeMoldUndercuts(
+        const BrepBody& body,
+        RenderMesh& meshInOut,
+        const Vec3& pullDirectionWorld,
+        const RigidTransform& bodyWorldXf = RigidTransform::identity());
+
     static ScalarFieldStats computeSurfaceCurvatureMap(
         const BrepBody& body,
         RenderMesh& meshInOut,
         bool gaussianCurvature = false); // false = Mean Curvature H, true = Gaussian K
 
+    static ScalarFieldStats computeCurvatureMap(const BrepBody& body, RenderMesh& meshInOut,
+                                                bool gaussianCurvature = false) {
+        return computeSurfaceCurvatureMap(body, meshInOut, gaussianCurvature);
+    }
+
+    // Unsigned surface distances, sampled on the compared body.
     static ScalarFieldStats computeBodyDeviationMap(
         const BrepBody& referenceBody,
         const BrepBody& comparedBody,
-        RenderMesh& comparedMeshInOut);
+        RenderMesh& comparedMeshInOut,
+        double maxSearchDistMm = 50.0,
+        double toleranceThresholdMm = 0.10);
+    static ScalarFieldStats computeDeviationMap(
+        const BrepBody& referenceBody, const BrepBody& comparedBody, RenderMesh& comparedMeshInOut,
+        double maxSearchDistMm = 50.0, double toleranceThresholdMm = 0.10) {
+        return computeBodyDeviationMap(referenceBody, comparedBody, comparedMeshInOut,
+                                       maxSearchDistMm, toleranceThresholdMm);
+    }
+    static BidirectionalDeviationReport computeBidirectionalDeviation(
+        const BrepBody& referenceA, const BrepBody& targetB, RenderMesh* targetBMeshOut = nullptr,
+        double maxSearchDistMm = 50.0, double toleranceThresholdMm = 0.10);
 
     // Generates 3D Curvature Comb spikes along a B-Rep edge
     static std::vector<CurvatureCombTooth> computeEdgeCurvatureComb(
@@ -320,6 +400,11 @@ public:
         int planarFaceIndex = 0,
         const std::optional<CoordinateSystem>& slicePlane = std::nullopt);
 
+    // Sum component sections in one frame. Supply the design-world pose of each occurrence.
+    static SectionInertiaReport computeMultiBodySectionInertia(
+        const std::vector<std::pair<BrepBody, RigidTransform>>& solidBodiesWorld,
+        const CoordinateSystem& sectionPlaneWorld);
+
     // 2. Examine Geometry (BRepCheck_Analyzer + ShapeAnalysis_Shell/FreeBounds + Sliver Edge/Face & Self-Intersection Check!)
     static ExamineGeometryReport examineGeometry(
         const BrepBody& body,
@@ -328,6 +413,15 @@ public:
 
     // 3. Minimum Concave Fillet / Corner Radius Check (for CNC endmill tool clearance!)
     static MinimumRadiusReport computeMinimumRadiusCheck(const BrepBody& body);
+};
+
+struct BidirectionalDeviationReport {
+    ScalarFieldStats aToB;
+    ScalarFieldStats bToA;
+    double symmetricRmsMm = 0.0;
+    double maxAbsDeviationMm = 0.0;
+    bool valid = false;
+    std::string message;
 };
 
 } // namespace ugnx
