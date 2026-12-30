@@ -26,7 +26,7 @@ QFont chipFont() { return ds::uiFont(ds::type::caption + 0.5, QFont::DemiBold); 
 
 int keycapWidth(const QString& key) {
     return std::max(ds::size::keycapH,
-                    QFontMetrics(ds::uiFont(ds::type::caption, QFont::DemiBold)).horizontalAdvance(key) + 10);
+                    qCeil(QFontMetricsF(ds::uiFont(ds::type::caption, QFont::DemiBold)).horizontalAdvance(key)) + 10);
 }
 } // namespace
 
@@ -64,6 +64,8 @@ QAction* HeadsUpViewToolbar::addCommand(QMenu* menu, const QString& id) {
 
 void HeadsUpViewToolbar::addSeparator() {
     auto* line = new QFrame(this);
+    // Transparent parents would also disable the clickable buttons.
+    line->setAttribute(Qt::WA_TransparentForMouseEvents);
     line->setFixedSize(1, 18);
     separators_.push_back(line);
     row_->addWidget(line);
@@ -183,7 +185,8 @@ void HeadsUpViewToolbar::reposition(int narrowY) {
         }
     }
     setFixedWidth(row_->sizeHint().width());
-    move(w < 640 ? 12 : (w - width()) / 2, w < 640 ? narrowY : 8);
+    move(w < 640 ? std::clamp(w - width(), 0, 12) : (w - width()) / 2,
+         std::clamp(w < 640 ? narrowY : 8, 0, std::max(0, host_->height() - height())));
 }
 
 void HeadsUpViewToolbar::paintEvent(QPaintEvent*) {
@@ -221,9 +224,10 @@ void SelectionChip::reposition() {
     int content = fm.horizontalAdvance(summary_);
     if (slot1_ || slot2_)
         content = fm.horizontalAdvance(QString::number(slot1_)) + fm.horizontalAdvance(QString::number(slot2_)) + 22;
-    const int w = std::min(parentWidget()->width() - 24, 32 + content + keycapWidth(QStringLiteral("Esc")) + 32);
-    setGeometry(parentWidget()->width() - 12 - w, parentWidget()->height() - 42, w, 30);
-    clear_->move(w - 28, 4);
+    const int available = std::max(0, parentWidget()->width() - 24);
+    const int w = std::min(available, 64 + content + keycapWidth(QStringLiteral("Esc")));
+    setGeometry(std::max(0, parentWidget()->width() - 12 - w), std::max(0, parentWidget()->height() - 42), w, 30);
+    clear_->move(std::max(0, w - 28), 4);
 }
 
 void SelectionChip::setThemeMode(ThemeMode mode) {
@@ -239,17 +243,24 @@ void SelectionChip::paintEvent(QPaintEvent*) {
     ds::drawHudPanel(p, rect(), pal, height() / 2.0);
     p.setRenderHint(QPainter::Antialiasing);
     p.setFont(chipFont());
-    const int keyX = clear_->x() - keycapWidth(QStringLiteral("Esc")) - 4;
-    ds::drawKeycap(p, QPointF(keyX, 6), QStringLiteral("Esc"), pal);
+    const QString esc = QStringLiteral("Esc");
+    const int keyX = clear_->x() - keycapWidth(esc) - 4;
+    // On narrow viewports keep the clear button and counts ahead of the shortcut.
+    const int minimum = slot1_ || slot2_ ? 50 + p.fontMetrics().horizontalAdvance(QString::number(slot1_) + QString::number(slot2_))
+                                        : 28 + p.fontMetrics().horizontalAdvance(QChar(0x2026));
+    const bool showKey = keyX >= minimum;
+    if (showKey) ds::drawKeycap(p, QPointF(keyX, (height() - ds::size::keycapH) / 2.0), esc, pal);
+    const int right = (showKey ? keyX : clear_->x()) - 4;
     int x = 12;
     auto segment = [&](const QColor& color, const QString& text) {
+        if (right <= x + 12) return;
         p.setPen(Qt::NoPen);
         p.setBrush(color);
         p.drawEllipse(QPointF(x + 4, 15), 3.5, 3.5);
         x += 12;
         p.setPen(pal.hudText);
-        p.drawText(QRect(x, 0, keyX - x - 4, height()), Qt::AlignLeft | Qt::AlignVCenter,
-                   p.fontMetrics().elidedText(text, Qt::ElideRight, keyX - x - 4));
+        p.drawText(QRect(x, 0, right - x, height()), Qt::AlignLeft | Qt::AlignVCenter,
+                   p.fontMetrics().elidedText(text, Qt::ElideRight, right - x));
         x += p.fontMetrics().horizontalAdvance(text) + 10;
     };
     if (slot1_ || slot2_) {
@@ -279,9 +290,11 @@ void InContextBanner::setComponentName(const QString& name) {
 }
 
 void InContextBanner::reposition(int y, int availableWidth) {
-    const int w = std::min(availableWidth, 44 + QFontMetrics(chipFont()).horizontalAdvance(text_) + return_->width());
-    setGeometry(12, y, w, 28);
-    return_->move(w - return_->width() - 5, 3);
+    const int room = std::max(0, parentWidget()->width() - 24);
+    const int limit = std::min(room, std::max(availableWidth, return_->width() + 10));
+    const int w = std::min(limit, 44 + QFontMetrics(chipFont()).horizontalAdvance(text_) + return_->width());
+    setGeometry(12, std::clamp(y, 0, std::max(0, parentWidget()->height() - 28)), w, 28);
+    return_->move(std::max(0, w - return_->width() - 5), 3);
 }
 
 void InContextBanner::setThemeMode(ThemeMode mode) {
@@ -297,10 +310,12 @@ void InContextBanner::paintEvent(QPaintEvent*) {
     QPainter p(this);
     const auto pal = ds::palette(themeMode_);
     ds::drawHudPanel(p, rect(), pal, 14);
+    if (return_->x() < 32) return;
     VectorIcons::icon(CadIconId::UiDocAssembly, pal.dark).paint(&p, QRect(9, 5, 18, 18));
     p.setFont(chipFont());
     p.setPen(pal.hudText);
     const QRect label(33, 0, return_->x() - 38, height());
+    if (label.isEmpty()) return;
     p.drawText(label, Qt::AlignLeft | Qt::AlignVCenter, p.fontMetrics().elidedText(text_, Qt::ElideRight, label.width()));
 }
 

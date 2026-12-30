@@ -302,6 +302,7 @@ public:
             entry.replace(QLatin1Char('&'), QStringLiteral("&&"));
             if (!cmd->shortcut.isEmpty()) entry += QLatin1Char('\t') + cmd->shortcut;
             auto* action = menu->addAction(entry);
+            action->setObjectName(cmd->id);
             action->setData(cmd->id);
             auto trigger = [ribbon, cmd] { emit ribbon->commandTriggered(cmd->id); };
             connect(action, &QAction::triggered, ribbon, trigger);

@@ -6,6 +6,7 @@
 #include <QClipboard>
 #include <QCursor>
 #include <QHeaderView>
+#include <QLocale>
 #include <QMenu>
 #include <QRegularExpression>
 #include <QStyle>
@@ -26,8 +27,14 @@ const ExpressionTable& expressionTable(const ExpressionTable* context) {
 }
 
 std::optional<double> plainNumber(const QString& text) {
+    // A comma is never a thousands separator in CAD input (e.g. "1,250").
+    static const QLocale numericLocale = [] {
+        auto locale = QLocale::c();
+        locale.setNumberOptions(locale.numberOptions() | QLocale::RejectGroupSeparator);
+        return locale;
+    }();
     bool ok = false;
-    const double number = text.toDouble(&ok);
+    const double number = numericLocale.toDouble(text, &ok);
     if (ok && std::isfinite(number)) return number;
     return std::nullopt;
 }
@@ -41,11 +48,14 @@ QString formatNumber(double value, int precision) {
     return text == QStringLiteral("-0") ? QStringLiteral("0") : text;
 }
 
-int decimalPlaces(const QString& text) {
-    const QString mantissa = text.section(QLatin1Char('e'), 0, 0, QString::SectionCaseInsensitiveSeps);
-    const int point = mantissa.indexOf(QLatin1Char('.'));
-    const int exponent = text.mid(mantissa.size() + 1).toInt();
-    return std::clamp((point < 0 ? 0 : int(mantissa.size()) - point - 1) - exponent, 0, 4);
+int decimalPlaces(QStringView text) {
+    text = text.trimmed();
+    const auto e = text.indexOf(QLatin1Char('e'), 0, Qt::CaseInsensitive);
+    const auto mantissa = e < 0 ? text : text.first(e);
+    const auto point = mantissa.indexOf(QLatin1Char('.'));
+    const qint64 fraction = point < 0 ? 0 : mantissa.size() - point - 1;
+    const int exponent = e < 0 ? 0 : text.sliced(e + 1).toInt();
+    return int(std::clamp<qint64>(fraction - exponent, 0, 4));
 }
 
 std::optional<CadIconId> mouseGlyph(const QString& key) {
@@ -375,7 +385,7 @@ void ExpressionSpinEdit::normalizeNumber() {
     if (!value) return;
     const bool integer = effectiveMode() == Mode::Integer;
     const double bounded = std::clamp(integer ? std::round(*value) : *value, min_, max_);
-    const auto normalized = formatNumber(bounded, integer ? 0 : decimalPlaces(text().trimmed()));
+    const auto normalized = formatNumber(bounded, integer ? 0 : decimalPlaces(text()));
     if (text() != normalized) setText(normalized);
 }
 
@@ -394,9 +404,9 @@ bool ExpressionSpinEdit::stepBy(int steps, Qt::KeyboardModifiers modifiers) {
     double value = *number + steps * step;
     if (mode == Mode::Integer) value = std::round(value);
     value = std::clamp(value, min_, max_);
-    const int precision = std::max(decimalPlaces(text().trimmed()), decimalPlaces(formatNumber(value, 4)));
-    setText(formatNumber(value, mode == Mode::Integer ? 0 : precision));
-    emit valueStepped(text().toDouble());
+    // formatNumber trims insignificant zeroes. Signal the actual rounded field value.
+    setText(formatNumber(value, mode == Mode::Integer ? 0 : 4));
+    if (const auto displayed = plainNumber(text())) emit valueStepped(*displayed);
     return true;
 }
 
@@ -464,9 +474,33 @@ ScrubLabel::ScrubLabel(const QString& text, ExpressionSpinEdit* buddy, QWidget* 
     : QLabel(text, parent), fullText_(text), buddy_(buddy) {
     setTextFormat(Qt::PlainText);
     setBuddy(buddy);
+    if (buddy) connect(buddy, &QObject::destroyed, this, &ScrubLabel::cancelScrub);
     setCursor(Qt::SizeHorCursor);
     setAccessibleName(text);
     setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+}
+
+void ScrubLabel::cancelScrub() {
+    if (!scrubbing_) return;
+    scrubbing_ = dragged_ = false;
+    accumulated_ = 0;
+    setCursor(Qt::SizeHorCursor);
+}
+
+bool ScrubLabel::event(QEvent* event) {
+    if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate)
+        cancelScrub();
+    return QLabel::event(event);
+}
+
+void ScrubLabel::hideEvent(QHideEvent* event) {
+    cancelScrub();
+    QLabel::hideEvent(event);
+}
+
+void ScrubLabel::changeEvent(QEvent* event) {
+    if (event->type() == QEvent::EnabledChange && !isEnabled()) cancelScrub();
+    QLabel::changeEvent(event);
 }
 
 void ScrubLabel::resizeEvent(QResizeEvent* event) {
@@ -486,27 +520,29 @@ void ScrubLabel::mousePressEvent(QMouseEvent* event) {
 }
 
 void ScrubLabel::mouseMoveEvent(QMouseEvent* event) {
+    if (event->type() == QEvent::MouseMove && !(event->buttons() & Qt::LeftButton)) cancelScrub();
     if (!scrubbing_) { QLabel::mouseMoveEvent(event); return; }
     const int pixels = qRound(event->globalPosition().x()) - pressX_;
     if (buddy_->effectiveMode() == ExpressionSpinEdit::Mode::Text) return;
-    if (std::abs(pixels) >= 3) {
+    if (!dragged_ && std::abs(pixels) >= 3) {
         dragged_ = true;
         setCursor(Qt::BlankCursor);
     }
     const int steps = pixels / 4;
-    if (steps != accumulated_) buddy_->stepBy(steps - accumulated_, event->modifiers());
-    accumulated_ = steps;
     event->accept();
+    const int delta = steps - accumulated_;
+    accumulated_ = steps;
+    if (delta) buddy_->stepBy(delta, event->modifiers());
 }
 
 void ScrubLabel::mouseReleaseEvent(QMouseEvent* event) {
     if (!scrubbing_ || event->button() != Qt::LeftButton) { QLabel::mouseReleaseEvent(event); return; }
     mouseMoveEvent(event);
-    scrubbing_ = false;
-    setCursor(Qt::SizeHorCursor);
-    if (!dragged_) {
+    const bool click = scrubbing_ && !dragged_;
+    cancelScrub();
+    if (click && buddy_) {
         buddy_->setFocus(Qt::MouseFocusReason);
-        buddy_->selectAll();
+        if (buddy_) buddy_->selectAll();
     }
     event->accept();
 }

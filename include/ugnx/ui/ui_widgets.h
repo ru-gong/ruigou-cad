@@ -13,6 +13,7 @@
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QResizeEvent>
 #include <QSet>
 #include <QStringList>
@@ -133,13 +134,17 @@ class ScrubLabel : public QLabel {
 public:
     ScrubLabel(const QString& text, ExpressionSpinEdit* buddy, QWidget* parent = nullptr);
 protected:
+    bool event(QEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
 private:
+    void cancelScrub();
     void resizeEvent(QResizeEvent* event) override;
     QString fullText_;
-    ExpressionSpinEdit* buddy_ = nullptr;
+    QPointer<ExpressionSpinEdit> buddy_;
     int pressX_ = 0, accumulated_ = 0;
     bool scrubbing_ = false;
     bool dragged_ = false;

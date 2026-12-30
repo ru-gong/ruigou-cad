@@ -11,8 +11,10 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSysInfo>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <Standard_Version.hxx>
 
 namespace ugnx::ui {
 void showTextReportDialog(QWidget* parent, const QString& title, const QString& text) {
@@ -41,6 +43,14 @@ void showTextReportDialog(QWidget* parent, const QString& title, const QString& 
 AboutDialog::AboutDialog(ThemeMode mode, QWidget* parent) : QDialog(parent) {
     const auto p = ds::palette(mode);
     const bool intact = brand::signatureIntact();
+    const auto arch = QSysInfo::buildCpuArchitecture();
+#if defined(Q_OS_MACOS)
+    const QString platform = QStringLiteral("macOS ") + arch;
+#elif defined(Q_OS_WIN)
+    const QString platform = QStringLiteral("Windows ") + arch;
+#else
+    const QString platform = QSysInfo::kernelType() + QLatin1Char(' ') + arch;
+#endif
     setObjectName("RgAboutDialog");
     setFixedSize(600, 560);
     setWindowTitle(QStringLiteral("关于 睿构三维 CAD"));
@@ -73,7 +83,7 @@ AboutDialog::AboutDialog(ThemeMode mode, QWidget* parent) : QDialog(parent) {
     auto* productTitle = label(brand::kProductZh, 18, QFont::Bold);
     productTitle->setStyleSheet("font-size:18pt;font-weight:700;");
     titles->addWidget(productTitle);
-    titles->addWidget(label(QStringLiteral("RuiGou CAD · 版本 %1 (x64)").arg(brand::version()), 9.5));
+    titles->addWidget(label(QStringLiteral("RuiGou CAD · 版本 %1 (%2)").arg(brand::version(), arch), 9.5));
     auto* slogan = label(QStringLiteral("精于毫厘，成于匠心"), 9);
     slogan->setStyleSheet("color:" + p.accentText.name());
     titles->addWidget(slogan);
@@ -87,7 +97,7 @@ AboutDialog::AboutDialog(ThemeMode mode, QWidget* parent) : QDialog(parent) {
     body->addWidget(label("产品与架构", 10, QFont::DemiBold));
     auto* architecture = label("睿构三维 CAD · 本地离线参数化三维设计平台。"
         "参数化特征建模、同步直接编辑、曲面造型、钣金、装配与 GB/T 国标工程制图。\n"
-        "几何内核 OpenCASCADE Technology 8.0.2（LGPL-2.1）· 界面框架 Qt 6（LGPL-3.0）", 9);
+        "几何内核 OpenCASCADE Technology " OCC_VERSION_COMPLETE "（LGPL-2.1）· 界面框架 Qt 6（LGPL-3.0）", 9);
     architecture->setWordWrap(true);
     body->addWidget(architecture);
     auto* box = new QFrame(this);
@@ -108,8 +118,8 @@ AboutDialog::AboutDialog(ThemeMode mode, QWidget* parent) : QDialog(parent) {
     inset->addWidget(legal);
     body->addWidget(box);
     auto* build = new QHBoxLayout;
-    auto* fingerprint = label(QStringLiteral("构建指纹  %1 · Win64 · Qt %2 · OCCT 8.0.2")
-        .arg(brand::buildId(), qVersion()), 8);
+    auto* fingerprint = label(QStringLiteral("构建指纹  %1 · %2 · Qt %3 · OCCT " OCC_VERSION_COMPLETE)
+        .arg(brand::buildId(), platform, qVersion()), 8);
     fingerprint->setTextInteractionFlags(Qt::TextSelectableByMouse);
     build->addWidget(fingerprint, 1);
     auto* badge = label(intact ? "署名完整 ✓" : "⚠ 署名异常", 8, QFont::DemiBold);
@@ -130,17 +140,17 @@ AboutDialog::AboutDialog(ThemeMode mode, QWidget* parent) : QDialog(parent) {
     third->setObjectName("RgThirdParty");
     connect(third, &QPushButton::clicked, this, [this] {
         showTextReportDialog(this, "第三方组件与开源许可",
-            "OpenCASCADE Technology 8.0.2 — LGPL-2.1 with OCCT exception\nQt 6 — LGPL-3.0\n"
+            "OpenCASCADE Technology " OCC_VERSION_COMPLETE " — LGPL-2.1 with OCCT exception\nQt 6 — LGPL-3.0\n"
             "nlohmann/json — MIT\nFreeType、TBB 等依赖按各自许可证授权。\n"
             "发行目录的 THIRD-PARTY-NOTICES.txt 收录许可证全文。\nGoogleTest 仅用于开发测试，不随产品分发。");
     });
     auto* copy = new QPushButton("复制版本信息");
     copy->setObjectName("RgCopyVersion");
-    connect(copy, &QPushButton::clicked, this, [copy, intact] {
+    connect(copy, &QPushButton::clicked, this, [copy, intact, platform] {
         QGuiApplication::clipboard()->setText(QStringLiteral("睿构三维 CAD (RuiGou CAD) %1\n构建指纹：%2\n"
-            "%3\n%4\n平台：Windows x64 · Qt %5 · OpenCASCADE 8.0.2\n署名完整性：%6")
+            "%3\n%4\n平台：%5 · Qt %6 · OpenCASCADE " OCC_VERSION_COMPLETE "\n署名完整性：%7")
             .arg(brand::version(), brand::buildId(), QString::fromUtf8(brand::kOwnerLine),
-                 QString::fromUtf8(brand::kCopyrightLine), qVersion(), intact ? "通过" : "失败"));
+                 QString::fromUtf8(brand::kCopyrightLine), platform, qVersion(), intact ? "通过" : "失败"));
         copy->setText("已复制 ✓");
         QTimer::singleShot(1500, copy, [copy] { copy->setText("复制版本信息"); });
     });

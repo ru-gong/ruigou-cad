@@ -35,6 +35,14 @@ namespace ugnx::ui {
 
 namespace {
 
+QFont iconFont(int points) {
+#ifdef Q_OS_MACOS
+    return ds::uiFont(points);
+#else
+    return QFont(QStringLiteral("Segoe UI"), points);
+#endif
+}
+
 QString cacheStyleSheetPng(const QString& fileName, const QImage& image) {
     const QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
     const QString path = QDir::fromNativeSeparators(cache.filePath(fileName));
@@ -77,9 +85,14 @@ ThemeTokens HorizonTheme::tokens(ThemeMode mode) {
 
 QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
     const auto p = ds::palette(mode);
+#ifdef Q_OS_MACOS
+    const auto families = QStringLiteral(R"(".AppleSystemUIFont", "PingFang SC", "Helvetica Neue", sans-serif)");
+#else
+    const auto families = QStringLiteral(R"("Segoe UI", "Microsoft YaHei UI", ".AppleSystemUIFont", "PingFang SC", sans-serif)");
+#endif
     QString qss = QStringLiteral(R"(
         QWidget {
-            font-family: "Segoe UI", "Microsoft YaHei UI", ".AppleSystemUIFont", "PingFang SC", sans-serif;
+            font-family: %17;
             font-size: 9pt;
             color: %1;
         }
@@ -346,7 +359,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
     )")
         .arg(p.textPrimary.name(), p.window.name(), p.borderSubtle.name(), p.ribbon.name(), p.textSecondary.name(),
              p.card.name(), p.focusRing.name(), p.accentText.name(), p.input.name(), p.hover.name(), p.checked.name(),
-             p.pressed.name(), p.chrome.name(), p.ribbonTabBar.name(), p.borderStrong.name(), p.textTertiary.name());
+             p.pressed.name(), p.chrome.name(), p.ribbonTabBar.name(), p.borderStrong.name(), p.textTertiary.name(), families);
 
     qss += QStringLiteral(R"(
         QMenuBar { background: %1; }
@@ -641,7 +654,7 @@ void drawDocumentSheet(QPainter& p, const IconPalette& pal, const QString& badge
         p.setBrush(badgeCol);
         p.drawRoundedRect(pill, 2.2, 2.2);
 
-        QFont f(QStringLiteral("Segoe UI"), 6);
+        QFont f = iconFont(6);
         f.setBold(true);
         drawIconLabel(p, pill, badge, f, Qt::white);
     }
@@ -2102,7 +2115,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawEllipse(QPointF(7.5, 16.0), 2.3, 2.3);
         p.drawLine(QPointF(4.8, 16.0), QPointF(10.2, 16.0));
         p.drawLine(QPointF(7.5, 13.3), QPointF(7.5, 18.7));
-        QFont f(QStringLiteral("Segoe UI"), 6);
+        QFont f = iconFont(6);
         f.setBold(true);
         drawIconLabel(p, QRectF(11.5, 10, 10, 12), QStringLiteral("0.02"), f, pal.outline);
         drawIconLabel(p, QRectF(21.5, 10, 7, 12), QStringLiteral("A"), f, pal.outline);
@@ -2173,7 +2186,7 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
         p.drawLine(QPointF(6, 26), QPointF(14, 17));
         p.setBrush(pal.paperBg);
         p.drawEllipse(QPointF(19, 12), 7.5, 7.5);
-        QFont f(QStringLiteral("Segoe UI"), 8);
+        QFont f = iconFont(8);
         f.setBold(true);
         drawIconLabel(p, QRectF(11.5, 4.5, 15, 15), QStringLiteral("1"), f, pal.outline);
         break;

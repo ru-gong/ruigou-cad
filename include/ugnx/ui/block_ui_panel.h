@@ -184,6 +184,8 @@ public:
     [[nodiscard]] QString textValue(const QString& key) const;
     void setTextValue(const QString& key, const QString& val);
     [[nodiscard]] double evalDouble(const QString& key, const ExpressionTable& exprs, double fallback = 0.0) const;
+    [[nodiscard]] bool hasInvalidExpressions(QString* firstInvalidKeyOut = nullptr) const;
+    [[nodiscard]] bool hasUnfilledRequiredCollectors(QString* firstMissingSlotOut = nullptr) const;
     [[nodiscard]] int enumIndex(const QString& key) const;
     void setEnumIndex(const QString& key, int index);
     [[nodiscard]] bool boolValue(const QString& key) const;
@@ -266,7 +268,8 @@ private:
 
     std::vector<SelectionCollectorWidget*> collectorOrder_;
     QMap<QString, SelectionCollectorWidget*> collectors_;
-    std::map<QString, QLineEdit*> lineEdits_;
+    QStringList expressionOrder_;
+    std::map<QString, ExpressionSpinEdit*> lineEdits_;
     std::map<QString, QComboBox*> combos_;
     std::map<QString, QCheckBox*> checks_;
     std::map<QString, QLabel*> infoBoxes_;

@@ -2,6 +2,7 @@
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/ui_design_tokens.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QGraphicsOpacityEffect>
 #include <QHash>
@@ -15,6 +16,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QTextLayout>
+#include <QToolTip>
 #include <QWheelEvent>
 #include <algorithm>
 #include <string_view>
@@ -345,8 +347,20 @@ void CommandFinderPopup::dismiss() { debounce_.stop(); hide(); }
 void CommandFinderPopup::activateSelection(bool reveal) {
     const auto id = currentCommandId();
     if (id.isEmpty()) return;
+    const auto& match = matches_[selected_];
+    const auto* action = window()->findChild<QAction*>(id, Qt::FindDirectChildrenOnly);
+    QString hint;
+    if (action && !action->isEnabled()) {
+        hint = action->toolTip();
+        if (hint.isEmpty()) hint = QStringLiteral("命令当前不可用");
+    } else if (reveal && (!match.availableInWorkbench || !match.cmd->showInRibbon)) {
+        // Switching workbenches to reveal a button can end an active sketch or create a document.
+        hint = CommandSearchEngine::modulePath(*match.cmd, UiLanguage::ZhCN);
+    }
     dismiss();
-    if (reveal) emit revealRequested(id);
+    if (!hint.isEmpty()) {
+        if (anchor_) QToolTip::showText(anchor_->mapToGlobal(QPoint(0, anchor_->height())), hint, anchor_);
+    } else if (reveal) emit revealRequested(id);
     else emit commandChosen(id);
 }
 
@@ -371,14 +385,19 @@ bool CommandFinderPopup::eventFilter(QObject* watched, QEvent* event) {
     const bool escape = key == Qt::Key_Escape && (active || !anchor_->text().isEmpty());
     const bool navigation = key == Qt::Key_Up || key == Qt::Key_Down || key == Qt::Key_PageUp ||
         key == Qt::Key_PageDown || key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Tab;
-    if (!escape && !(active && navigation)) return false;
+    // Shift+Enter must never fall through to the line edit's returnPressed executor.
+    if (!reveal && !escape && !(active && navigation)) return false;
     if (event->type() == QEvent::ShortcutOverride) { event->accept(); return true; }
     if (escape) {
         if (!active) anchor_->clear();
         dismiss();
         return true;
     }
-    if (debounce_.isActive()) refreshResults(); // Enter during debounce must act on the new text.
+    if (reveal && !active && anchor_->text().trimmed().isEmpty()) {
+        event->accept();
+        return true;
+    }
+    if (debounce_.isActive() || (reveal && !active)) refreshResults();
     switch (key) {
     case Qt::Key_Up: selectRow(selected_ - 1); break;
     case Qt::Key_Down: selectRow(selected_ + 1); break;

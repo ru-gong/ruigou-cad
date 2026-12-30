@@ -472,10 +472,16 @@ std::optional<ResolvedEntityInput> MeasureController::resolve(const TopoRef& ref
     ResolvedEntityInput e;
     e.ref=ref;
     if (window_->currentWorkbench()==AppWorkbench::Assemblies && ref.componentInstanceTag) {
-        const auto* c=window_->assyDoc().findComponent(ref.componentInstanceTag);
-        if (!c || !c->part || c->suppressed) return {};
+        const auto& assembly=window_->assyDoc();
+        const auto* c=assembly.findComponent(ref.componentInstanceTag);
+        if (!c || !c->part || c->isSubAssemblyNode || assembly.isEffectivelySuppressed(*c)) return {};
         part=c->part.get();
-        e.worldXf=window_->assyDoc().effectiveTransform(*c);
+        const auto designXf=assembly.designWorldTransform(*c);
+        e.worldXf=designXf;
+        if (assembly.isExplodedViewActive() && ref.hasExactPickPoint) {
+            const auto displayXf=assembly.displayWorldTransform(*c);
+            e.ref.exactPickPoint=designXf.applyPoint(displayXf.inverse().applyPoint(ref.exactPickPoint));
+        }
     }
     if (!ref.sceneBodyTag && ref.bodyFeatureTag) {
         for (const auto& d:part->activeDatums()) if (d.featureTag==ref.bodyFeatureTag) {
@@ -730,9 +736,10 @@ void MeasureController::measureDistance() {
             const double radius=e.body && e.ref.kind==K::Face ? e.body->inspectFaceFast(e.body->resolveFaceRef(e.ref)).radius :
                 e.body && e.ref.kind==K::Edge ? e.body->inspectEdge(e.body->resolveEdgeRef(e.ref)).radius : 0;
             if (v.valid) overlay_.segs.push_back({c-v.unitDir*std::max(1.,radius),c+v.unitDir*std::max(1.,radius),C::Slot2,1.3f,Qt::DashDotLine});
-            return radius;
+            return std::pair{radius,v.unitDir};
         };
-        const auto ra=axis(first[0],a),rb=axis(second[0],b);
+        const auto [ra,axisA]=axis(first[0],a);
+        const auto rb=axis(second[0],b).first;
         rows.append({"孔径 Φ1 / Φ2",number(2*ra)+" / "+number(2*rb)+" mm"});
         rows.append({"轴线夹角",number(r.angleDeg)+"°"});
         auto isCylinder = [](const ResolvedEntityInput& entity) {
@@ -741,15 +748,31 @@ void MeasureController::measureDistance() {
         };
         if (std::min(std::abs(r.angleDeg),std::abs(180.-r.angleDeg))<1e-5 &&
             isCylinder(first[0]) && isCylinder(second[0]) && ra>0 && rb>0) {
-            const double wall=r.primaryValueMm-ra-rb;
-            rows.append({"最小壁厚",number(wall)+" mm"});
-            const auto u=(b-a).normalized();
-            const Vec3 offset=perpendicular(u)*(1.15*std::max(ra,rb));
-            const Vec3 start=a+u*ra, end=b-u*rb;
-            overlay_.segs.push_back({start,start+offset,C::Slot1,1,Qt::DashLine,false,false,false});
-            overlay_.segs.push_back({end,end+offset,C::Slot1,1,Qt::DashLine,false,false,false});
-            overlay_.segs.push_back({start+offset,end+offset,C::Slot1,1.6f});
-            overlay_.labels.push_back({(start+end)*.5+offset,"最小壁厚 "+number(wall,2),{},C::Slot1});
+            const auto& eA=first[0];
+            const auto& eB=second[0];
+            const bool sameSolid=eA.ref.componentInstanceTag==eB.ref.componentInstanceTag &&
+                eA.ref.sceneBodyTag!=kNullTag && eA.ref.sceneBodyTag==eB.ref.sceneBodyTag &&
+                eA.body==eB.body && eA.body->solidCount()>0;
+            const bool coaxial=r.primaryValueMm<1e-6;
+            const bool nested=coaxial || r.primaryValueMm<std::abs(ra-rb);
+            const double gap=r.primaryValueMm-ra-rb;
+            // Intersecting holes in a single body have no intervening wall.
+            if (!sameSolid || nested || gap>0) {
+                const QString label=sameSolid?"最小壁厚":"最小间隙";
+                const double value=sameSolid && nested ? std::abs(ra-rb) : std::max(0.,gap);
+                rows.append({label,number(value)+" mm"});
+                Vec3 labelPoint=(a+b)*.5;
+                if (value>0 && (coaxial || gap>0)) {
+                    const Vec3 u=coaxial?perpendicular(axisA):(b-a).normalized();
+                    const Vec3 offset=axisA.cross(u).normalized()*(1.15*std::max(ra,rb));
+                    const Vec3 start=a+u*ra, end=b+u*(coaxial?rb:-rb);
+                    overlay_.segs.push_back({start,start+offset,C::Slot1,1,Qt::DashLine,false,false,false});
+                    overlay_.segs.push_back({end,end+offset,C::Slot1,1,Qt::DashLine,false,false,false});
+                    overlay_.segs.push_back({start+offset,end+offset,C::Slot1,1.6f});
+                    labelPoint=(start+end)*.5+offset;
+                }
+                overlay_.labels.push_back({labelPoint,label+" "+number(value,2),{},C::Slot1});
+            }
         }
     } else {
         overlay_.segs={{a,b,C::Slot1,2.3f,Qt::SolidLine,true,true}};
@@ -808,7 +831,9 @@ void MeasureController::measureAngle() {
         auto direction=[](const ResolvedEntityInput& e) {
             UgVectorSpec spec;
             spec.primaryRef=e;
-            spec.method=e.ref.kind==K::Edge?UgVectorMethod::CurveOrAxis:UgVectorMethod::FaceNormal;
+            // Inferred uses the axis for cylinders/cones. Explicit FaceNormal
+            // in the two-vector editor is handled by evaluateVector().
+            spec.method=e.ref.kind==K::Edge?UgVectorMethod::CurveOrAxis:UgVectorMethod::Inferred;
             return AnalysisOps::resolveVector(spec);
         };
         v1=direction(picks[0]); v2=direction(picks[1]);
@@ -838,7 +863,12 @@ void MeasureController::measureAngle() {
         overlay_.markers.push_back({o,MarkerShape::Ring,C::Amber,9});
         overlay_.segs={{o,r.anchor1World,C::Slot1},{o,r.anchor2World,C::Slot2}};
     }
-    const bool linePlane=method==2 && ((picks[0].ref.kind==K::Edge)!=(picks[1].ref.kind==K::Edge));
+    auto isPlane=[](const ResolvedEntityInput& e) {
+        return e.isDatumPlane || (e.body && e.ref.kind==K::Face &&
+            e.body->inspectFaceFast(e.body->resolveFaceRef(e.ref)).kind==AnalyticSurfaceKind::Plane);
+    };
+    const bool linePlane=method==2 && ((picks[0].ref.kind==K::Edge && isPlane(picks[1])) ||
+                                      (picks[1].ref.kind==K::Edge && isPlane(picks[0])));
     if (linePlane) {
         const Vec3 edge=picks[0].ref.kind==K::Edge ? x:y,faceNormal=picks[0].ref.kind==K::Edge ? y:x;
         const Vec3 inPlane=edge-faceNormal*edge.dot(faceNormal);
@@ -885,7 +915,8 @@ void MeasureController::selectVisibleBodies() {
     std::vector<TopoRef> selected;
     auto append=[&](const PartDocument& part,SafeTag component) {
         for (const auto& body:part.activeBodies()) {
-            if (body.isSheet || body.isCurve || !part.layers().isObjectVisible(body.bodyTag)) continue;
+            const auto tag=part.layers().allObjectProps().contains(body.bodyTag)?body.bodyTag:body.ownerFeatureTag;
+            if (body.isSheet || body.isCurve || !part.layers().isObjectVisible(tag)) continue;
             TopoRef ref;
             ref.kind=K::Solid; ref.sceneBodyTag=body.bodyTag; ref.bodyFeatureTag=body.ownerFeatureTag;
             ref.componentInstanceTag=component; ref.sourceShapeRevision=body.brep.shapeRevisionId();
@@ -894,7 +925,7 @@ void MeasureController::selectVisibleBodies() {
     };
     if (window_->currentWorkbench()==AppWorkbench::Assemblies) {
         for (const auto& c:window_->assyDoc().components())
-            if (c.part && c.visible && !c.suppressed && !c.isSubAssemblyNode) append(*c.part,c.instanceTag);
+            if (c.part && !c.isSubAssemblyNode && window_->assyDoc().isEffectivelyVisible(c)) append(*c.part,c.instanceTag);
     } else append(window_->partDoc(),kNullTag);
     collectors_["body.bodies"]->setSelectedRefs(selected);
 }
@@ -904,15 +935,16 @@ namespace {
 // Use OCCT's triangulation integrator explicitly for the mesh-only option. The
 // automatic kernel path intentionally prefers an existing exact cache entry.
 Result<MultiBodyMeasureResult> measureMeshBodies(const std::vector<ResolvedEntityInput>& bodies,
-        double density, std::vector<Vec3>& centers) {
+        const std::vector<WeightedBodyMassInput>& items, std::vector<Vec3>& centers) {
     using Report=Result<MultiBodyMeasureResult>;
-    if (!std::isfinite(density) || density<=0) return Report::failure(ErrorCode::InvalidInput,"密度须为正值");
     MultiBodyMeasureResult r;
     r.isApproximateMesh=true;
-    r.densityKgPerM3=density;
     GProp_GProps combined;
     try {
-        for (const auto& e:bodies) {
+        for (size_t i=0;i<bodies.size();++i) {
+            const auto& e=bodies[i];
+            const auto density=items[i].material.densityKgPerM3;
+            if (!std::isfinite(density) || density<=0) return Report::failure(ErrorCode::InvalidInput,"密度须为正值");
             if (!e.mesh || e.mesh->indices.empty()) return Report::failure(ErrorCode::InvalidInput,"实体缺少三角网格");
             const auto& t=e.worldXf;
             gp_Trsf xf;
@@ -922,7 +954,9 @@ Result<MultiBodyMeasureResult> measureMeshBodies(const std::vector<ResolvedEntit
             GProp_GProps volume,area;
             BRepGProp::VolumeProperties(shape,volume,false,true,true);
             BRepGProp::SurfaceProperties(shape,area,true,true);
-            combined.Add(volume);
+            // Weight the moments before combining; geometric volume stays unweighted.
+            combined.Add(volume,density);
+            r.volumeMm3+=std::abs(volume.Mass());
             const auto center=volume.CentreOfMass();
             centers.push_back({center.X(),center.Y(),center.Z()});
             r.surfaceAreaMm2+=area.Mass();
@@ -934,42 +968,83 @@ Result<MultiBodyMeasureResult> measureMeshBodies(const std::vector<ResolvedEntit
         }
         const auto center=combined.CentreOfMass();
         r.centerOfGravityWorld={center.X(),center.Y(),center.Z()};
-        r.volumeMm3=std::abs(combined.Mass());
-        r.massKg=r.volumeMm3*density*1e-9;
+        r.massKg=std::abs(combined.Mass())*1e-9;
         r.massGrams=1000*r.massKg;
+        r.densityKgPerM3=r.volumeMm3>0?r.massKg*1e9/r.volumeMm3:0;
         const auto mat=combined.MatrixOfInertia();
         for (int i=0;i<3;++i) for (int j=0;j<3;++j)
-            r.inertiaTensorKgMm2[i*3+j]=mat.Value(i+1,j+1)*density*1e-9;
+            r.inertiaTensorKgMm2[i*3+j]=mat.Value(i+1,j+1)*1e-9;
         auto& m=r.principalMomentsKgMm2;
         combined.PrincipalProperties().Moments(m[0],m[1],m[2]);
-        for (auto& v:m) v*=density*1e-9;
+        for (auto& v:m) v*=1e-9;
         return Report::success(r);
     } catch (const Standard_Failure&) { return Report::failure(ErrorCode::InvalidOutput,"网格积分失败"); }
 }
 }
 
 void MeasureController::measureBody() {
-    const auto& mat=window_->partDoc().material();
-    panel_->setInfoBoxHtml("body.matInfo",QString("当前材料：%1 · %2 g/cm³").arg(QString::fromStdString(mat.nameZh).toHtmlEscaped(),number(mat.densityKgPerM3/1000,3)));
-    auto bodies=entities("body.bodies");
-    const int skipped=int(std::erase_if(bodies,[](const auto& e){return !e.body || e.body->isSheetBody() || !e.body->solidCount();}));
+    const bool assembly=window_->currentWorkbench()==AppWorkbench::Assemblies;
+    const bool useMaterial=panel_->enumIndex("body.densitySrc")==0;
+    const double temporaryDensity=useMaterial?0:1000*panel_->evalDouble("body.density",window_->partDoc().expressions(),-1);
+    if (!useMaterial && (!std::isfinite(temporaryDensity) || temporaryDensity<=0)) {
+        panel_->setStatusBanner("密度须为正值",true);
+        return;
+    }
+    std::vector<ResolvedEntityInput> bodies;
+    std::vector<WeightedBodyMassInput> items;
+    std::vector<TopoRef> kept;
+    QStringList materials;
+    auto describe=[](const EngineeringMaterial& mat) {
+        return QString("%1 · %2 g/cm³").arg(QString::fromStdString(mat.nameZh).toHtmlEscaped(),number(mat.densityKgPerM3/1000,3));
+    };
+    if (!assembly && useMaterial) materials.append(describe(window_->partDoc().material()));
+    int skipped=0;
+    for (const auto& ref:collectors_["body.bodies"]->selectedRefs()) {
+        const auto e=resolve(ref);
+        if (!e) continue;
+        if (!e->body || !e->body->solidCount()) { ++skipped; continue; }
+        const auto* comp=assembly && ref.componentInstanceTag ? window_->assyDoc().findComponent(ref.componentInstanceTag) : nullptr;
+        auto mat=comp ? comp->part->material() : window_->partDoc().material();
+        if (!useMaterial) mat.densityKgPerM3=temporaryDensity;
+        else if (assembly) {
+            const auto desc=describe(mat);
+            if (!materials.contains(desc)) materials.append(desc);
+        }
+        kept.push_back(ref); // Keep display picks in the collector; resolve converts them once.
+        bodies.push_back(*e);
+        items.push_back({*e->body,std::move(mat),e->worldXf});
+    }
+    if (useMaterial) panel_->setInfoBoxHtml("body.matInfo",materials.isEmpty()?"请选择实体":"当前材料："+materials.join("<br>"));
     if (skipped) {
-        std::vector<TopoRef> refs;
-        for (const auto& e:bodies) refs.push_back(e.ref);
-        collectors_["body.bodies"]->setSelectedRefs(refs);
+        collectors_["body.bodies"]->setSelectedRefs(kept);
         panel_->setStatusBanner(QString("片体无体积，已忽略 %1 个").arg(skipped));
     }
     if (bodies.empty()) return;
-    const double density=panel_->enumIndex("body.densitySrc")==0 ? mat.densityKgPerM3 :
-        1000*panel_->evalDouble("body.density",window_->partDoc().expressions(),-1);
+    const double density=items.front().material.densityKgPerM3;
     const int accuracy=panel_->enumIndex("body.accuracy");
+    const bool weighted=assembly && useMaterial && bodies.size()>1 && accuracy!=1;
     std::vector<Vec3> centers;
-    auto report=accuracy==1 ? measureMeshBodies(bodies,density,centers) : AnalysisOps::measureBodies(bodies,density,true);
+    // The exact geometry pass supplies placed bounds and caches each prototype's
+    // integrals. Only the per-occurrence pass assigns mass in a mixed assembly.
+    auto report=accuracy==1 ? measureMeshBodies(bodies,items,centers) :
+        AnalysisOps::measureBodies(bodies,weighted?0:density,!weighted);
     if (!report.ok()) {panel_->setStatusBanner(QString::fromStdString(report.message),true);return;}
-    const auto& r=*report.value;
+    auto& r=*report.value;
+    if (weighted) {
+        const auto sum=AnalysisOps::computeHeterogeneousMassProperties(items);
+        r.massKg=sum.massKg;
+        r.massGrams=sum.massGrams;
+        r.centerOfGravityWorld=sum.centerOfGravity;
+        r.inertiaTensorKgMm2=sum.inertiaTensorKgMm2;
+        const auto& m=sum.principalMomentsKgMm2;
+        r.principalMomentsKgMm2={m.x,m.y,m.z};
+        r.densityKgPerM3=sum.volumeMm3>0?sum.massKg*1e9/sum.volumeMm3:0;
+    }
     if (r.isApproximateMesh && accuracy!=1) {
-        for (const auto& e:bodies)
-            if (!AnalysisOps::hasCachedMassProperties(*e.body)) window_->requestExactMass(*e.body,e.ref.sceneBodyTag,mat);
+        for (size_t i=0;i<bodies.size();++i) {
+            const auto& e=bodies[i];
+            if (!AnalysisOps::hasCachedMassProperties(*e.body)) window_->requestExactMass(*e.body,e.ref.sceneBodyTag,items[i].material);
+        }
         if (accuracy==2) { panel_->setStatusBanner("精确计算中"); return; }
     }
     const auto frame=panel_->enumIndex("body.boxFrame") ? viewport_->wcsFrame() : CoordinateSystem::worldXY();
@@ -983,8 +1058,9 @@ void MeasureController::measureBody() {
     if (panel_->boolValue("body.showCog")) {
         overlay_.markers.push_back({cog,MarkerShape::Cog,C::Neutral,14,frame.xAxis,frame.yAxis});
         overlay_.labels.push_back({cog,"COG",coords(cog,3),C::Neutral});
-        if (bodies.size()>1 && centers.empty()) for (const auto& e:bodies) {
-            const auto mp=AnalysisOps::computeFastMassProperties(*e.body,*e.mesh,mat);
+        if (bodies.size()>1 && centers.empty()) for (size_t i=0;i<bodies.size();++i) {
+            const auto& e=bodies[i];
+            const auto mp=AnalysisOps::computeFastMassProperties(*e.body,*e.mesh,items[i].material);
             centers.push_back(e.worldXf.applyPoint(mp.centerOfGravity));
         }
         if (centers.size()>1) for (auto center:centers) overlay_.markers.push_back({center,MarkerShape::Dot,C::Dim,5});
@@ -1000,7 +1076,8 @@ void MeasureController::measureBody() {
     const QString mass=r.massKg>=1?number(r.massKg)+" kg":number(r.massGrams,3)+" g";
     table("body.table",{{"实体数",QString::number(r.solidCount)},{"体积",number(r.volumeMm3,0)+" mm³"},
         {"体积",number(r.volumeMm3/1000,3)+" cm³"},{"表面积",number(r.surfaceAreaMm2,2)+" mm²"},
-        {"质量",mass},{"密度",number(density/1000,3)+" g/cm³"},{"包络盒",number(size.x,2)+" × "+number(size.y,2)+" × "+number(size.z,2)+" mm"},
+        {"质量",mass},{materials.size()>1?"平均密度":"密度",number(r.densityKgPerM3/1000,3)+" g/cm³"},
+        {"包络盒",number(size.x,2)+" × "+number(size.y,2)+" × "+number(size.z,2)+" mm"},
         {"计算方式",r.isApproximateMesh?"网格估算":"精确积分"}});
     table("body.cog",{xyz("ABS",cog),xyz("WCS",viewport_->wcsFrame().toLocal3(cog))});
     if (tables_["body.inertia"]->isVisibleTo(panel_)) {
@@ -1055,7 +1132,7 @@ void MeasureController::measureFace() {
             overlay_.segs.push_back({p,p+dmax,C::Slot1,1.4f,Qt::SolidLine,false,false,false,24});
         }
     }
-    const QString concavity=r.gaussianCurvature<0?"鞍形":r.meanCurvature<0?"凹":r.meanCurvature>0?"凸":"平面";
+    const QString concavity=r.gaussianCurvature<0?"鞍形":r.meanCurvature<0?"外凸":r.meanCurvature>0?"内凹":"平面";
     overlay_.labels.push_back({p,"Rmin "+radius(r.minCurvatureRadiusMm,3),r.minCurvatureRadiusMm<0?"凹":"",C::Slot2,false,{},dmin,24});
     overlay_.labels.push_back({p,"Rmax "+radius(r.maxCurvatureRadiusMm,3),r.maxCurvatureRadiusMm<0?"凹":"",C::Slot1,false,{},dmax,24});
     QList<QStringList> rows{{"面数",QString::number(r.faceCount)},{"总面积",number(r.totalAreaMm2,2)+" mm²"},

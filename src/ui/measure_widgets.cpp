@@ -397,14 +397,9 @@ VectorConstructorWidget::VectorConstructorWidget(BlockUiDialogPanel* host, const
         field->setText(i == 2 ? QStringLiteral("1") : QStringLiteral("0"));
         label->setBuddy(field);
         ijk->addWidget(field,1);
-        connect(field,&QLineEdit::editingFinished,this,[this] {
-            emit inputsChanged(key_);
-            if (method() != VectorMethod::Components || !result_.valid) return;
-            // Write back the controller's normalized input direction, before reversal.
-            const Vec3 dir = result_.reversed ? -result_.dir : result_.dir;
-            const double parts[] = {dir.x,dir.y,dir.z};
-            for (int j = 0; j < 3; ++j) components_[j]->setText(QString::number(parts[j],'f',4));
-        });
+        // The controller normalizes all three evaluated inputs together. Preserve
+        // the coefficients and expressions for the next edit.
+        connect(field,&QLineEdit::editingFinished,this,[this] { emit inputsChanged(key_); });
     }
 
     auto* resultRow = new QWidget(editor_);
@@ -547,7 +542,7 @@ void VectorConstructorWidget::setResult(const VectorResult& result) {
         advanceTimer_->stop();
         flashTimer_->stop();
     } else if (newlyDefined && expanded_) {
-        advanceTimer_->start(150);
+        if (method()!=VectorMethod::Components) advanceTimer_->start(150);
         flashTimer_->start(400);
     }
     updateResultDisplay();

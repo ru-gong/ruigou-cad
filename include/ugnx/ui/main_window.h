@@ -107,6 +107,7 @@ private:
     void setupTopChromeAndRibbon();
     void setupClassicMenuBar();
     void updateMenuBarForWidth();
+    void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -115,6 +116,10 @@ private:
     QString documentPath(int index) const;
     void renameDocumentTab(int index);
     void markTabDirty(int index);
+    bool hasDirtyTabs() const;
+    bool confirmWorkspaceReplacement();
+    bool collectCommittedWorkspace(WorkspaceBundle& bundle, std::string* error);
+    void clearOwnedRecovery();
     bool dispatchCommand(const QString& commandId);
     void applyShellTheme();
     void toggleBodyVisibility(SafeTag tag);
@@ -127,6 +132,10 @@ private:
     void finishWorkPart();
     void openComponentOrSubAssemblyInNewPartTab(SafeTag instTag);
     SafeTag selectedComponentTag() const;
+    void syncMoveComponentFields(SafeTag instanceTag);
+    void scheduleMoveInterferenceCheck();
+    void commitAssemblyTransforms(const std::string& label);
+    void discardPreviewMark();
     void configureAssemblyPanel(const QString& command, const std::vector<TopoRef>& selection);
     bool applyAssemblyPanel(const QString& command);
     std::shared_ptr<PartDocument> chooseComponentFile();
@@ -141,6 +150,9 @@ private:
     void editPreferences(bool visualization);
     void showTextReport(const QString& title, const QString& text);
     void updateDrawingSheetsForPart();
+    [[nodiscard]] bool drawingUsesAssembly() const;
+    void createStandardDrawingViews(DrawingSheet& sheet, double scale);
+    bool verifyDrawingExport(const std::string& tabId, bool allSheets = false);
     void populateGearboxHousing();
     void setupSelectionBar();
     void setupCentralWorkspace();
@@ -172,6 +184,10 @@ private:
     AppWorkbench currentWorkbench_ = AppWorkbench::Modeling;
     AppWorkbench previous3DWorkbench_ = AppWorkbench::Modeling;
     bool suppressPromptsForTests_ = false;
+    QTimer* recoveryTimer_ = nullptr;
+    bool ownsRecoverySnapshot_ = false;
+    Vec3 baseSectionOrigin_{};
+    QTimer* moveClashTimer_ = nullptr;
     Vec3 activeVectorDir_{0.0, 0.0, 1.0};
 
     std::shared_ptr<PartDocument> partDoc_;

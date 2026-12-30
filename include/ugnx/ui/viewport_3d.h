@@ -21,6 +21,7 @@
 #include <QString>
 #include <QTimer>
 #include <QWheelEvent>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -240,6 +241,12 @@ public:
     void setSectionOffset(double offsetMm);
 
     // Camera Controls (Standard NX Views + Smooth Fit + F8 Snap Closest Ortho)
+    [[nodiscard]] Vec3 cameraForward() const noexcept { return camForward_; }
+    [[nodiscard]] Vec3 cameraUp() const noexcept { return camUp_; }
+    [[nodiscard]] Vec3 cameraTarget() const noexcept { return camTarget_; }
+    [[nodiscard]] double cameraDistance() const noexcept { return camDistance_; }
+    [[nodiscard]] double virtualTrackballRadiusPx() const noexcept;
+    void rollViewByDegrees(double clockwiseDegrees);
     void fitViewToScene();
     void setTrimetricView();
     void setIsometricView();
@@ -388,6 +395,13 @@ private:
     bool canShowCursorBadge() const;
     void drawBrandWatermark(QPainter& painter, const QRectF& pinPill);
     void drawCursorBadge(QPainter& painter, const QRectF& snapLabel);
+    std::optional<std::uint64_t> hudSignature(qreal dpr) const;
+    bool hasVertexHighlights() const;
+    void zoomAt(const QPoint& pos, double factor);
+    double worldPickRadiusMm() const;
+    Vec3 visibleSnapPoint(const BrepBody& body, const PickHit& hit, const RigidTransform& xf,
+                          std::string* badge = nullptr) const;
+    SketchSnapResult sketchSnapAt(const Vec2& uv, const std::optional<Vec2>& strokeStart) const;
     Ray3D screenToWorldRay(const QPoint& logicalPos) const;
     QPointF worldToScreen(const Vec3& worldPt, bool* inFrontOut = nullptr) const;
     Vec2 screenToSketchUV(const QPoint& logicalPos) const;
@@ -433,12 +447,19 @@ private:
     void drawTriad(QPainter& painter, TriadTarget target);
     int hitTestTriad(const QPoint& pos, TriadTarget target) const;
     void dragTriad(const QPoint& pos, bool smooth);
-    std::vector<PickHit> hitsAt(const QPoint& pos, bool camera = false) const;
+    enum class PickPurpose { Select, QuickPick, Camera, SketchProjection, Activation };
+    std::vector<PickHit> hitsAt(const QPoint& pos, PickPurpose purpose = PickPurpose::Select) const;
     RigidTransform partPlacement(SafeTag bodyTag) const;
     TopoRef pickRef(const PickHit& hit, SubshapeKind kind, int index) const;
     void selectPickedRef(const TopoRef& ref, bool toggle);
     void quickPickHeld();
-    void beginOrbit(const QPoint& pos);
+    [[nodiscard]] Vec3 resolveOrbitPivotAt(const QPoint& pos) const;
+    void beginOrbit(const QPoint& pos, bool forceLinearRoll = false);
+    void resetCameraDrag();
+    void applyOrbitScreenXY(double dxPx, double dyPx, const Vec3& pivotWorld);
+    void applyScreenNormalRoll(double clockwiseRadians, const Vec3& pivotWorld);
+    void applyPanScreenXY(double dxPx, double dyPx);
+    void armTrackpadRollHud(const Vec3& pivot);
     void finishSketchStroke();
     int renderWidth() const { return captureSize_.isValid() ? captureSize_.width() : width(); }
     int renderHeight() const { return captureSize_.isValid() ? captureSize_.height() : height(); }
@@ -466,6 +487,14 @@ private:
     bool rotateAboutCursor_ = true;
     Vec3 orbitPivotWorld_;
     bool orbitScreenRollMode_ = false;
+    bool orbitLinearRollMode_ = false;
+
+    enum class TrackpadScrollMode { None, Orbit, Pan, ScreenRoll, Zoom };
+    TrackpadScrollMode trackpadMode_ = TrackpadScrollMode::None;
+    Qt::KeyboardModifiers trackpadLatchedMods_ = Qt::NoModifier;
+    Vec3 trackpadPivotWorld_;
+    bool trackpadRollHudActive_ = false;
+    QTimer trackpadRollHudTimer_;
 
     // Mouse interaction & Rubber-band Box Selection state
     QPoint lastMousePos_;
@@ -578,17 +607,27 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> hudShader_;
     struct GpuMeshEntry {
         GLuint solidVbo = 0, solidEbo = 0, sharpEdgeVbo = 0, allEdgeVbo = 0;
+        GLuint scalarVbo = 0;
+        std::uint64_t scalarRevisionId = 0;
+        std::vector<std::uint8_t> scalarValidMask;
         GLsizei sharpVertCount = 0, allVertCount = 0;
         std::unordered_map<int, std::pair<GLint, GLsizei>> edgeSliceByIdx;
-        std::uint64_t lastUse = 0;
+        std::uint64_t lastFrame = 0;
+        std::size_t bytes = 0;
+        std::list<std::uint64_t>::iterator lru;
     };
     std::unordered_map<std::uint64_t, GpuMeshEntry> gpuMeshCache_;
-    std::uint64_t gpuUseClock_ = 0;
+    std::list<std::uint64_t> gpuLru_;
+    std::uint64_t gpuFrame_ = 0;
+    std::size_t gpuBytes_ = 0;
     GpuMeshEntry& gpuEntry(std::uint64_t revision);
+    void trimGpuCache();
     void deleteGpuEntry(const GpuMeshEntry& entry);
     void releaseGlResources();
     QMetaObject::Connection contextDestruction_;
     QImage hudBuffer_;
+    std::uint64_t hudRevision_ = 0;
+    std::optional<std::uint64_t> uploadedHudSignature_;
     int hudTexW_ = 0, hudTexH_ = 0;
     unsigned int vao_ = 0;
     unsigned int vbo_ = 0;

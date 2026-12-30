@@ -1,4 +1,5 @@
 #include "ugnx/ui/brand_art.h"
+#include "ugnx/ui/ui_design_tokens.h"
 #include "ugnx/core/brand_identity.h"
 #include <algorithm>
 
@@ -128,11 +129,12 @@ void stampRenderSignature(QImage& image, ThemeMode mode) {
     p.setRenderHint(QPainter::Antialiasing);
     const qreal dpr = image.devicePixelRatio();
     p.scale(s / dpr, s / dpr);
-    QFont font(QStringLiteral("Microsoft YaHei UI"));
+    QFont font = ds::uiFont(ds::type::body, QFont::DemiBold);
     font.setPixelSize(12);
-    font.setWeight(QFont::DemiBold);
+    // Keep the signature neutral even on devices with LCD subpixel antialiasing.
+    font.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias | QFont::NoSubpixelAntialias));
     p.setFont(font);
-    const qreal width = 46 + QFontMetricsF(font).horizontalAdvance(label);
+    const qreal width = 46 + QFontMetricsF(font, &image).horizontalAdvance(label);
     const QRectF plaque(image.width() / s - 20 - width, image.height() / s - 50, width, 30);
     p.setBrush(dark ? QColor(27, 28, 26, 204) : QColor(255, 255, 255, 214));
     p.setPen(QPen(dark ? QColor(255, 255, 255, 30) : QColor(30, 32, 29, 30), 1));

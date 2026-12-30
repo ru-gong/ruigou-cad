@@ -31,6 +31,17 @@ constexpr int kLabelColW = 92;
 constexpr int kFxColW = 20;
 constexpr int kUnitColW = 28;
 
+bool activeForValidation(const QWidget* input, const QWidget* panel) {
+    if (!input->isEnabledTo(panel)) return false;
+    for (auto* w = input; w && w != panel; w = w->parentWidget()) {
+        // Validate collapsed accordions and newly created rows awaiting their first show.
+        // Skip explicitly hidden inputs belonging to another command mode.
+        if (w->isHidden() && w->testAttribute(Qt::WA_WState_ExplicitShowHide)
+            && !w->property("blockGroupContent").toBool()) return false;
+    }
+    return true;
+}
+
 void layoutFieldRow(QLabel* label, QWidget* fx, QWidget* field, const QString& unit) {
     auto* holder = field->parentWidget();
     auto* row = new QHBoxLayout(holder);
@@ -516,7 +527,7 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
             if (!ed) continue;
             QSignalBlocker blk(ed);
             ed->setText(ed->property("ugnx_default").toString());
-            if (auto* spin = qobject_cast<ExpressionSpinEdit*>(ed)) spin->refreshEvaluation();
+            ed->refreshEvaluation();
         }
         for (auto& [k, cb] : combos_) {
             if (!cb) continue;
@@ -576,6 +587,7 @@ void BlockUiDialogPanel::clearPanel() {
 
     collectorOrder_.clear();
     collectors_.clear();
+    expressionOrder_.clear();
     lineEdits_.clear();
     combos_.clear();
     checks_.clear();
@@ -641,6 +653,7 @@ QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle, const 
     cardLayout->addWidget(toggle);
 
     auto* content = new QWidget(card);
+    content->setProperty("blockGroupContent", true);
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(10,8,10,10);
     layout->setSpacing(ds::space::sm);
@@ -960,6 +973,7 @@ QLineEdit* BlockUiDialogPanel::addField(QVBoxLayout* group, const QString& key, 
     }
     layoutFieldRow(fieldLabel, fx, edit, unit);
     (group ? group : groupsContainerLayout_)->addWidget(rowWidget);
+    if (!textOnly) expressionOrder_.append(key);
     lineEdits_[key] = edit;
     fieldRows_[key] = rowWidget;
     connect(edit,&QLineEdit::textChanged,this,&BlockUiDialogPanel::parametersChanged);
@@ -1076,6 +1090,36 @@ void BlockUiDialogPanel::setTextValue(const QString& key, const QString& val) {
     if (it != lineEdits_.end() && it->second && it->second->text() != val) {
         it->second->setText(val);
     }
+}
+
+bool BlockUiDialogPanel::hasInvalidExpressions(QString* firstInvalidKeyOut) const {
+    if (firstInvalidKeyOut) firstInvalidKeyOut->clear();
+    const auto invalid = [this](const ExpressionSpinEdit* edit) {
+        // Re-evaluate against the live table, even when textChanged was blocked.
+        return activeForValidation(edit, this) && edit->effectiveMode() != ExpressionSpinEdit::Mode::Text
+            && !edit->evaluatedValue().has_value();
+    };
+    for (const auto& key : expressionOrder_) {
+        if (!invalid(lineEdits_.at(key))) continue;
+        if (firstInvalidKeyOut) *firstInvalidKeyOut = key;
+        return true;
+    }
+    for (const auto* vc : constructorOrder_) {
+        if (!std::any_of(vc->components_.begin(), vc->components_.end(), invalid)) continue;
+        if (firstInvalidKeyOut) *firstInvalidKeyOut = vc->key_;
+        return true;
+    }
+    return false;
+}
+
+bool BlockUiDialogPanel::hasUnfilledRequiredCollectors(QString* firstMissingSlotOut) const {
+    if (firstMissingSlotOut) firstMissingSlotOut->clear();
+    for (const auto* col : collectorOrder_) {
+        if (col->optional_ || !col->selectedRefs().empty() || !activeForValidation(col, this)) continue;
+        if (firstMissingSlotOut) *firstMissingSlotOut = col->slotKey();
+        return true;
+    }
+    return false;
 }
 
 double BlockUiDialogPanel::evalDouble(
@@ -1248,7 +1292,7 @@ void BlockUiDialogPanel::setStatusBanner(const QString& message, bool isError) {
 void BlockUiDialogPanel::setExpressionContext(const ExpressionTable* exprs) {
     exprs_ = exprs;
     for (const auto& [key,field] : lineEdits_) {
-        if (auto* edit = qobject_cast<ExpressionSpinEdit*>(field)) edit->setExpressionContext(exprs);
+        field->setExpressionContext(exprs);
     }
     for (auto* vc : constructors_)
         for (auto* edit : vc->findChildren<ExpressionSpinEdit*>()) edit->setExpressionContext(exprs);
