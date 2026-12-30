@@ -9,9 +9,9 @@
 using namespace ugnx::ui;
 
 int main(int argc, char** argv) {
-    qputenv("QT_QPA_PLATFORM", "offscreen");
+    if (!qputenv("QT_QPA_PLATFORM", "offscreen")) return 1;
     QCoreApplication app(argc, argv);
-    if (app.arguments().size() != 2) return 2;
+    if (app.arguments().size() != 2 || app.arguments()[1].isEmpty()) return 2;
     const QList<int> sizes{12, 16, 18, 20, 24, 32, 40, 44, 48, 64, 256};
     QList<QByteArray> images;
     QByteArray ico;
@@ -21,12 +21,14 @@ int main(int argc, char** argv) {
     quint32 offset = 6 + 16 * sizes.size();
     for (int size : sizes) {
         QImage image(size, size, QImage::Format_ARGB32_Premultiplied);
+        if (image.isNull()) return 1;
         image.fill(Qt::transparent);
         QPainter painter(&image);
+        if (!painter.isActive()) return 1;
         BrandArt::paintEmblem(painter, QRectF(image.rect()), BrandArt::Style::Tile, false);
-        painter.end();
+        if (!painter.end()) return 1;
         QBuffer buffer(&images.emplaceBack());
-        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) return 1;
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG") || images.back().isEmpty()) return 1;
         const quint32 bytes = images.back().size();
         out << quint8(size % 256) << quint8(size % 256) << quint8(0) << quint8(0)
             << quint16(1) << quint16(32) << bytes << offset;
@@ -38,8 +40,15 @@ int main(int argc, char** argv) {
     // Keep the resource timestamp stable on incremental builds.
     const QString path = app.arguments()[1];
     QFile existing(path);
-    if (existing.open(QIODevice::ReadOnly) && existing.size() == ico.size() && existing.readAll() == ico) return 0;
-    existing.close();
+    if (existing.exists()) {
+        if (!existing.open(QIODevice::ReadOnly)) return 1;
+        if (existing.size() == ico.size()) {
+            const auto bytes = existing.readAll();
+            if (existing.error() != QFileDevice::NoError) return 1;
+            if (bytes == ico) return 0;
+        }
+        existing.close();
+    }
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(ico) != ico.size()) return 1;
     return file.commit() ? 0 : 1;
