@@ -19,6 +19,8 @@
 
 namespace ugnx {
 
+enum class MaterialSource { DefaultAssumed, SupplierDeclared, UserConfirmed };
+
 // Mirrors NX LIBCMOD FEATURE_RECORD (FREC) taxonomy from nx-research/09-pipelines/feature-record-layer.md
 enum class FeatureKind {
     DatumCsys,
@@ -137,9 +139,18 @@ class PartDocument {
 public:
     PartDocument();
     explicit PartDocument(std::string partName, UnitSystem units = UnitSystem::MillimeterGramSecond);
+    // Value copies are independent prototypes. Share a PartDocument pointer for an occurrence.
+    PartDocument(const PartDocument& other);
+    PartDocument& operator=(const PartDocument& other);
+    PartDocument(PartDocument&&) = default;
+    PartDocument& operator=(PartDocument&&) = default;
 
     [[nodiscard]] const std::string& partName() const noexcept { return partName_; }
     void setPartName(std::string name) { partName_ = std::move(name); }
+    [[nodiscard]] const std::string& prototypeUuid() const noexcept { return prototypeUuid_; }
+    void setPrototypeUuid(const std::string& uuid);
+    void regeneratePrototypeUuid();
+    [[nodiscard]] std::shared_ptr<PartDocument> cloneIndependentVariant() const;
     [[nodiscard]] const std::string& filePath() const noexcept { return filePath_; }
     void setFilePath(std::string path) { filePath_ = std::move(path); }
 
@@ -158,11 +169,16 @@ public:
 
     [[nodiscard]] const std::string& materialId() const noexcept { return materialId_; }
     void setMaterialId(const std::string& matId) { materialId_ = matId; }
+    [[nodiscard]] MaterialSource materialSource() const noexcept { return materialSource_; }
+    void setMaterialSource(MaterialSource source) noexcept { materialSource_ = source; }
     [[nodiscard]] const EngineeringMaterial& material() const { return MaterialLibrary::findById(materialId_); }
 
     // Feature Tree (FREC) Management
     SafeTag allocateTag() noexcept { return nextTag_++; }
     SafeTag addFeature(FeatureRecord rec, bool regenerateNow = true);
+    Result<SafeTag> addFeatureAtomic(FeatureRecord rec);
+    ErrorCode updateFeatureAtomic(SafeTag featureTag, const std::string& newParamsJson,
+                                  std::string* errorOut = nullptr);
     bool updateFeature(
         SafeTag featureTag,
         const std::string& newParamsJson,
@@ -219,11 +235,16 @@ public:
 
 private:
     struct BodyUse;
+    PartDocument detachedHistory() const;
+    void commitRegeneratedState(PartDocument&& candidate);
+    bool restoreHistory(bool redo);
     ErrorCode regenerateWithBodyUses(std::string* errorSummaryOut, std::vector<BodyUse>* uses);
+    std::string prototypeUuid_;
     std::string partName_ = "model1";
     std::string filePath_;
     SafeTag nextTag_ = 100;
     std::string materialId_ = "steel_45";
+    MaterialSource materialSource_ = MaterialSource::DefaultAssumed;
 
     ExpressionTable expressions_;
     LayerManager layers_;

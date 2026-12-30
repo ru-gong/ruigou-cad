@@ -8,6 +8,7 @@
 #include "ugnx/kernel/tessellator.h"
 #include "ugnx/sketch/sketch_solver.h"
 
+#include <QUuid>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
@@ -53,6 +54,12 @@ struct ImportedShapePool {
 ImportedShapePool& importedShapePool() {
     static ImportedShapePool pool;
     return pool;
+}
+
+void detachFeaturePayload(FeatureRecord& feature) {
+    if (feature.ownedSketch) feature.ownedSketch = std::make_shared<Sketch>(*feature.ownedSketch);
+    if (feature.ownedSheetMetal)
+        feature.ownedSheetMetal = std::make_shared<SheetMetalPartModel>(*feature.ownedSheetMetal);
 }
 
 json vec2ToJson(const Vec2& v) { return json::array({v.x, v.y}); }
@@ -431,7 +438,8 @@ double evalParamExpr(const json& pj, const char* key, const ExpressionTable& exp
     if (v.is_number()) return v.get<double>();
     if (v.is_string()) {
         auto r = exprs.evaluateFormula(v.get<std::string>());
-        return r.ok() ? *r.value : fallback;
+        if (!r.ok()) throw std::invalid_argument(std::string(key) + ": " + r.message);
+        return *r.value;
     }
     return fallback;
 }
@@ -502,7 +510,19 @@ PartDocument::PartDocument(std::string partName, UnitSystem units)
     resetNewPart(partName_, true);
 }
 
+void PartDocument::regeneratePrototypeUuid() {
+    prototypeUuid_ = QUuid::createUuid().toString(QUuid::Id128).toStdString();
+}
+
+void PartDocument::setPrototypeUuid(const std::string& uuid) {
+    if (uuid.empty()) regeneratePrototypeUuid();
+    else prototypeUuid_ = uuid;
+}
+
 void PartDocument::resetNewPart(const std::string& name, bool createDefaultDatumCsys) {
+    regeneratePrototypeUuid();
+    materialId_ = "steel_45";
+    materialSource_ = MaterialSource::DefaultAssumed;
     partName_ = name;
     filePath_.clear();
     expressions_.clear();
@@ -622,6 +642,8 @@ bool PartDocument::recenterDefaultDatumCsysToGeometry(bool onlyIfUntouchedOrigin
 
 SafeTag PartDocument::addFeature(FeatureRecord rec, bool regenerateNow) {
     if (rec.tag == kNullTag) rec.tag = allocateTag();
+    else if (findFeature(rec.tag)) return kNullTag;
+    else if (rec.tag >= nextTag_) nextTag_ = rec.tag + 1;
     rec.timestampOrder = static_cast<int>(features_.size());
 
     // If rollback bar was active, insert right after rollbackIndex_ just like real NX!
@@ -632,15 +654,87 @@ SafeTag PartDocument::addFeature(FeatureRecord rec, bool regenerateNow) {
             features_[i].timestampOrder = static_cast<int>(i);
         }
         const SafeTag insertedTag = features_[rollbackIndex_].tag;
-        if (regenerateNow) regenerateAll(nullptr);
+        if (regenerateNow && regenerateAll(nullptr) != ErrorCode::Ok) return kNullTag;
         return insertedTag;
     }
 
     const SafeTag tag = rec.tag;
     features_.push_back(std::move(rec));
     if (rollbackIndex_ >= 0) rollbackIndex_ = static_cast<int>(features_.size()) - 1;
-    if (regenerateNow) regenerateAll(nullptr);
+    if (regenerateNow && regenerateAll(nullptr) != ErrorCode::Ok) return kNullTag;
     return tag;
+}
+
+// Regenerate against detached editable payloads. Do not copy the journal or
+// tessellations into the transaction, and never replay a failed edit to undo it.
+PartDocument PartDocument::detachedHistory() const {
+    PartDocument candidate;
+    candidate.nextTag_ = nextTag_;
+    candidate.expressions_ = expressions_;
+    candidate.rollbackIndex_ = rollbackIndex_;
+    candidate.features_ = features_;
+    for (auto& feature : candidate.features_) detachFeaturePayload(feature);
+    return candidate;
+}
+
+PartDocument::PartDocument(const PartDocument& other) : PartDocument(other.detachedHistory()) {
+    partName_ = other.partName_;
+    materialId_ = other.materialId_;
+    materialSource_ = other.materialSource_;
+    layers_ = other.layers_;
+    wcs_ = other.wcs_;
+    wcsVisible_ = other.wcsVisible_;
+    pmiAnnotations_ = other.pmiAnnotations_;
+    activeBodies_ = other.activeBodies_;
+    activeDatums_ = other.activeDatums_;
+}
+
+PartDocument& PartDocument::operator=(const PartDocument& other) {
+    if (&other != this) *this = PartDocument(other);
+    return *this;
+}
+
+std::shared_ptr<PartDocument> PartDocument::cloneIndependentVariant() const {
+    return std::make_shared<PartDocument>(*this);
+}
+
+void PartDocument::commitRegeneratedState(PartDocument&& candidate) {
+    nextTag_ = candidate.nextTag_;
+    rollbackIndex_ = candidate.rollbackIndex_;
+    expressions_ = std::move(candidate.expressions_);
+    features_ = std::move(candidate.features_);
+    activeBodies_ = std::move(candidate.activeBodies_);
+    activeDatums_ = std::move(candidate.activeDatums_);
+    meshCache_ = std::move(candidate.meshCache_);
+}
+
+Result<SafeTag> PartDocument::addFeatureAtomic(FeatureRecord rec) {
+    auto candidate = detachedHistory();
+    detachFeaturePayload(rec);
+    const SafeTag tag = candidate.addFeature(std::move(rec), false);
+    if (!tag) return Result<SafeTag>::failure(ErrorCode::InvalidInput, "特征标识重复");
+    std::string error;
+    const auto code = candidate.regenerateAll(&error);
+    if (code != ErrorCode::Ok) return Result<SafeTag>::failure(code, std::move(error));
+    commitRegeneratedState(std::move(candidate));
+    return Result<SafeTag>::success(tag);
+}
+
+ErrorCode PartDocument::updateFeatureAtomic(SafeTag featureTag, const std::string& newParamsJson,
+                                            std::string* errorOut) {
+    auto candidate = detachedHistory();
+    if (!candidate.updateFeature(featureTag, newParamsJson, {}, false)) {
+        if (errorOut) *errorOut = "特征不存在或参数无效";
+        return ErrorCode::InvalidInput;
+    }
+    const auto code = candidate.regenerateAll(errorOut);
+    if (code != ErrorCode::Ok) return code;
+    if (!candidate.findFeature(featureTag)->upToDate) {
+        if (errorOut) *errorOut = "特征位于回滚条之后，无法验证修改";
+        return ErrorCode::InvalidInput;
+    }
+    commitRegeneratedState(std::move(candidate));
+    return ErrorCode::Ok;
 }
 
 bool PartDocument::updateFeature(
@@ -663,8 +757,7 @@ bool PartDocument::updateFeature(
         f->paramsJson = newParamsJson;
     }
     if (!newTopoRefs.empty()) f->topoRefs = newTopoRefs;
-    if (regenerateNow) regenerateAll(nullptr);
-    return true;
+    return !regenerateNow || regenerateAll(nullptr) == ErrorCode::Ok;
 }
 
 bool PartDocument::deleteFeature(SafeTag featureTag, bool regenerateNow) {
@@ -913,7 +1006,16 @@ bool PartDocument::removeParameters(const std::vector<SafeTag>& targetBodyTags) 
 }
 
 ErrorCode PartDocument::regenerateAll(std::string* errorSummaryOut) {
-    return regenerateWithBodyUses(errorSummaryOut, nullptr);
+    if (errorSummaryOut) errorSummaryOut->clear();
+    try {
+        return regenerateWithBodyUses(errorSummaryOut, nullptr);
+    } catch (const Standard_Failure& e) {
+        if (errorSummaryOut) *errorSummaryOut = e.GetMessageString() ? e.GetMessageString() : "零件再生失败";
+        return ErrorCode::DegenerateGeometry;
+    } catch (const std::exception& e) {
+        if (errorSummaryOut) *errorSummaryOut = e.what();
+        return ErrorCode::InvalidInput;
+    }
 }
 
 ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std::vector<BodyUse>* uses) {
@@ -1285,12 +1387,6 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             continue;
         }
 
-
-        json pj = json::object();
-        if (!rec.paramsJson.empty()) {
-            try { pj = json::parse(rec.paramsJson); } catch (...) {}
-        }
-
         auto markError = [&](ErrorCode code, const std::string& msg) {
             rec.failed = true;
             rec.upToDate = false;
@@ -1308,6 +1404,8 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             if (*value.value > 0.5) { rec.upToDate = true; continue; }
         }
         try {
+        json pj = rec.paramsJson.empty() ? json::object() : json::parse(rec.paramsJson);
+        if (!pj.is_object()) throw std::invalid_argument("特征参数必须是对象");
         auto number = [&](const char* key, double fallback) { return evalParamExpr(pj, key, expressions_, fallback); };
         auto vector = [&](const char* key, Vec3 fallback = {}) { return jsonToVec3(pj.value(key, json::array()), fallback); };
         auto targetIndex = [&](bool preferSheet = false) {
@@ -1619,7 +1717,13 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
                     rec.ownedSketch->setPlane(dtm->csys);
                 }
             }
-            SketchSolverAndTools::solve(*rec.ownedSketch, &expressions_);
+            const auto solved = SketchSolverAndTools::solve(*rec.ownedSketch, &expressions_);
+            if (!solved.converged || solved.state == SketchDofState::OverConstrained) {
+                markError(std::isfinite(solved.maxResidual) ? ErrorCode::SketchOverConstrained
+                                                           : ErrorCode::SketchSolverDiverged,
+                          solved.statusTextZh);
+                break;
+            }
             evaluatedSketches.insert(rec.tag);
             auto faceOrWire = SketchSolverAndTools::buildProfileFaceOrWire(*rec.ownedSketch, false);
             if (faceOrWire.ok()) {
@@ -1837,7 +1941,32 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
         }
 
         case FeatureKind::Hole: {
-            const int tgt = resolveTargetBodyIndex(pj, rec, false);
+            const TopoRef* host = nullptr;
+            TopoRef explicitRef;
+            int face = 0;
+            if (pj.contains("targetFaceRef") || pj.contains("hostFace")) {
+                const auto& selected = pj.contains("targetFaceRef") ? pj.at("targetFaceRef") : pj.at("hostFace");
+                if (selected.is_object()) {
+                    explicitRef = jsonToTopoRef(selected);
+                    host = &explicitRef;
+                    if (!selected.contains("surfKind") && !selected.contains("centroid") &&
+                        !selected.contains("direction")) {
+                        face = selected.value("faceIndex", selected.value("transientIndex", 0));
+                        if (face < 1) throw std::invalid_argument("孔定位面无效");
+                    }
+                } else {
+                    face = selected.get<int>();
+                    if (face < 1) throw std::invalid_argument("孔定位面无效");
+                }
+            } else if (!rec.topoRefs.empty() && rec.topoRefs.front().kind == SubshapeKind::Face) {
+                host = &rec.topoRefs.front();
+            }
+            int tgt;
+            if (const auto tag = pj.value("targetBodyTag", kNullTag)) tgt = findBodyIndexByTag(tag);
+            else if (host && (host->sceneBodyTag || host->bodyFeatureTag)) {
+                tgt = findBodyIndexByTag(host->sceneBodyTag);
+                if (tgt < 0) tgt = findBodyIndexByTag(host->bodyFeatureTag);
+            } else tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有可打孔的目标实体"); break; }
             HoleParams hp;
             hp.type = static_cast<HoleType>(pj.value("holeType", 0));
@@ -1854,32 +1983,34 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             hp.threadDepthMm = evalParamExpr(pj, "threadDepthMm", expressions_, 16.0);
             hp.modelHelicalThread = pj.value("modelHelicalThread", false);
 
-            // Resolve placement face normal & exact pick location if a TopoRef face was selected!
-            if (!rec.topoRefs.empty()) {
-                const TopoRef& fRef = rec.topoRefs.front();
-                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(fRef);
-                if (fIdx >= 1) {
-                    const auto fi = activeBodies_[tgt].brep.inspectFace(fIdx);
-                    hp.axisDirection = -fi.outwardNormal;
-                    if (!pj.contains("centers")) {
-                        if (fRef.hasExactPickPoint) {
-                            const Vec3 projPt =
-                                fRef.exactPickPoint -
-                                fi.outwardNormal * (fRef.exactPickPoint - fi.centroid).dot(fi.outwardNormal);
-                            hp.centers.push_back(projPt);
-                        } else {
-                            hp.centers.push_back(fi.centroid);
-                        }
-                    }
-                }
+            const auto& body = activeBodies_[tgt].brep;
+            if (host && !face) face = hostFaceIndex(body, *host);
+            else if (host && (host->kind != SubshapeKind::Face ||
+                     ((host->sceneBodyTag || host->bodyFeatureTag) && resolveBodyForRef(*host) != &body)))
+                throw std::invalid_argument("孔定位面不属于目标体");
+            if (face > body.faceCount()) throw std::invalid_argument("孔定位面无效");
+            std::optional<FaceInspectionInfo> placement;
+            if (face) {
+                placement = body.inspectFace(face);
+                hp.axisDirection = -placement->outwardNormal;
             }
-            if (pj.contains("axisDirection")) {
-                hp.axisDirection = jsonToVec3(pj["axisDirection"], hp.axisDirection).normalized();
+            if (pj.contains("axisDirection")) hp.axisDirection = jsonToVec3(pj.at("axisDirection"));
+            if (hp.axisDirection.lengthSq() < 1e-16) throw std::invalid_argument("孔轴方向无效");
+            hp.axisDirection = hp.axisDirection.normalized();
+            for (const auto& cj : pj.value("centers", json::array())) hp.centers.push_back(jsonToVec3(cj));
+            if (hp.centers.empty()) {
+                if (host && host->hasExactPickPoint) hp.centers.push_back(host->exactPickPoint);
+                else hp.centers.push_back(placement ? placement->centroid : Vec3{});
             }
-            for (const auto& cj : pj.value("centers", json::array())) {
-                hp.centers.push_back(jsonToVec3(cj));
+            // Saved centers locate the drill axes. Recompute the entry on the
+            // current plane, including oblique axes and every hole in a pattern.
+            if (placement && placement->kind == AnalyticSurfaceKind::Plane) {
+                const auto& normal = placement->outwardNormal;
+                const double slope = normal.dot(hp.axisDirection);
+                if (std::abs(slope) < 1e-10) throw std::invalid_argument("孔轴与定位面平行");
+                for (auto& center : hp.centers)
+                    center = center + hp.axisDirection * (normal.dot(placement->centroid - center) / slope);
             }
-            if (hp.centers.empty()) hp.centers.push_back({0.0, 0.0, 0.0});
 
             auto res = ModelingOps::makeHoles(activeBodies_[tgt].brep, hp);
             if (!res.ok()) { markError(res.code, res.message); break; }
@@ -1994,13 +2125,13 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             const bool hasAlternates = !thicknesses.empty() || pj.contains("altThicknessMm");
             const bool explicitOpen = pj.contains("openFaceIndices") && (hasAlternates || rec.topoRefs.empty());
             if (!explicitOpen) sp.openFaceIndices.clear();
-            const auto slots = pj.value("slotColorIndices", pj.value("slotColorIndex", json::array()));
+            const auto colorSlots = pj.value("slotColorIndices", pj.value("slotColorIndex", json::array()));
             for (size_t i = 0; i < rec.topoRefs.size(); ++i) {
                 if (rec.topoRefs[i].kind != SubshapeKind::Face) continue;
                 const int index = body.resolveFaceRef(rec.topoRefs[i]);
                 if (index < 1) throw std::invalid_argument("Unresolved shell face");
-                const bool altSlot = slots.is_array() ? (i < slots.size() && slots.at(i).get<int>() > 0)
-                                                       : slots.get<int>() > 0;
+                const bool altSlot = colorSlots.is_array() ? (i < colorSlots.size() && colorSlots.at(i).get<int>() > 0)
+                                                       : colorSlots.get<int>() > 0;
                 if (altSlot || (explicitOpen && pj.contains("altThicknessMm") &&
                     std::find(sp.openFaceIndices.begin(), sp.openFaceIndices.end(), index) == sp.openFaceIndices.end()))
                     thicknesses.try_emplace(index, alternate);
@@ -2079,38 +2210,41 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             const BooleanMode mode = parseBooleanMode(pj, BooleanMode::Unite);
             const bool keepToolBody = pj.value("keepToolBody", false);
 
-            int targetIdx = findBodyIndexByTag(pj.value("targetBodyTag", kNullTag));
-            if (targetIdx < 0 && !rec.topoRefs.empty()) {
-                targetIdx = findBodyIndexByTag(
-                    rec.topoRefs[0].sceneBodyTag != kNullTag ? rec.topoRefs[0].sceneBodyTag : rec.topoRefs[0].bodyFeatureTag);
-            }
-            int toolIdx = findBodyIndexByTag(pj.value("toolBodyTag", kNullTag));
-            if (toolIdx < 0 && rec.topoRefs.size() >= 2) {
-                toolIdx = findBodyIndexByTag(
-                    rec.topoRefs[1].sceneBodyTag != kNullTag ? rec.topoRefs[1].sceneBodyTag : rec.topoRefs[1].bodyFeatureTag);
-            }
-
-            // Fallback to first two solid bodies (or first & last body) if tags omitted
-            if (targetIdx < 0) {
+            auto operand = [&](const char* bodyKey, const char* featureKey, std::size_t slot) {
+                SafeTag bodyTag = pj.value(bodyKey, kNullTag);
+                const SafeTag featureTag = pj.value(featureKey, kNullTag);
+                if (!bodyTag && !featureTag && slot < rec.topoRefs.size()) {
+                    const auto& ref = rec.topoRefs[slot];
+                    bodyTag = ref.sceneBodyTag ? ref.sceneBodyTag : ref.bodyFeatureTag;
+                }
+                if (!bodyTag && !featureTag) return -1;
+                const int idx = findBodyIndexByTag(bodyTag ? bodyTag : featureTag);
+                // An explicit feature must have produced a live body in this replay.
+                if (idx < 0 || (featureTag && (!upstreamBodyTags.contains(featureTag) ||
+                    findBodyIndexByTag(featureTag) != idx)))
+                    throw std::invalid_argument(slot ? "布尔工具体已丢失或被抑制" : "布尔目标体已丢失或被抑制");
+                return idx;
+            };
+            int targetIdx = operand("targetBodyTag", "targetFeatureTag", 0);
+            int toolIdx = operand("toolBodyTag", "toolFeatureTag", 1);
+            // Legacy operations may omit one or both operands. Never replace a
+            // recorded operand, including a tool which now aliases its target.
+            auto firstOther = [&](int exclude) {
                 for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
-                    if (!activeBodies_[i].isSheet && !activeBodies_[i].isCurve) { targetIdx = i; break; }
+                    const auto& body = activeBodies_[i];
+                    if (i != exclude && !body.isSheet && !body.isCurve) return i;
                 }
-                if (targetIdx < 0) targetIdx = 0;
-            }
-            if (toolIdx < 0 || toolIdx == targetIdx) {
-                for (int i = 0; i < static_cast<int>(activeBodies_.size()); ++i) {
-                    if (i != targetIdx && !activeBodies_[i].isSheet && !activeBodies_[i].isCurve) { toolIdx = i; break; }
-                }
-                if (toolIdx < 0 || toolIdx == targetIdx) {
-                    toolIdx = (targetIdx == 0) ? static_cast<int>(activeBodies_.size()) - 1 : 0;
-                }
-            }
+                return exclude == 0 ? 1 : 0;
+            };
+            if (targetIdx < 0) targetIdx = firstOther(toolIdx);
+            if (toolIdx < 0) toolIdx = firstOther(targetIdx);
 
             if (targetIdx < 0 || toolIdx < 0 || targetIdx == toolIdx) {
                 markError(ErrorCode::InvalidInput, "请选择两个不同的目标体与工具体");
                 break;
             }
 
+            readIndex(targetIdx);
             readIndex(toolIdx);
             auto res = ModelingOps::booleanOp(activeBodies_[targetIdx].brep, activeBodies_[toolIdx].brep, mode);
             if (!res.ok()) { markError(res.code, res.message); break; }
@@ -2276,12 +2410,7 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
         case FeatureKind::SyncDeleteFace: {
             const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
-            std::vector<int> faces;
-            for (const auto& ref : rec.topoRefs) {
-                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(ref);
-                if (fIdx >= 1) faces.push_back(fIdx);
-            }
-            if (faces.empty() && pj.contains("faceIndices")) faces = pj["faceIndices"].get<std::vector<int>>();
+            const auto faces = selectedFaces(activeBodies_[tgt].brep, rec.topoRefs.size(), "faceIndices");
             auto res = SyncModelingOps::deleteFacesAndHeal(activeBodies_[tgt].brep, faces);
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
@@ -2292,12 +2421,7 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
         case FeatureKind::SyncPullFace: {
             const int tgt = resolveTargetBodyIndex(pj, rec, false);
             if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
-            std::vector<int> faces;
-            for (const auto& ref : rec.topoRefs) {
-                const int fIdx = activeBodies_[tgt].brep.resolveFaceRef(ref);
-                if (fIdx >= 1) faces.push_back(fIdx);
-            }
-            if (faces.empty() && pj.contains("faceIndices")) faces = pj["faceIndices"].get<std::vector<int>>();
+            const auto faces = selectedFaces(activeBodies_[tgt].brep, rec.topoRefs.size(), "faceIndices");
             const double dist = evalParamExpr(pj, "offsetDistanceMm", expressions_, 5.0);
             auto res = SyncModelingOps::pullOrOffsetFaces(activeBodies_[tgt].brep, faces, dist);
             if (!res.ok()) { markError(res.code, res.message); break; }
@@ -2435,26 +2559,15 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             break;
         }
 
-        case FeatureKind::SyncResizeCylinder: {
-            const int tgt = resolveTargetBodyIndex(pj, rec, false);
-            if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
-            int fIdx = pj.value("faceIndex", 1);
-            if (!rec.topoRefs.empty()) fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
-            const double newDia = evalParamExpr(pj, "newDiameterMm", expressions_, evalParamExpr(pj, "diameterMm", expressions_, 12.0));
-            auto res = SyncModelingOps::resizeCylindricalFace(activeBodies_[tgt].brep, fIdx, newDia);
-            if (!res.ok()) { markError(res.code, res.message); break; }
-            replaceTargetBody(tgt, rec, std::move(*res.value));
-            rec.upToDate = true;
-            break;
-        }
-
+        case FeatureKind::SyncResizeCylinder:
         case FeatureKind::SyncResizeBlend: {
-            const int tgt = resolveTargetBodyIndex(pj, rec, false);
-            if (tgt < 0) { markError(ErrorCode::NoWorkPart, "没有目标实体"); break; }
-            int fIdx = pj.value("faceIndex", 1);
-            if (!rec.topoRefs.empty()) fIdx = activeBodies_[tgt].brep.resolveFaceRef(rec.topoRefs.front());
-            const double newR = evalParamExpr(pj, "newRadiusMm", expressions_, evalParamExpr(pj, "radiusMm", expressions_, 5.0));
-            auto res = SyncModelingOps::resizeBlendFace(activeBodies_[tgt].brep, fIdx, newR);
+            const int tgt = targetIndex();
+            const auto& body = activeBodies_[tgt].brep;
+            auto faces = selectedFaces(body, rec.topoRefs.size(), "faceIndices");
+            if (faces.empty() && rec.topoRefs.empty() && !pj.contains("faceIndices")) faces.push_back(1);
+            auto res = rec.kind == FeatureKind::SyncResizeCylinder
+                ? SyncModelingOps::resizeCylinderFaces(body, faces, number("newDiameterMm", number("diameterMm", 12.0)))
+                : SyncModelingOps::editBlendRadius(body, faces, number("newRadiusMm", number("radiusMm", 5.0)));
             if (!res.ok()) { markError(res.code, res.message); break; }
             replaceTargetBody(tgt, rec, std::move(*res.value));
             rec.upToDate = true;
@@ -2840,6 +2953,15 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             const int face = faces.empty() ? 1 : faces.front();
             Result<BrepBody> res;
             if (rec.kind == FeatureKind::UntrimSheet) {
+                if (body.solidCount() > 0 || body.faceCount() > 1) {
+                    auto extracted = CurveSurfaceOps::unsewIntoSheets(body, {face});
+                    if (!extracted.ok()) { markError(extracted.code, extracted.message); break; }
+                    res = CurveSurfaceOps::untrimSheet(extracted.value->at(0), 1);
+                    if (!res.ok()) { markError(res.code, res.message); break; }
+                    pushNewSceneBody(rec, std::move(*res.value), true);
+                    rec.upToDate = true;
+                    break;
+                }
                 res = CurveSurfaceOps::untrimSheet(body, face);
             } else {
                 NurbsControlGrid grid;
@@ -3260,6 +3382,9 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             rec.upToDate = true;
             break;
         }
+        default:
+            markError(ErrorCode::UnsupportedOperation, "不支持的特征类型");
+            break;
         }
         if (rec.upToDate && !rec.producedBodyTags.empty()) upstreamBodyTags.emplace(rec.tag, rec.producedBodyTags.front());
         } catch (const Standard_Failure& e) {
@@ -3364,6 +3489,7 @@ std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings, bool
             {"fcfChar", static_cast<int>(p.fcf.characteristic)},
             {"fcfDia", p.fcf.diameterZone},
             {"fcfTol", p.fcf.toleranceValueMm},
+            {"fcfModifier", static_cast<int>(p.fcf.modifier)},
             {"fcfD1", p.fcf.primaryDatum},
             {"fcfD2", p.fcf.secondaryDatum},
             {"fcfD3", p.fcf.tertiaryDatum},
@@ -3375,8 +3501,10 @@ std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings, bool
         {"generator", std::string(brand::kProductZh) + " " + brand::version()},
         {"author", brand::kAuthorZh}, {"copyright", brand::kCopyrightLine}, {"buildId", brand::buildId()},
         {"partName", partName_},
+        {"prototypeUuid", prototypeUuid_},
         {"nextTag", nextTag_},
         {"materialId", materialId_},
+        {"materialSource", static_cast<int>(materialSource_)},
         {"layerManagerJson", layers_.serializeToJsonString()},
         {"wcs", csysToJson(wcs_)},
         {"wcsVisible", wcsVisible_},
@@ -3392,42 +3520,55 @@ std::string PartDocument::serializeToJsonString(bool embedHeavyBrepStrings, bool
 bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::string* errorOut) {
     try {
         json root = json::parse(jsonText);
-        if (!brand::acceptsTag(brand::Fmt::Part, root.value("format", ""))) {
+        const auto format = root.value("format", "");
+        if (!brand::acceptsTag(brand::Fmt::Part, format) &&
+            format != "RGCAD_PART_V1" && format != "UGNX_STUDIO_PART_V1") {
             if (errorOut) *errorOut = "不支持的工程文件头";
             return false;
         }
-        LayerManager restoredLayers;
+        if (root.value("prototypeRef", false)) throw std::runtime_error("缺少原型表中的零件数据");
+        PartDocument candidate;
+        if (root.contains("prototypeUuid")) {
+            candidate.prototypeUuid_ = root.at("prototypeUuid").get<std::string>();
+            if (candidate.prototypeUuid_.empty()) throw std::runtime_error("零件原型标识为空");
+        }
         if (root.contains("layerManagerJson") &&
-            !restoredLayers.deserializeFromJsonString(root.at("layerManagerJson").get<std::string>())) {
+            !candidate.layers_.deserializeFromJsonString(root.at("layerManagerJson").get<std::string>())) {
             if (errorOut) *errorOut = "无法读取图层和显示属性";
             return false;
         }
-        const auto restoredWcs = jsonToCsys(root.value("wcs", json::object()));
-        const bool restoredWcsVisible = root.value("wcsVisible", false);
-        auto restoredName = root.value("partName", "model1");
-        auto restoredNextTag = root.value("nextTag", SafeTag{100});
-        auto restoredMaterial = root.value("materialId", "steel_45");
-        const int restoredRollback = root.value("rollbackIndex", -1);
+        candidate.wcs_ = jsonToCsys(root.value("wcs", json::object()));
+        candidate.wcsVisible_ = root.value("wcsVisible", false);
+        candidate.partName_ = root.value("partName", "model1");
+        candidate.nextTag_ = root.value("nextTag", SafeTag{100});
+        candidate.materialId_ = root.value("materialId", "steel_45");
+        candidate.materialSource_ = static_cast<MaterialSource>(root.value("materialSource", 0));
+        candidate.rollbackIndex_ = root.value("rollbackIndex", -1);
 
-        ExpressionTable restoredExpressions;
-        restoredExpressions.setLengthTolerance(expressions_.askLengthTolerance());
-        restoredExpressions.setUnitSystem(static_cast<UnitSystem>(root.value("unitSystem", 0)));
-        // Load expressions directly then recompute topologically
+        candidate.expressions_.setLengthTolerance(expressions_.askLengthTolerance());
+        candidate.expressions_.setUnitSystem(static_cast<UnitSystem>(root.value("unitSystem", 0)));
+        std::vector<ExpressionEntry> entries;
         for (const auto& ej : root.value("expressions", json::array())) {
-            restoredExpressions.setExpression(
-                ej.value("name", ""),
-                ej.value("formula", "0"),
-                static_cast<ExpressionUnit>(ej.value("unit", 1)),
-                ej.value("comment", ""),
-                ej.value("systemGenerated", false));
+            auto& entry = entries.emplace_back();
+            entry.name = ej.value("name", "");
+            entry.formula = ej.value("formula", "0");
+            entry.unit = static_cast<ExpressionUnit>(ej.value("unit", 1));
+            entry.comment = ej.value("comment", "");
+            entry.systemGenerated = ej.value("systemGenerated", false);
         }
+        const auto batch = candidate.expressions_.loadExpressionEntriesBatch(entries);
+        if (!batch.ok()) throw std::runtime_error(batch.message);
 
-        std::vector<FeatureRecord> restoredFeatures;
+        candidate.features_.clear();
         const json emptyFeatures = json::array();
         const auto& featureList = root.contains("features") ? root.at("features") : emptyFeatures;
+        if (!featureList.is_array()) throw std::runtime_error("零件特征列表格式无效");
+        std::unordered_set<SafeTag> tags;
         for (const auto& fj : featureList) {
             FeatureRecord f;
-            f.tag = fj.contains("tag") ? fj.at("tag").get<SafeTag>() : restoredNextTag++;
+            f.tag = fj.contains("tag") ? fj.at("tag").get<SafeTag>() : candidate.allocateTag();
+            if (!f.tag || !tags.insert(f.tag).second) throw std::runtime_error("特征标识为空或重复");
+            candidate.nextTag_ = std::max(candidate.nextTag_, f.tag + 1);
             f.timestampOrder = fj.value("timestampOrder", 0);
             f.kind = static_cast<FeatureKind>(fj.value("kind", 0));
             f.name = fj.value("name", "");
@@ -3441,25 +3582,26 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
             }
             if (fj.contains("ownedSketch")) f.ownedSketch = jsonToSketch(fj["ownedSketch"]);
             if (fj.contains("ownedSheetMetal")) f.ownedSheetMetal = jsonToSheetMetal(fj["ownedSheetMetal"]);
-            if (fj.contains("importedShapePoolId")) {
-                auto& pool = importedShapePool();
-                std::lock_guard lock(pool.mutex);
-                auto it = pool.shapes.find(fj.at("importedShapePoolId").get<std::uint64_t>());
-                if (it != pool.shapes.end()) f.importedSourceBody = it->second;
-                else if (!fj.contains("importedBrep")) throw std::runtime_error("Imported undo shape is unavailable");
+            if (f.kind == FeatureKind::ImportedBody) {
+                if (fj.contains("importedBrep") && !fj.at("importedBrep").get_ref<const std::string&>().empty()) {
+                    auto br = BrepBody::fromBrepString(fj.at("importedBrep").get_ref<const std::string&>());
+                    if (!br.ok()) throw std::runtime_error(f.name + " 导入几何读取失败: " + br.message);
+                    f.importedSourceBody = std::move(*br.value);
+                } else if (fj.contains("importedShapePoolId")) {
+                    auto& pool = importedShapePool();
+                    std::lock_guard lock(pool.mutex);
+                    auto it = pool.shapes.find(fj.at("importedShapePoolId").get<std::uint64_t>());
+                    if (it != pool.shapes.end()) f.importedSourceBody = it->second;
+                }
+                if (f.importedSourceBody.isNull())
+                    throw std::runtime_error(f.name + " 导入几何为空或撤销缓存已失效");
             }
-            if (f.importedSourceBody.isNull() && fj.contains("importedBrep")) {
-                auto br = BrepBody::fromBrepString(fj["importedBrep"].get_ref<const std::string&>());
-                if (br.ok()) f.importedSourceBody = std::move(*br.value);
-                else if (fj.contains("importedShapePoolId")) throw std::runtime_error(br.message);
-            }
-            restoredFeatures.push_back(std::move(f));
+            candidate.features_.push_back(std::move(f));
         }
 
-        std::vector<PmiAnnotation3D> restoredPmi;
         for (const auto& pj : root.value("pmiAnnotations", json::array())) {
             PmiAnnotation3D p;
-            p.id = pj.contains("id") ? pj.at("id").get<SafeTag>() : restoredNextTag++;
+            p.id = pj.contains("id") ? pj.at("id").get<SafeTag>() : candidate.allocateTag();
             p.kind = static_cast<PmiAnnotationKind>(pj.value("kind", 0));
             p.attachPointA = jsonToVec3(pj.value("attachPointA", json::array()));
             p.attachPointB = jsonToVec3(pj.value("attachPointB", json::array()));
@@ -3469,24 +3611,21 @@ bool PartDocument::deserializeFromJsonString(const std::string& jsonText, std::s
             p.fcf.characteristic = static_cast<GdtCharacteristic>(pj.value("fcfChar", 9));
             p.fcf.diameterZone = pj.value("fcfDia", true);
             p.fcf.toleranceValueMm = pj.value("fcfTol", 0.02);
+            p.fcf.modifier = static_cast<MaterialConditionModifier>(pj.value("fcfModifier", 0));
             p.fcf.primaryDatum = pj.value("fcfD1", "");
             p.fcf.secondaryDatum = pj.value("fcfD2", "");
             p.fcf.tertiaryDatum = pj.value("fcfD3", "");
-            restoredPmi.push_back(std::move(p));
+            candidate.pmiAnnotations_.push_back(std::move(p));
         }
 
-        layers_ = std::move(restoredLayers);
-        wcs_ = restoredWcs;
-        wcsVisible_ = restoredWcsVisible;
-        partName_ = std::move(restoredName);
-        nextTag_ = restoredNextTag;
-        materialId_ = std::move(restoredMaterial);
-        rollbackIndex_ = restoredRollback;
-        expressions_ = std::move(restoredExpressions);
-        features_ = std::move(restoredFeatures);
-        pmiAnnotations_ = std::move(restoredPmi);
-        regenerateAll(errorOut);
+        if (candidate.regenerateAll(errorOut) != ErrorCode::Ok) return false;
+        candidate.filePath_ = filePath_;
+        candidate.undo_ = std::move(undo_);
+        *this = std::move(candidate);
         return true;
+    } catch (const Standard_Failure& ex) {
+        if (errorOut) *errorOut = ex.GetMessageString() ? ex.GetMessageString() : "零件再生失败";
+        return false;
     } catch (const std::exception& ex) {
         if (errorOut) *errorOut = ex.what();
         return false;
@@ -3527,16 +3666,24 @@ void PartDocument::pushUndoMark(const std::string& operationName, UndoVisibility
     undo_.setMark(vis, operationName, serializeForUndoMark());
 }
 
-bool PartDocument::performUndo() {
-    auto state = undo_.undo(serializeForUndoMark());
+bool PartDocument::restoreHistory(bool redo) {
+    const auto* state = redo ? undo_.peekRedo() : undo_.peekUndo();
     if (!state) return false;
-    return deserializeFromJsonString(*state, nullptr);
+    const auto current = serializeForUndoMark();
+    auto uuid = prototypeUuid_;
+    if (!deserializeFromJsonString(*state, nullptr)) return false;
+    prototypeUuid_ = std::move(uuid);
+    if (redo) undo_.redo(current);
+    else undo_.undo(current);
+    return true;
+}
+
+bool PartDocument::performUndo() {
+    return restoreHistory(false);
 }
 
 bool PartDocument::performRedo() {
-    auto state = undo_.redo(serializeForUndoMark());
-    if (!state) return false;
-    return deserializeFromJsonString(*state, nullptr);
+    return restoreHistory(true);
 }
 
 } // namespace ugnx

@@ -4,6 +4,7 @@
 #include "ugnx/kernel/brep_body.h"
 #include "ugnx/sketch/sketch_entities.h"
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ugnx {
@@ -12,7 +13,7 @@ struct SketchSolveReport {
     SketchDofState state = SketchDofState::UnderConstrained;
     int remainingDof = 0;
     int redundantOrConflictingCount = 0;
-    int iterations = 0;
+    int iterations = 0; // Maximum LM iterations among independent components
     double maxResidual = 0.0;
     bool converged = true;
     std::vector<int> conflictingConstraintIds;
@@ -55,6 +56,14 @@ struct SketchClosedRegion {
     double areaMm2 = 0.0;
 };
 
+struct SketchRegionDetails {
+    SketchClosedRegion region;
+    // Canonical (source curve ID, reversed) pairs for the outer boundary, then
+    // each hole. This key survives changes to the one-based display ordinal.
+    using Boundary = std::vector<std::pair<int, bool>>;
+    std::vector<Boundary> topologyKey;
+};
+
 struct SketchOpenEndDiagnostic {
     int pointId = 0;
     int curveId = 0;
@@ -64,6 +73,9 @@ struct SketchOpenEndDiagnostic {
 
 class SketchSolverAndTools {
 public:
+    // Result.message reports open or invalid non-construction geometry, including
+    // cases where other closed regions were successfully extracted.
+    static Result<std::vector<SketchRegionDetails>> analyzeClosedRegions(const Sketch& sketch);
     static std::vector<SketchClosedRegion> extractClosedRegions(const Sketch& sketch);
     static Result<BrepBody> buildRegionProfileFace(const Sketch& sketch, const std::vector<int>& oneBasedRegionIds);
     static bool makeCorner(Sketch& sketch, int curveIdA, const Vec2& keepSideA, int curveIdB, const Vec2& keepSideB);
@@ -79,7 +91,8 @@ public:
     static std::vector<SketchOpenEndDiagnostic> findOpenProfileEnds(const Sketch& sketch, double gapHintRadiusMm = 3.0);
     static std::vector<int> findMovableCurveIds(const Sketch& sketch);
 
-    // Nonlinear Sparse Levenberg-Marquardt + QR Rank DOF Diagnosis Solver
+    // Component-local Levenberg-Marquardt with QR rank diagnosis. A conflict
+    // in any component preserves geometry and dimension values sketch-wide.
     static SketchSolveReport solve(Sketch& sketch, const ExpressionTable* expressions = nullptr);
 
     // Real-time Snap & Inferencing during interactive mouse drawing
@@ -105,6 +118,9 @@ public:
     static bool quickExtendAt(Sketch& sketch, const Vec2& clickUV, double pickTolMm = 2.0);
     static Result<int> filletCorner(Sketch& sketch, int lineCurveA, int lineCurveB, double radiusMm);
     static Result<int> chamferCorner(Sketch& sketch, int lineCurveA, int lineCurveB, double dist1Mm, double dist2Mm);
+    // Positive offsets expand closed paths and isolated circular arcs. Open
+    // chains offset left along the first selected span's direction. A collapsed
+    // or ambiguous path rejects the entire selection without inserting geometry.
     static std::vector<int> offsetChain(Sketch& sketch, const std::vector<int>& curveIds, double offsetMm);
     static std::vector<int> mirrorEntities(Sketch& sketch, const std::vector<int>& curveIds, int mirrorLineCurveId);
     static int project3DEdgeIntoSketch(Sketch& sketch, const BrepBody& body, int edgeIndex);

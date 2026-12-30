@@ -91,6 +91,26 @@ struct FlatPatternBendLine {
     std::string callout; // e.g. "UP 90.0° R1.5"
 };
 
+enum class FlatCurveKind { Line, Arc, Circle };
+
+struct FlatCurve2D {
+    FlatCurveKind kind = FlatCurveKind::Line;
+    Vec2 p1{0.0, 0.0};
+    Vec2 p2{0.0, 0.0};
+    Vec2 center{0.0, 0.0};
+    double radiusMm = 0.0;
+    // Angles measured CCW from +U. For clockwise wire traversal, DXF swaps the endpoints.
+    double startAngleDeg = 0.0;
+    double endAngleDeg = 360.0;
+    bool ccw = true;
+};
+
+struct FlatContourLoop2D {
+    bool isOuterBoundary = false;
+    std::vector<FlatCurve2D> curves;
+    std::vector<Vec2> sampledLoopMm;
+};
+
 struct FlatPatternResult {
     BrepBody unfoldedSolid3D;
     std::vector<std::vector<Vec2>> outerAndCutoutPolylinesMm;
@@ -98,6 +118,9 @@ struct FlatPatternResult {
     double blankWidthMm = 0.0;
     double blankHeightMm = 0.0;
     double totalCutPerimeterMm = 0.0;
+    BrepBody flatBody; // Same developed solid as unfoldedSolid3D, including downstream cuts.
+    std::vector<FlatContourLoop2D> analyticLoops;
+    std::vector<std::string> warnings;
 };
 
 struct SheetMetalPartModel {
@@ -113,6 +136,8 @@ struct SheetMetalPartModel {
     std::vector<ClosedCornerSpec> closedCorners;
     int activeBendReplayStep = -1; // Number of completed manufacturing steps, -1 for all
 };
+
+using SheetMetalModel = SheetMetalPartModel;
 
 class SheetMetalOps {
 public:
@@ -132,6 +157,8 @@ public:
 
     // Generates exact 1:1 unfolded Flat Pattern with bend centerlines, tangent lines & laser-cut blank dimensions
     static Result<FlatPatternResult> generateFlatPattern(const SheetMetalPartModel& model);
+    static Result<FlatPatternResult> generateFlatPatternFromCurrentBody(
+        const SheetMetalModel& model, const BrepBody* currentFormedBody);
 
     // Direct 3D Edge Picking: maps any picked straight thickness/plate edge on currentBody to a Flange or Hem!
     static Result<int> addFlangeOnPickedEdge(

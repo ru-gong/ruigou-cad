@@ -2,7 +2,9 @@
 #include "ugnx/kernel/modeling_ops.h"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepCheck_Analyzer.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <Bnd_Box.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -120,17 +122,20 @@ double signedArea2D(const std::vector<Vec2>& pts) noexcept {
     }
     double a = 0.0;
     for (std::size_t i = 0; i < pts.size(); ++i) {
-        const Vec2& p0 = pts[i];
-        const Vec2& p1 = pts[(i + 1) % pts.size()];
-        a += (p0.x * p1.y - p1.x * p0.y);
+        a += (pts[i] - pts.front()).cross(pts[(i + 1) % pts.size()] - pts.front());
     }
     return 0.5 * a;
+}
+
+bool finiteUV(Vec2 p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y);
 }
 
 std::vector<Vec2> ensureCCWPolygon(const std::vector<Vec2>& raw) {
     std::vector<Vec2> clean;
     clean.reserve(raw.size());
     for (const Vec2& p : raw) {
+        if (!finiteUV(p)) return {};
         if (clean.empty() || (p - clean.back()).length() > 1e-6) {
             clean.push_back(p);
         }
@@ -247,23 +252,31 @@ void computeFlangeSetbackAndLeg(
     double T,
     double& outSTan1,
     double& outStraightLeg) {
-    const double alpha = std::min(std::abs(flange.bendAngleDeg) * kPi / 180.0, 0.98 * kPi);
+    // A hem is a separate return operation. A normal flange uses the very
+    // same angle for its tangent positions, allowance and formed rotation.
+    const double alpha = std::abs(flange.bendAngleDeg) * kPi / 180.0;
+    if (!std::isfinite(alpha) || alpha >= kPi)
+        throw std::invalid_argument("Flange angle must be less than 180 degrees in magnitude. Use a hem for a return");
     const double halfTan = std::tan(0.5 * alpha);
 
     switch (flange.inset) {
         case FlangeInsetMode::BendOutside:
             outSTan1 = 0.0;
-            outStraightLeg = std::max(0.5, flange.lengthMm);
+            outStraightLeg = flange.lengthMm;
             break;
         case FlangeInsetMode::MaterialOutside:
             outSTan1 = -R * halfTan;
-            outStraightLeg = std::max(0.5, flange.lengthMm - (R + T) * halfTan);
+            outStraightLeg = flange.lengthMm - (R + T) * halfTan;
             break;
         case FlangeInsetMode::MaterialInside:
             outSTan1 = -(R + T) * halfTan;
-            outStraightLeg = std::max(0.5, flange.lengthMm - (R + T) * halfTan);
+            outStraightLeg = flange.lengthMm - (R + T) * halfTan;
             break;
+        default:
+            throw std::invalid_argument("Unknown flange inset mode");
     }
+    if (!std::isfinite(outStraightLeg) || outStraightLeg <= 1e-6)
+        throw std::invalid_argument("Bend setback leaves no straight flange leg");
 }
 
 // 2D Constant-Thickness Sheet-Metal Cross-Section Ribbon Builder in (s, z) plane, mapped onto sectionCsys
@@ -309,8 +322,6 @@ public:
 
         const bool turnLeft = (signedAngleRad > 0.0);
         const Vec2 center = turnLeft ? (pos_ + leftN * rMid) : (pos_ - leftN * rMid);
-        const double rLeft = turnLeft ? rIn : (rIn + 2.0 * halfT_);
-        const double rRight = turnLeft ? (rIn + 2.0 * halfT_) : rIn;
 
         const Vec2 radialFromCenter0 = turnLeft ? (-leftN) : leftN;
         auto rotate2D = [](const Vec2& v, double ang) noexcept -> Vec2 {
@@ -333,8 +344,6 @@ public:
 
         const Vec2 midRight = midPos - midLeftN * halfT_;
         const Vec2 nextRight = nextPos - nextLeftN * halfT_;
-        (void)rLeft;
-        (void)rRight;
 
         GC_MakeArcOfCircle arcLeft(to3D(curLeft_), to3D(midLeft), to3D(nextLeft));
         GC_MakeArcOfCircle arcRight(to3D(nextRight), to3D(midRight), to3D(curRight_));
@@ -343,8 +352,7 @@ public:
             leftEdges_.push_back(BRepBuilderAPI_MakeEdge(arcLeft.Value()).Edge());
             rightEdgesForward_.push_back(BRepBuilderAPI_MakeEdge(arcRight.Value()).Edge());
         } else {
-            leftEdges_.push_back(BRepBuilderAPI_MakeEdge(to3D(curLeft_), to3D(nextLeft)).Edge());
-            rightEdgesForward_.push_back(BRepBuilderAPI_MakeEdge(to3D(nextRight), to3D(curRight_)).Edge());
+            throw std::runtime_error("Could not construct a constant-thickness bend");
         }
 
         pos_ = nextPos;
@@ -423,51 +431,123 @@ TopoDS_Shape makeBoxFromUVRect(
     return prism.IsDone() ? prism.Shape() : TopoDS_Shape();
 }
 
-std::vector<Vec2> discretizeWireToUV(const TopoDS_Wire& wire, const CoordinateSystem& plane) {
+std::vector<Vec2> sampledEdgeUV(const BRepAdaptor_Curve& c, const CoordinateSystem& plane,
+                                bool reversed, bool forLaser) {
+    std::vector<Vec2> points;
+    const double first = c.FirstParameter(), last = c.LastParameter();
+    if (c.GetType() == GeomAbs_Line) {
+        points = {plane.projectToUV(toVec3(c.Value(first))),plane.projectToUV(toVec3(c.Value(last)))};
+    } else {
+        GCPnts_QuasiUniformDeflection disc(c, forLaser ? 0.005 : 0.02);
+        if (disc.IsDone() && disc.NbPoints() >= 2) {
+            for (int i = 1; i <= disc.NbPoints(); ++i)
+                points.push_back(plane.projectToUV(toVec3(disc.Value(i))));
+        } else if (forLaser && c.GetType() != GeomAbs_Circle) {
+            throw std::runtime_error("Could not discretize flat cut contour");
+        }
+    }
+    if (points.empty()) {
+        constexpr int segments = 24; // Legacy preview only. Circular laser entities stay analytic.
+        for (int i = 0; i <= segments; ++i)
+            points.push_back(plane.projectToUV(toVec3(c.Value(first+(last-first)*i/segments))));
+    }
+    if (reversed) std::reverse(points.begin(),points.end());
+    return points;
+}
+
+std::vector<Vec2> discretizeWireToUV(const TopoDS_Wire& wire, const CoordinateSystem& plane,
+                                     bool forImport = false) {
     std::vector<Vec2> pts;
-    for (BRepTools_WireExplorer wexp(wire); wexp.More(); wexp.Next()) {
-        const TopoDS_Edge& edge = wexp.Current();
-        if (BRep_Tool::Degenerated(edge)) {
-            continue;
-        }
-        const bool rev = (wexp.Orientation() == TopAbs_REVERSED);
-        BRepAdaptor_Curve c(edge);
-        std::vector<Vec3> edgePts;
-
-        if (c.GetType() == GeomAbs_Line) {
-            edgePts.push_back(toVec3(c.Value(c.FirstParameter())));
-            edgePts.push_back(toVec3(c.Value(c.LastParameter())));
-        } else {
-            GCPnts_QuasiUniformDeflection disc(c, 0.02);
-            if (disc.IsDone() && disc.NbPoints() >= 2) {
-                for (int i = 1; i <= disc.NbPoints(); ++i) {
-                    edgePts.push_back(toVec3(disc.Value(i)));
-                }
-            } else {
-                const double u0 = c.FirstParameter();
-                const double u1 = c.LastParameter();
-                for (int i = 0; i <= 24; ++i) {
-                    edgePts.push_back(toVec3(c.Value(u0 + (u1 - u0) * (i / 24.0))));
-                }
-            }
-        }
-
-        if (rev) {
-            std::reverse(edgePts.begin(), edgePts.end());
-        }
-        for (const Vec3& wp : edgePts) {
-            const Vec2 uv = plane.projectToUV(wp);
-            if (pts.empty() || (uv - pts.back()).length() > 1e-4) {
-                pts.push_back(uv);
-            }
+    int remaining = 0;
+    if (forImport) {
+        if (wire.IsNull()) throw std::invalid_argument("Missing sheet perimeter");
+        for (TopExp_Explorer e(wire,TopAbs_EDGE); e.More(); e.Next()) ++remaining;
+    }
+    for (BRepTools_WireExplorer it(wire); it.More(); it.Next()) {
+        if (BRep_Tool::Degenerated(it.Current())) continue;
+        --remaining;
+        const bool rev = it.Current().Orientation() == TopAbs_REVERSED;
+        const auto edge = sampledEdgeUV(BRepAdaptor_Curve(it.Current()),plane,rev,forImport);
+        if (forImport && !pts.empty() && (edge.front()-pts.back()).length() > 1e-4)
+            throw std::invalid_argument("Discontinuous imported sheet perimeter");
+        for (Vec2 uv : edge) {
+            if (pts.empty() || (uv-pts.back()).length() > 1e-4) pts.push_back(uv);
         }
     }
-    if (pts.size() >= 2 && (pts.front() - pts.back()).length() > 1e-4) {
-        pts.push_back(pts.front());
-    }
+    if (forImport && (remaining != 0 || pts.empty() || (pts.front()-pts.back()).length() > 1e-4))
+        throw std::invalid_argument("Incomplete imported sheet perimeter");
+    if (pts.size() >= 2 && (pts.front()-pts.back()).length() > 1e-4) pts.push_back(pts.front());
     return pts;
 }
 
+void appendFlatLoop(FlatPatternResult& result, const TopoDS_Wire& wire,
+                    const CoordinateSystem& plane, bool outer) {
+    FlatContourLoop2D loop;
+    loop.isOuterBoundary = outer;
+    bool approximated = false;
+    int remaining = 0;
+    for (TopExp_Explorer e(wire,TopAbs_EDGE); e.More(); e.Next()) ++remaining;
+    auto& samples = loop.sampledLoopMm;
+    for (BRepTools_WireExplorer it(wire); it.More(); it.Next()) {
+        --remaining;
+        const auto& edge = it.Current();
+        if (BRep_Tool::Degenerated(edge)) continue;
+        const bool rev = edge.Orientation() == TopAbs_REVERSED;
+        BRepAdaptor_Curve curve(edge);
+        const auto points = sampledEdgeUV(curve,plane,rev,true);
+        if (!samples.empty() && (samples.back()-points.front()).length() > 1e-4)
+            throw std::runtime_error("Discontinuous flat cut contour");
+        samples.insert(samples.end(),points.begin()+(samples.empty() ? 0 : 1),points.end());
+
+        if (curve.GetType() == GeomAbs_Circle) {
+            FlatCurve2D arc;
+            const auto circle = curve.Circle();
+            arc.center = plane.projectToUV(toVec3(circle.Location()));
+            arc.radiusMm = circle.Radius();
+            arc.ccw = (circle.Axis().Direction().Dot(toGpDir(plane.zAxis)) > 0) != rev;
+            arc.p1 = points.front();
+            arc.p2 = points.back();
+            if (std::abs(curve.LastParameter()-curve.FirstParameter()-2*kPi) < 1e-8) {
+                arc.kind = FlatCurveKind::Circle;
+            } else {
+                const auto angle = [](Vec2 v) {
+                    const double deg = std::atan2(v.y,v.x)*180/kPi;
+                    return std::fmod(deg+360.,360.);
+                };
+                arc.kind = FlatCurveKind::Arc;
+                arc.startAngleDeg = angle(arc.p1-arc.center);
+                arc.endAngleDeg = angle(arc.p2-arc.center);
+            }
+            loop.curves.push_back(arc);
+        } else {
+            // The analytic contract has no spline primitive. Preserve the exact
+            // edge on the solid and approximate just this edge for laser output.
+            if (curve.GetType() != GeomAbs_Line) approximated = true;
+            for (size_t i = 1; i < points.size(); ++i)
+                loop.curves.push_back({FlatCurveKind::Line,points[i-1],points[i]});
+        }
+    }
+    if (remaining != 0 || loop.curves.empty() || samples.empty() || (samples.front()-samples.back()).length() > 1e-4)
+        throw std::runtime_error("Open flat cut contour");
+    samples.back() = samples.front();
+    // A seam on a cylindrical wall can split one circular hole into multiple arcs.
+    auto& first = loop.curves.front();
+    if (first.kind == FlatCurveKind::Arc && loop.curves.size() > 1 &&
+        std::all_of(loop.curves.begin(),loop.curves.end(),[&](const FlatCurve2D& c) {
+            return c.kind == FlatCurveKind::Arc && c.ccw == first.ccw &&
+                   (c.center-first.center).length() < 1e-6 && std::abs(c.radiusMm-first.radiusMm) < 1e-6;
+        })) {
+        first.kind = FlatCurveKind::Circle;
+        first.p2 = first.p1;
+        first.startAngleDeg = 0;
+        first.endAngleDeg = 360;
+        loop.curves.resize(1);
+    }
+    if (approximated)
+        result.warnings.emplace_back("Non-circular curved cut approximated by lines at 0.005 mm deflection");
+    result.outerAndCutoutPolylinesMm.push_back(samples);
+    result.analyticLoops.push_back(std::move(loop));
+}
 
 // Material geometry is measured at the mid-thickness surface. Only development
 // uses the neutral radius, so a replayed straight bend consumes exactly its BA.
@@ -477,8 +557,18 @@ Vec3 planeVector(const CoordinateSystem& cs, Vec2 v) {
     return cs.xAxis * v.x + cs.yAxis * v.y;
 }
 
+Vec3 sheetSkinNormal(const TopoDS_Face& face, const gp_Pln& plane) {
+    // An indirect plane's U x V is opposite its placement axis. Treat that
+    // independently of the topological reversal of a face in the solid.
+    const auto dir = plane.Axis().Direction();
+    Vec3 n{dir.X(),dir.Y(),dir.Z()};
+    if (!plane.Direct()) n = -n;
+    return face.Orientation() == TopAbs_REVERSED ? -n : n;
+}
+
 template<class BooleanOp>
-TopoDS_Shape combine(const TopoDS_Shape& a, const TopoDS_Shape& b) {
+TopoDS_Shape combine(const TopoDS_Shape& a, const TopoDS_Shape& b, bool rejectWarnings = false) {
+    if (a.IsNull() || b.IsNull()) throw std::runtime_error("Missing sheet-metal Boolean operand");
     ShapeList arguments, tools;
     arguments.Append(a);
     tools.Append(b);
@@ -488,9 +578,64 @@ TopoDS_Shape combine(const TopoDS_Shape& a, const TopoDS_Shape& b) {
     op.SetNonDestructive(true);
     op.SetFuzzyValue(geomTol);
     op.Build();
-    if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull())
+    if (!op.IsDone() || op.HasErrors() || op.Shape().IsNull() || (rejectWarnings && op.HasWarnings()))
         throw std::runtime_error("Sheet-metal Boolean operation failed");
     return op.Shape();
+}
+
+double solidVolume(const TopoDS_Shape& shape) {
+    GProp_GProps volume;
+    BRepGProp::VolumeProperties(shape,volume,1e-8);
+    const double v = std::abs(volume.Mass());
+    if (!(v > 0) || !std::isfinite(v)) throw std::runtime_error("Invalid sheet-metal volume");
+    return v;
+}
+
+// A successful Boolean can still be a no-op (e.g. a misplaced punch). Do not
+// allow one effective tool to mask another failed tool in a multi-cut operation.
+TopoDS_Shape removeStock(const TopoDS_Shape& stock, const TopoDS_Shape& tool, double expected = 0) {
+    const double before = solidVolume(stock);
+    auto cut = combine<BRepAlgoAPI_Cut>(stock,tool);
+    const double removed = before-solidVolume(cut);
+    if (removed <= 16*std::numeric_limits<double>::epsilon()*before)
+        throw std::runtime_error("Sheet cutout did not remove material");
+    if (expected > 0 && std::abs(removed-expected) > std::max(1e-7,expected*1e-5))
+        throw std::runtime_error("Imported sheet opening did not cut its full panel thickness");
+    return cut;
+}
+
+TopoDS_Shape flatCutFace(const BrepBody& blank, const CoordinateSystem& plane, double thickness) {
+    // Read the skin directly so trimmed analytic edges survive without fitting
+    // a new intersection curve. Split skins need a section to remove seams.
+    const gp_Dir normal = toGpDir(plane.zAxis);
+    const gp_Pnt top = toGpPnt(plane.toWorld({},thickness));
+    TopoDS_Shape skin;
+    for (TopExp_Explorer it(blank.shape(),TopAbs_FACE); it.More(); it.Next()) {
+        const BRepAdaptor_Surface surface(TopoDS::Face(it.Current()),false);
+        if (surface.GetType() != GeomAbs_Plane) continue;
+        const auto support = surface.Plane();
+        if (!support.Axis().Direction().IsParallel(normal,geomTol) || support.Distance(top) > geomTol) continue;
+        if (!skin.IsNull()) {
+            skin.Nullify();
+            break;
+        }
+        skin = it.Current();
+    }
+    if (!skin.IsNull()) {
+        // An affine development of a sketch bend can leave part of the
+        // otherwise planar top skin represented by a spline surface.
+        GProp_GProps area, volume;
+        BRepGProp::SurfaceProperties(skin,area);
+        BRepGProp::VolumeProperties(blank.shape(),volume);
+        const double v = std::abs(volume.Mass());
+        if (std::abs(area.Mass()*thickness-v) <= geomTol*std::max(1.,v)) return skin;
+    }
+    const auto box = blank.boundingBox();
+    const Vec2 center = plane.projectToUV(box.center());
+    const double extent = box.diagonal()+1;
+    const gp_Pln middle(toGpPnt(plane.toWorld(center,thickness/2)),normal);
+    return unifySheetMetal(combine<BRepAlgoAPI_Common>(
+        blank.shape(),BRepBuilderAPI_MakeFace(middle,-extent,extent,-extent,extent).Face()));
 }
 
 TopoDS_Face sectionAt(Vec3 a, Vec3 b, Vec3 normal, double thickness) {
@@ -538,29 +683,85 @@ std::vector<std::pair<Vec2, Vec2>> lineSpans(const std::vector<Vec2>& tab, Vec2 
     return spans;
 }
 
+// The public cutout type and its persisted JSON have only four fields. Keep
+// native circles and rectangles unchanged. A wire block starts with a reserved
+// negative width ('WIRE'), version -1, {panel, edge count}, and an approximation
+// flag (header.circular). Panel zero is the base. Panel i+1 is measured from
+// flange i's tip towards its hinge. Following
+// zero-width records store each vertex and the signed bulge of its outgoing
+// edge (tan(sweep/4)). A lone, truncated or malformed record is never a cut.
+constexpr double wireTag = -static_cast<double>(0x57495245);
+struct CutVertex {
+    Vec2 start;
+    double bulge;
+};
+struct PanelCut {
+    size_t panel = 0;
+    SheetCutoutSpec simple;
+    std::vector<CutVertex> edges;
+    bool approximated = false;
+};
+
+std::vector<PanelCut> readPanelCuts(const SheetMetalPartModel& m) {
+    std::vector<PanelCut> result;
+    for (size_t i = 0; i < m.cutouts.size();) {
+        const auto& c = m.cutouts[i++];
+        if (!finiteUV(c.centerUV) || !std::isfinite(c.diameterOrWidthMm) || !std::isfinite(c.heightMm))
+            throw std::invalid_argument("Non-finite sheet cutout");
+        if (c.diameterOrWidthMm != wireTag) {
+            if (c.diameterOrWidthMm <= 1e-4 || (!c.circular && c.heightMm <= 1e-4))
+                throw std::invalid_argument("Sheet cutout dimensions must be positive");
+            result.push_back({0,c});
+            continue;
+        }
+        const double panel = c.centerUV.x, count = c.centerUV.y;
+        if (c.heightMm != -1 || panel < 0 || panel > m.flanges.size() || panel != std::floor(panel) ||
+            count < 2 || count > m.cutouts.size()-i || count != std::floor(count))
+            throw std::invalid_argument("Malformed imported sheet contour header");
+        PanelCut cut;
+        cut.panel = static_cast<size_t>(panel);
+        cut.approximated = c.circular;
+        for (size_t j = 0; j < static_cast<size_t>(count); ++j) {
+            const auto& e = m.cutouts[i++];
+            if (e.diameterOrWidthMm != 0 || e.circular || !finiteUV(e.centerUV) ||
+                !std::isfinite(e.heightMm) || std::abs(e.heightMm) > 1+geomTol)
+                throw std::invalid_argument("Malformed imported sheet contour edge");
+            cut.edges.push_back({e.centerUV,e.heightMm});
+        }
+        result.push_back(std::move(cut));
+    }
+    return result;
+}
+
+TopoDS_Face contourFace(const std::vector<CutVertex>& vertices, const CoordinateSystem& cs) {
+    BRepBuilderAPI_MakeWire wire;
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const auto& [a,bulge] = vertices[i];
+        const Vec2 b = vertices[(i+1)%vertices.size()].start;
+        const Vec2 chord = b-a;
+        if (chord.length() <= geomTol) throw std::invalid_argument("Degenerate panel cutout edge");
+        const auto p = toGpPnt(cs.toWorld(a)), q = toGpPnt(cs.toWorld(b));
+        if (bulge == 0) {
+            wire.Add(BRepBuilderAPI_MakeEdge(p,q).Edge());
+        } else {
+            const Vec2 mid = a + chord/2 + Vec2{chord.y,-chord.x}*(bulge/2);
+            GC_MakeArcOfCircle arc(p,toGpPnt(cs.toWorld(mid)),q);
+            if (!arc.IsDone()) throw std::invalid_argument("Invalid panel cutout arc");
+            wire.Add(BRepBuilderAPI_MakeEdge(arc.Value()).Edge());
+        }
+        if (!wire.IsDone()) throw std::invalid_argument("Disconnected panel cutout");
+    }
+    const gp_Pln plane(toGpPnt(cs.origin),toGpDir(cs.zAxis));
+    BRepBuilderAPI_MakeFace face(plane,wire.Wire(),true);
+    if (!face.IsDone() || !BRepCheck_Analyzer(face.Face()).IsValid())
+        throw std::invalid_argument("Invalid closed panel cutout");
+    return face.Face();
+}
+
 std::vector<std::pair<Vec2,Vec2>> materialSpans(const SheetMetalPartModel& m,
         const std::vector<Vec2>& tab, Vec2 origin, Vec2 along) {
     auto spans = lineSpans(tab,origin,along);
-    for (const auto& hole : m.cutouts) {
-        if (hole.diameterOrWidthMm <= 1e-4) continue;
-        double first, last;
-        const double halfWidth = hole.diameterOrWidthMm/2;
-        if (hole.circular) {
-            Vec2 center = hole.centerUV-origin;
-            double perpendicular = along.cross(center);
-            if (std::abs(perpendicular) >= halfWidth) continue;
-            double halfChord = std::sqrt(halfWidth*halfWidth-perpendicular*perpendicular);
-            first = center.dot(along)-halfChord;
-            last = center.dot(along)+halfChord;
-        } else {
-            const double halfHeight = std::max(1e-3,hole.heightMm)/2;
-            const auto c = hole.centerUV;
-            auto chord = lineSpans({c+Vec2{-halfWidth,-halfHeight},c+Vec2{halfWidth,-halfHeight},
-                                    c+Vec2{halfWidth,halfHeight},c+Vec2{-halfWidth,halfHeight}},origin,along);
-            if (chord.empty()) continue;
-            first = (chord.front().first-origin).dot(along);
-            last = (chord.front().second-origin).dot(along);
-        }
+    auto subtract = [&](double first, double last) {
         std::vector<std::pair<Vec2,Vec2>> remaining;
         for (const auto& [a,b] : spans) {
             double low = (a-origin).dot(along), high = (b-origin).dot(along);
@@ -570,6 +771,41 @@ std::vector<std::pair<Vec2,Vec2>> materialSpans(const SheetMetalPartModel& m,
                 remaining.emplace_back(origin+along*std::max(last,low),b);
         }
         spans = std::move(remaining);
+    };
+    for (const auto& cut : readPanelCuts(m)) {
+        if (cut.panel || spans.empty()) continue;
+        if (!cut.edges.empty()) {
+            // One concave wire can interrupt a bend at several separate chords.
+            const auto face = contourFace(cut.edges,m.basePlane);
+            const auto line = BRepBuilderAPI_MakeEdge(toGpPnt(m.basePlane.toWorld(spans.front().first)),
+                                                       toGpPnt(m.basePlane.toWorld(spans.back().second))).Edge();
+            auto overlap = combine<BRepAlgoAPI_Common>(face,line);
+            for (TopExp_Explorer it(overlap,TopAbs_EDGE); it.More(); it.Next()) {
+                BRepAdaptor_Curve edge(TopoDS::Edge(it.Current()));
+                auto at = [&](double u) {
+                    return (m.basePlane.projectToUV(toVec3(edge.Value(u)))-origin).dot(along);
+                };
+                const double a = at(edge.FirstParameter()), b = at(edge.LastParameter());
+                subtract(std::min(a,b),std::max(a,b));
+            }
+            continue;
+        }
+        const auto& hole = cut.simple;
+        const double halfWidth = hole.diameterOrWidthMm/2;
+        if (hole.circular) {
+            Vec2 center = hole.centerUV-origin;
+            double perpendicular = along.cross(center);
+            if (std::abs(perpendicular) >= halfWidth) continue;
+            double halfChord = std::sqrt(halfWidth*halfWidth-perpendicular*perpendicular);
+            subtract(center.dot(along)-halfChord,center.dot(along)+halfChord);
+        } else {
+            const double halfHeight = hole.heightMm/2;
+            const auto c = hole.centerUV;
+            auto chord = lineSpans({c+Vec2{-halfWidth,-halfHeight},c+Vec2{halfWidth,-halfHeight},
+                                    c+Vec2{halfWidth,halfHeight},c+Vec2{-halfWidth,halfHeight}},origin,along);
+            if (!chord.empty())
+                subtract((chord.front().first-origin).dot(along),(chord.front().second-origin).dot(along));
+        }
     }
     return spans;
 }
@@ -607,15 +843,15 @@ struct BendPlan {
 
 double jogAngle(const FlangeSpec& f, double midRadius) {
     // Very shallow steps use two tangent arcs without a negative web length.
-    const double a = std::acos(std::clamp(1.0 - std::abs(f.jogOffsetMm) / (2 * midRadius), -1.0, 1.0));
+    const double a = 2*std::asin(std::sqrt(std::min(1.,std::abs(f.jogOffsetMm)/(4*midRadius))));
     return std::copysign(std::min(kPi / 4, a) * 180.0 / kPi, f.jogOffsetMm);
 }
 
 BendPlan planBends(const SheetMetalPartModel& m, const std::vector<Vec2>& tab) {
     const double t = m.prefs.thicknessMm, r = std::max(0.1, m.prefs.innerBendRadiusMm);
-    const double k = std::clamp(m.prefs.neutralKFactor, 0.0, 1.0);
-    if (!(t > 1e-4) || !std::isfinite(t) || !std::isfinite(m.prefs.neutralKFactor) ||
-        !std::isfinite(m.prefs.innerBendRadiusMm) || tab.size() < 3)
+    const double k = m.prefs.neutralKFactor;
+    if (!(t > 1e-4) || !std::isfinite(t) || !(k >= 0 && k <= 1) ||
+        !std::isfinite(m.prefs.innerBendRadiusMm) || m.prefs.innerBendRadiusMm < 0 || tab.size() < 3)
         throw std::invalid_argument("Invalid bend preferences or base tab");
     BendPlan plan;
     plan.flangeSteps.resize(m.flanges.size());
@@ -638,8 +874,9 @@ BendPlan planBends(const SheetMetalPartModel& m, const std::vector<Vec2>& tab) {
         if (f.parentFlangeIndex < -1 || f.parentFlangeIndex >= i ||
             (f.parentFlangeIndex >= 0 && (f.parentEdgeSlot < 0 || f.parentEdgeSlot > 2)))
             throw std::invalid_argument("A child flange requires a tip or side edge on an earlier flange");
-        if (!std::isfinite(f.bendAngleDeg) || std::abs(f.bendAngleDeg) > 180 ||
-            !std::isfinite(f.lengthMm) || !std::isfinite(f.widthRatio) ||
+        if (!std::isfinite(f.bendAngleDeg) || std::abs(f.bendAngleDeg) >= 180)
+            throw std::invalid_argument("Flange angle must be less than 180 degrees in magnitude. Use a hem for a return");
+        if (!std::isfinite(f.lengthMm) || !std::isfinite(f.widthRatio) ||
             !std::isfinite(f.jogOffsetMm) || !std::isfinite(f.hemLengthMm))
             throw std::invalid_argument("Invalid flange dimensions");
         if (f.parentFlangeIndex >= 0) depth[i] = depth[f.parentFlangeIndex] + 1;
@@ -736,6 +973,29 @@ struct BuiltFlangePose {
     }
 };
 
+CoordinateSystem flangeCutFrame(const BuiltFlangePose& pose) {
+    // Derive a right-handed frame from the actual tip and hinge direction.
+    // The signed bend angle must not mirror the stored arc bulges on replay.
+    const Vec3 x = (pose.tip.b-pose.tip.a).normalized();
+    const Vec3 y = -pose.tip.outward.normalized();
+    const Vec3 z = x.cross(y);
+    if (std::abs(z.dot(pose.tip.normal)) < 1-geomTol)
+        throw std::invalid_argument("Inconsistent flange cutout frame");
+    return {pose.tip.a,x,y,z.normalized()};
+}
+
+TopoDS_Shape punchContour(const TopoDS_Shape& stock, const PanelCut& cut,
+                        const CoordinateSystem& frame, double thickness) {
+    const auto face = contourFace(cut.edges,frame);
+    GProp_GProps props;
+    BRepGProp::SurfaceProperties(face,props,1e-8);
+    if (!(props.Mass() > 0)) throw std::invalid_argument("Empty sheet cutout");
+    const Vec3 extent = frame.zAxis*(thickness/2+std::min(0.001,thickness/10));
+    const auto start = placed(face,RigidTransform::translation(-extent));
+    const auto tool = BRepPrimAPI_MakePrism(start,toGpVec(extent*2),true).Shape();
+    return removeStock(stock,tool,props.Mass()*thickness);
+}
+
 Attachment attachment(const SheetMetalPartModel& m, const std::vector<Vec2>& tab, const BendPlan& plan,
                       const std::vector<BuiltFlangePose>& poses, const FlangeSpec& f) {
     if (f.parentFlangeIndex >= 0) return poses.at(f.parentFlangeIndex).edge(f.parentEdgeSlot);
@@ -809,11 +1069,20 @@ WidthInterval flangeWidth(const SheetMetalPartModel& m, const std::vector<Vec2>&
     return width;
 }
 
+// A straight portion of stock has a rigid map from its mid-surface to the
+// developed sheet. Keep each straight run, including jog webs and hem returns.
+struct PanelMap {
+    Vec3 origin, normal, along, out;
+    Vec2 flatOrigin, flatAlong;
+    double width = 0, length = 0; // Base panels use the tab polygon instead.
+};
+
 struct FlangeLayout {
     std::vector<BuiltFlangePose> poses;
     std::vector<FlatPatternBendLine> lines;
     std::vector<TopoDS_Shape> solids;
     std::vector<std::vector<TopoDS_Shape>> trims; // base at 0, flange i at i+1
+    std::vector<PanelMap> panels;
 };
 
 FlangeLayout layoutFlanges(const SheetMetalPartModel& m, const std::vector<Vec2>& tab,
@@ -874,6 +1143,8 @@ FlangeLayout layoutFlanges(const SheetMetalPartModel& m, const std::vector<Vec2>
             if (distance <= geomTol) return;
             pose.legStart = point;
             pose.flatLegStart = flat;
+            if (!makeSolids)
+                layout.panels.push_back({point,normal,along,out,flat,flatAlong,width,distance});
             if (makeSolids) append(BRepPrimAPI_MakePrism(sectionAt(point,point+along*width,normal,t),
                                                         toGpVec(out*distance)).Shape());
             point = point + out*distance;
@@ -946,6 +1217,166 @@ FlangeLayout layoutFlanges(const SheetMetalPartModel& m, const std::vector<Vec2>
         }
     }
     return layout;
+}
+
+void addBasePanels(const SheetMetalModel& model, const BendPlan& plan, std::vector<PanelMap>& panels) {
+    const auto& cs = model.basePlane;
+    auto add = [&](Vec2 sample) {
+        const Placement pose = placementAt(plan.sketches,sample);
+        panels.push_back({pose.world.applyPoint(cs.toWorld({},model.prefs.thicknessMm/2)),
+                          pose.world.applyVector(cs.zAxis),pose.world.applyVector(cs.xAxis),
+                          pose.world.applyVector(cs.yAxis),pose.flatShift,{1,0}});
+    };
+    if (plan.sketches.empty()) add({});
+    // Each rigid patch of a bent web meets at least one tangent line.
+    for (const auto& fold : plan.sketches) {
+        for (const auto& [a,b] : fold.spans) {
+            const Vec2 offset = fold.across*(fold.setback+2*geomTol);
+            add((a+b)/2-offset);
+            add((a+b)/2+offset);
+        }
+    }
+}
+
+bool onPanel(const PanelMap& panel, Vec3 point, Vec3 faceNormal, const SheetMetalModel& model,
+             const std::vector<Vec2>& tab, const BendPlan& plan) {
+    constexpr double tol = 1e-5;
+    const Vec3 delta = point-panel.origin;
+    const double half = model.prefs.thicknessMm/2;
+    if (panel.normal.cross(faceNormal).length() > geomTol ||
+        std::abs(std::abs(delta.dot(panel.normal))-half) > tol) return false;
+    const Vec2 local{delta.dot(panel.along),delta.dot(panel.out)};
+    if (panel.width > 0)
+        return local.x >= -tol && local.x <= panel.width+tol &&
+               local.y >= -tol && local.y <= panel.length+tol;
+
+    // Different web segments may share a plane after multiple sketched bends.
+    // Check both the original footprint and its actual placement.
+    const auto spans = lineSpans(tab,local,{1,0});
+    if (std::none_of(spans.begin(),spans.end(),[&](const auto& s) {
+            return local.x >= s.first.x-tol && local.x <= s.second.x+tol;
+        })) return false;
+    for (const auto& fold : plan.sketches)
+        if (std::abs(fold.distance(local)) < fold.setback-tol) return false;
+    const auto pose = placementAt(plan.sketches,local);
+    const Vec3 expected = pose.world.applyPoint(model.basePlane.toWorld(local,half));
+    return (expected-(point-panel.normal*delta.dot(panel.normal))).length() < tol &&
+           (pose.flatShift-panel.flatOrigin).length() < tol;
+}
+
+struct Opening {
+    int face;
+    Vec3 normal, center;
+    double area;
+    TopoDS_Face profile;
+    int mate = -1;
+};
+
+// A mouth by itself proves neither hole depth nor exit shape. Pair the two
+// opposed skins at the measured gauge, check coincident projected areas, then
+// probe the entire intervening prism (two matching blind pockets can coexist).
+std::vector<Opening> sheetOpenings(const BrepBody& body, double gauge) {
+    std::vector<Opening> mouths;
+    for (int i = 1; i <= body.faceCount(); ++i) {
+        const auto& face = body.faceAt(i);
+        const BRepAdaptor_Surface surface(face,false);
+        if (surface.GetType() != GeomAbs_Plane) continue;
+        const auto plane = surface.Plane();
+        const Vec3 normal = sheetSkinNormal(face,plane);
+        const auto outer = BRepTools::OuterWire(face);
+        if (outer.IsNull()) throw std::invalid_argument("Missing planar sheet boundary");
+        for (TopExp_Explorer wi(face,TopAbs_WIRE); wi.More(); wi.Next()) {
+            if (wi.Current().IsSame(outer)) continue;
+            // Adding plane curves to the new face must not modify the imported solid.
+            const auto wire = TopoDS::Wire(BRepBuilderAPI_Transform(wi.Current(),gp_Trsf(),true).Shape());
+            BRepBuilderAPI_MakeFace make(plane,wire,true);
+            if (!make.IsDone() || !BRepCheck_Analyzer(make.Face()).IsValid())
+                throw std::invalid_argument("Invalid inner wire on sheet face " + std::to_string(i));
+            GProp_GProps props;
+            BRepGProp::SurfaceProperties(make.Face(),props,1e-8);
+            if (!(props.Mass() > geomTol*geomTol) || !std::isfinite(props.Mass()))
+                throw std::invalid_argument("Degenerate sheet opening");
+            mouths.push_back({i,normal,toVec3(props.CentreOfMass()),props.Mass(),make.Face()});
+        }
+    }
+    for (size_t i = 0; i < mouths.size(); ++i) {
+        auto& a = mouths[i];
+        if (a.mate >= 0) continue;
+        const Vec3 inward = -a.normal*gauge;
+        const double areaTol = std::max(1e-10,1e-6*a.area);
+        for (size_t j = i+1; j < mouths.size(); ++j) {
+            auto& b = mouths[j];
+            if (b.mate >= 0 || (a.normal+b.normal).length() > geomTol ||
+                (a.center+inward-b.center).length() > 1e-5 || std::abs(a.area-b.area) > areaTol) continue;
+            auto projected = placed(b.profile,RigidTransform::translation(-inward));
+            // An empty intersection is evidence only for a clean Boolean.
+            const auto shared = combine<BRepAlgoAPI_Common>(a.profile,projected,true);
+            GProp_GProps overlap;
+            BRepGProp::SurfaceProperties(shared,overlap,1e-8);
+            if (!(std::abs(overlap.Mass()-a.area) <= areaTol)) continue;
+            const auto probe = BRepPrimAPI_MakePrism(a.profile,toGpVec(inward),true).Shape();
+            const auto obstruction = combine<BRepAlgoAPI_Common>(body.shape(),probe,true);
+            if (TopExp_Explorer(obstruction,TopAbs_SOLID).More()) continue;
+            a.mate = static_cast<int>(j);
+            b.mate = static_cast<int>(i);
+            break;
+        }
+    }
+    return mouths;
+}
+
+void transferPanelCuts(const SheetMetalModel& model, const std::vector<Vec2>& tab,
+                       const BendPlan& plan, std::vector<PanelMap>& panels,
+                       const BrepBody& formed, FlatPatternResult& result) {
+    const double t = model.prefs.thicknessMm;
+    const auto& plane = model.basePlane;
+    const Vec3 z = plane.zAxis;
+    addBasePanels(model,plan,panels);
+    TopoDS_Shape blank = result.unfoldedSolid3D.shape();
+    bool changed = false;
+    const auto holes = sheetOpenings(formed,t);
+    for (size_t i = 0; i < holes.size(); ++i) {
+        const auto& hole = holes[i];
+        if (hole.mate < 0) {
+            result.warnings.emplace_back("Skipped blind, stepped or unpaired opening on face " +
+                                         std::to_string(hole.face));
+            continue;
+        }
+        if (static_cast<size_t>(hole.mate) < i) continue;
+        // Map the entire trimmed face, including spline edges, in one isometry.
+        const auto wire = BRepTools::OuterWire(hole.profile);
+        BRepTools_WireExplorer edges(wire);
+        if (!edges.More()) throw std::runtime_error("Empty through-cut wire");
+        BRepAdaptor_Curve first(edges.Current());
+        const Vec3 p = toVec3(first.Value(first.FirstParameter()));
+        const auto panel = std::find_if(panels.begin(),panels.end(),[&](const PanelMap& candidate) {
+            return onPanel(candidate,p,hole.normal,model,tab,plan);
+        });
+        if (panel == panels.end()) {
+            result.warnings.emplace_back("Skipped opening outside a matching planar sheet panel");
+            continue;
+        }
+        const double offset = (p-panel->origin).dot(panel->normal);
+        gp_Trsf unfold;
+        unfold.SetDisplacement(
+            gp_Ax3(toGpPnt(panel->origin+panel->normal*offset),toGpDir(panel->normal),toGpDir(panel->along)),
+            gp_Ax3(toGpPnt(plane.toWorld(panel->flatOrigin,t/2)),toGpDir(z),
+                   toGpDir(planeVector(plane,panel->flatAlong))));
+        const auto profile = BRepBuilderAPI_Transform(hole.profile,unfold,true).Shape();
+        // A downstream cut can enlarge one already represented by the model.
+        const auto stock = combine<BRepAlgoAPI_Common>(blank,profile,true);
+        if (!TopExp_Explorer(stock,TopAbs_FACE).More()) continue;
+        const auto below = placed(profile,RigidTransform::translation(-z*t));
+        const auto tool = BRepPrimAPI_MakePrism(below,toGpVec(z*(2*t)),true).Shape();
+        blank = removeStock(blank,tool);
+        changed = true;
+    }
+    if (changed) {
+        BrepBody cutBlank(unifySheetMetal(blank));
+        if (cutBlank.solidCount() != 1 || !cutBlank.isValidSolid())
+            throw std::runtime_error("Transferred cutouts left an invalid or disconnected blank");
+        result.unfoldedSolid3D = std::move(cutBlank);
+    }
 }
 
 // Wrap the trimmed base footprint in the tangent strip onto a cylinder. The
@@ -1162,12 +1593,12 @@ double SheetMetalOps::computeBendDeduction(
 Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& model) {
     const double T = model.prefs.thicknessMm;
 
-    if (T <= 1e-4) {
+    if (!std::isfinite(T) || T <= 1e-4) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sheet thickness must be positive");
     }
 
     const std::vector<Vec2> ccwTab = ensureCCWPolygon(model.baseTabPolygonUV);
-    if (ccwTab.size() < 3) {
+    if (ccwTab.size() < 3 || !(signedArea2D(ccwTab) > geomTol*geomTol)) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Base Tab requires at least 3 distinct polygon vertices");
     }
 
@@ -1197,56 +1628,48 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
                 base = combine<BRepAlgoAPI_Fuse>(base,trimPanel(layout.solids[i],i+1));
             return base;
         };
+        const auto cuts = readPanelCuts(model);
+        // Punch flange-local wires before the union, so a nearby parallel return
+        // is not pierced by the same tool. The pose follows unbend/replay.
+        for (const auto& cut : cuts) {
+            if (cut.panel == 0) continue;
+            const auto index = cut.panel-1;
+            auto& wall = layout.solids.at(index);
+            wall = punchContour(wall,cut,flangeCutFrame(layout.poses.at(index)),T);
+        }
         if (plan.sketches.empty()) currentSolid = attachFlanges(currentSolid);
 
-        // 4. Cutouts (Circular & Rectangular laser/punch cutouts on Base Tab)
-        if (!model.cutouts.empty()) {
-            ShapeList cutTools;
-            for (const SheetCutoutSpec& cut : model.cutouts) {
-                if (cut.diameterOrWidthMm <= 1e-4) {
-                    continue;
-                }
-                if (cut.circular) {
-                    CoordinateSystem cylCs = model.basePlane;
-                    cylCs.origin = model.basePlane.toWorld(cut.centerUV, -T);
-                    BRepPrimAPI_MakeCylinder cyl(toGpAx2(cylCs), cut.diameterOrWidthMm * 0.5, 3.0 * T);
-                    cutTools.Append(cyl.Shape());
-                } else {
-                    const double hw = 0.5 * cut.diameterOrWidthMm;
-                    const double hh = 0.5 * std::max(1e-3, cut.heightMm);
-                    const TopoDS_Shape rectCut = makeBoxFromUVRect(
-                        model.basePlane,
-                        cut.centerUV,
-                        {1.0, 0.0},
-                        {0.0, 1.0},
-                        -hw,
-                        hw,
-                        -hh,
-                        hh,
-                        -T,
-                        2.0 * T);
-                    if (!rectCut.IsNull()) {
-                        cutTools.Append(rectCut);
-                    }
-                }
+        // Native cutouts are editable base-plane punches. Preserve the ability
+        // to notch an edge, but reject failed, empty or invalid Boolean results.
+        for (const auto& cut : cuts) {
+            if (cut.panel) continue;
+            if (!cut.edges.empty()) {
+                auto mid = model.basePlane;
+                mid.origin = mid.toWorld({},T/2);
+                currentSolid = punchContour(currentSolid,cut,mid,T);
+                continue;
             }
-            if (!cutTools.IsEmpty()) {
-                ShapeList args;
-                args.Append(currentSolid);
-                BRepAlgoAPI_Cut cutOp;
-                cutOp.SetArguments(args);
-                cutOp.SetTools(cutTools);
-                cutOp.SetRunParallel(true);
-                cutOp.Build();
-                if (cutOp.IsDone()) {
-                    currentSolid = cutOp.Shape();
-                }
+            const auto& s = cut.simple;
+            const double pad = std::min(0.001,T/10);
+            TopoDS_Shape tool;
+            if (s.circular) {
+                CoordinateSystem cs = model.basePlane;
+                cs.origin = model.basePlane.toWorld(s.centerUV,-pad);
+                tool = BRepPrimAPI_MakeCylinder(toGpAx2(cs),s.diameterOrWidthMm/2,T+2*pad).Shape();
+            } else {
+                const double hw = s.diameterOrWidthMm/2, hh = s.heightMm/2;
+                tool = makeBoxFromUVRect(model.basePlane,s.centerUV,{1,0},{0,1},-hw,hw,-hh,hh,-pad,T+pad);
             }
+            currentSolid = removeStock(currentSolid,tool);
         }
 
         // 5. Stamped Formed Features (Dimple, Bead, Louver) when formed
         if (!model.currentlyUnbent && !model.formedFeatures.empty()) {
             for (const SheetBeadOrDimpleSpec& feat : model.formedFeatures) {
+                if (!finiteUV(feat.startUV) || !finiteUV(feat.endUV) ||
+                    !std::isfinite(feat.depthMm) || !std::isfinite(feat.widthOrDiaMm) ||
+                    feat.depthMm <= 0 || feat.widthOrDiaMm <= 0)
+                    throw std::invalid_argument("Invalid stamped feature dimensions");
                 const double depth = std::max(0.2, feat.depthMm);
                 const double w = std::max(2.0 * T + 0.5, feat.widthOrDiaMm);
 
@@ -1258,10 +1681,7 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
                     TopoDS_Shape outerDome =
                         BRepPrimAPI_MakeCone(toGpAx2(bossCs), rOuterBase, rOuterTop, depth + 0.5 * T).Shape();
 
-                    BRepAlgoAPI_Fuse fuseBoss(currentSolid, outerDome);
-                    if (fuseBoss.IsDone()) {
-                        currentSolid = fuseBoss.Shape();
-                    }
+                    currentSolid = combine<BRepAlgoAPI_Fuse>(currentSolid,outerDome);
 
                     CoordinateSystem cavCs = model.basePlane;
                     cavCs.origin = model.basePlane.toWorld(feat.startUV, -0.5 * T);
@@ -1270,10 +1690,7 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
                     TopoDS_Shape innerCav =
                         BRepPrimAPI_MakeCone(toGpAx2(cavCs), rInnerBase, rInnerTop, depth + 0.5 * T).Shape();
 
-                    BRepAlgoAPI_Cut cutCav(currentSolid, innerCav);
-                    if (cutCav.IsDone()) {
-                        currentSolid = cutCav.Shape();
-                    }
+                    currentSolid = removeStock(currentSolid,innerCav);
                 } else {
                     // Bead or Louver along startUV -> endUV
                     Vec2 segVec = feat.endUV - feat.startUV;
@@ -1295,15 +1712,10 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
                         0.5 * w,
                         0.5 * T,
                         T + depth);
-                    if (!outerBead.IsNull()) {
-                        BRepAlgoAPI_Fuse fuseBead(currentSolid, outerBead);
-                        if (fuseBead.IsDone()) {
-                            currentSolid = fuseBead.Shape();
-                        }
-                    }
+                    currentSolid = combine<BRepAlgoAPI_Fuse>(currentSolid,outerBead);
 
                     const double innerHalfW = std::max(0.2, 0.5 * w - T);
-                    const double uOpenPad = (feat.kind == SheetBeadOrDimpleSpec::Kind::Louver) ? T : T;
+                    const double uOpenPad = T;
                     const double vOpenMax = (feat.kind == SheetBeadOrDimpleSpec::Kind::Louver) ? (0.5 * w + T) : innerHalfW;
                     const TopoDS_Shape innerChannel = makeBoxFromUVRect(
                         model.basePlane,
@@ -1316,12 +1728,7 @@ Result<BrepBody> SheetMetalOps::buildSheetMetalBody(const SheetMetalPartModel& m
                         vOpenMax,
                         -0.5 * T,
                         depth);
-                    if (!innerChannel.IsNull()) {
-                        BRepAlgoAPI_Cut cutBead(currentSolid, innerChannel);
-                        if (cutBead.IsDone()) {
-                            currentSolid = cutBead.Shape();
-                        }
-                    }
+                    currentSolid = removeStock(currentSolid,innerChannel);
                 }
             }
         }
@@ -1356,7 +1763,10 @@ Result<BrepBody> SheetMetalOps::makeContourFlange(
     const std::vector<Vec2>& openChainUV,
     double widthMm,
     const SheetMetalPreferences& prefs) {
-    if (openChainUV.size() < 2 || std::abs(widthMm) <= 1e-4 || prefs.thicknessMm <= 1e-4) {
+    if (openChainUV.size() < 2 || !std::isfinite(widthMm) || std::abs(widthMm) <= 1e-4 ||
+        !std::isfinite(prefs.thicknessMm) || prefs.thicknessMm <= 1e-4 ||
+        !std::isfinite(prefs.innerBendRadiusMm) || prefs.innerBendRadiusMm < 0 ||
+        !std::all_of(openChainUV.begin(),openChainUV.end(),finiteUV)) {
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Invalid Contour Flange chain, width, or thickness");
     }
 
@@ -1389,7 +1799,9 @@ Result<BrepBody> SheetMetalOps::makeContourFlange(
             const double signedTurn = std::atan2(crossZ, cosAng);
             cornerTurnAngle[i] = signedTurn;
 
-            if (std::abs(signedTurn) > 1e-4 && std::abs(signedTurn) < kPi - 1e-3) {
+            if (std::abs(signedTurn) >= kPi - 1e-3)
+                throw std::invalid_argument("Contour flange reverses direction at a vertex");
+            if (std::abs(signedTurn) > 1e-4) {
                 const double maxTrimIn = 0.45 * (pts[i] - pts[i - 1]).length();
                 const double maxTrimOut = 0.45 * (pts[i + 1] - pts[i]).length();
                 const double idealTrim = rMid * std::tan(0.5 * std::abs(signedTurn));
@@ -1402,12 +1814,14 @@ Result<BrepBody> SheetMetalOps::makeContourFlange(
 
         for (std::size_t i = 0; i + 1 < n; ++i) {
             const double segLen = (pts[i + 1] - pts[i]).length();
-            const double straightLen = std::max(1e-3, segLen - cornerTrim[i] - cornerTrim[i + 1]);
+            const double straightLen = segLen - cornerTrim[i] - cornerTrim[i + 1];
             ribbon.addStraight(straightLen);
 
             if (i + 1 < n - 1 && std::abs(cornerTurnAngle[i + 1]) > 1e-4) {
                 const double actualMidR = cornerTrim[i + 1] / std::tan(0.5 * std::abs(cornerTurnAngle[i + 1]));
-                const double actualInnerR = std::max(0.05, actualMidR - 0.5 * T);
+                const double actualInnerR = actualMidR - 0.5 * T;
+                if (actualInnerR < 0.05)
+                    throw std::invalid_argument("Contour corner is too short for the material thickness");
                 ribbon.addArc(cornerTurnAngle[i + 1], actualInnerR);
             }
         }
@@ -1423,7 +1837,10 @@ Result<BrepBody> SheetMetalOps::makeContourFlange(
             return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Failed to extrude Contour Flange");
         }
 
-        return Result<BrepBody>::success(BrepBody(prism.Shape()));
+        BrepBody flange(prism.Shape());
+        if (flange.solidCount() != 1 || !flange.isValidSolid())
+            throw std::invalid_argument("Contour flange did not form a valid solid");
+        return Result<BrepBody>::success(std::move(flange));
     } catch (const Standard_Failure& e) {
         return Result<BrepBody>::failure(
             ErrorCode::DegenerateGeometry,
@@ -1434,7 +1851,15 @@ Result<BrepBody> SheetMetalOps::makeContourFlange(
 }
 
 Result<FlatPatternResult> SheetMetalOps::generateFlatPattern(const SheetMetalPartModel& model) {
+    return generateFlatPatternFromCurrentBody(model,nullptr);
+}
+
+Result<FlatPatternResult> SheetMetalOps::generateFlatPatternFromCurrentBody(
+        const SheetMetalModel& model, const BrepBody* currentFormedBody) {
     try {
+        if (currentFormedBody && (currentFormedBody->isNull() || currentFormedBody->solidCount() != 1 ||
+                                  !currentFormedBody->isValidSolid()))
+            return Result<FlatPatternResult>::failure(ErrorCode::InvalidInput,"Invalid current sheet-metal solid");
         SheetMetalPartModel unbentModel = model;
         unbentModel.currentlyUnbent = true;
 
@@ -1444,26 +1869,30 @@ Result<FlatPatternResult> SheetMetalOps::generateFlatPattern(const SheetMetalPar
         }
 
         FlatPatternResult result;
+        for (const auto& cut : readPanelCuts(model)) {
+            if (cut.approximated)
+                result.warnings.emplace_back("Imported non-circular curve approximated at 0.005 mm deflection");
+        }
         result.unfoldedSolid3D = std::move(*unfoldedRes.value);
 
         const auto ccwTab = ensureCCWPolygon(model.baseTabPolygonUV);
-        // Intersect in the middle of the sheet. This also removes coplanar
-        // construction seams between developed panels with different supports.
+        auto plan = planBends(model,ccwTab);
+        auto layout = layoutFlanges(model,ccwTab,plan,false);
+        result.bendLines = std::move(layout.lines);
+        if (currentFormedBody)
+            transferPanelCuts(model,ccwTab,plan,layout.panels,*currentFormedBody,result);
+        result.flatBody = result.unfoldedSolid3D;
+
         const auto& plane = model.basePlane;
-        const auto blankBox = result.unfoldedSolid3D.boundingBox();
-        const Vec2 center = plane.projectToUV(blankBox.center());
-        const double extent = blankBox.diagonal()+1;
-        gp_Pln cuttingPlane(toGpPnt(plane.toWorld(center,model.prefs.thicknessMm/2)),toGpDir(plane.zAxis));
-        const auto section = unifySheetMetal(combine<BRepAlgoAPI_Common>(
-            result.unfoldedSolid3D.shape(),BRepBuilderAPI_MakeFace(cuttingPlane,-extent,extent,-extent,extent).Face()));
+        const auto section = flatCutFace(result.flatBody,plane,model.prefs.thicknessMm);
         for (TopExp_Explorer it(section,TopAbs_FACE); it.More(); it.Next()) {
             const auto face = TopoDS::Face(it.Current());
             const auto outer = BRepTools::OuterWire(face);
             if (outer.IsNull()) continue;
-            result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(outer,plane));
+            appendFlatLoop(result,outer,plane,true);
             for (TopExp_Explorer wire(face,TopAbs_WIRE); wire.More(); wire.Next()) {
                 if (!wire.Current().IsSame(outer))
-                    result.outerAndCutoutPolylinesMm.push_back(discretizeWireToUV(TopoDS::Wire(wire.Current()),plane));
+                    appendFlatLoop(result,TopoDS::Wire(wire.Current()),plane,false);
             }
             GProp_GProps perimeter;
             BRepGProp::LinearProperties(face,perimeter,true,false);
@@ -1481,9 +1910,6 @@ Result<FlatPatternResult> SheetMetalOps::generateFlatPattern(const SheetMetalPar
         bounds.Get(xMin,yMin,zMin,xMax,yMax,zMax);
         result.blankWidthMm = xMax-xMin;
         result.blankHeightMm = yMax-yMin;
-        auto plan = planBends(unbentModel,ccwTab);
-        result.bendLines = layoutFlanges(unbentModel,ccwTab,plan,false).lines;
-
         return Result<FlatPatternResult>::success(std::move(result));
     } catch (const Standard_Failure& e) {
         return Result<FlatPatternResult>::failure(
@@ -1528,12 +1954,12 @@ Result<int> SheetMetalOps::addFlangeOnPickedEdge(
             "Sheet metal flange requires a straight linear 3D edge");
     }
 
-    if (!std::isfinite(bendAngleDeg) || std::abs(bendAngleDeg) > 180 || !std::isfinite(lengthMm) ||
+    if (!std::isfinite(bendAngleDeg) || std::abs(bendAngleDeg) >= 180 || !std::isfinite(lengthMm) ||
         !std::isfinite(widthRatio) || !std::isfinite(hemLengthMm))
         return Result<int>::failure(ErrorCode::InvalidInput,"Invalid flange dimensions");
     FlangeSpec spec;
     spec.id = "flange_" + std::to_string(model.flanges.size() + 1);
-    spec.lengthMm = std::max(0.5, lengthMm);
+    spec.lengthMm = lengthMm;
     spec.bendAngleDeg = bendAngleDeg;
     spec.widthRatio = std::clamp(widthRatio, 0.05, 1.0);
     spec.inset = inset;
@@ -1541,6 +1967,12 @@ Result<int> SheetMetalOps::addFlangeOnPickedEdge(
     spec.hemLengthMm = std::max(0.5, hemLengthMm);
 
     const double thickness = model.prefs.thicknessMm;
+    try {
+        double setback, leg;
+        computeFlangeSetbackAndLeg(spec,std::max(0.1,model.prefs.innerBendRadiusMm),thickness,setback,leg);
+    } catch (const std::invalid_argument& ex) {
+        return Result<int>::failure(ErrorCode::InvalidInput,ex.what());
+    }
     if (std::abs(model.basePlane.toLocal3(ei.midPt).z) > 1.5*thickness || !model.sketchedBends.empty()) {
         try {
             auto plan = planBends(model,ccwTab);
@@ -1803,6 +2235,10 @@ struct ImportTopology {
         }
         for (int f = 1; f <= body.faceCount(); ++f) {
             faces[f].info = body.inspectFace(f);
+            if (faces[f].info.kind == AnalyticSurfaceKind::Plane) {
+                const auto& face = body.faceAt(f);
+                faces[f].info.outwardNormal = sheetSkinNormal(face,BRepAdaptor_Surface(face,false).Plane());
+            }
             const auto outer = BRepTools::OuterWire(body.faceAt(f));
             for (BRepTools_WireExplorer it(outer); it.More(); it.Next()) {
                 const int e = edgeMap.FindIndex(it.Current());
@@ -1813,23 +2249,32 @@ struct ImportTopology {
         }
     }
 
-    // For a planar skin use the nearest facing parallel plane whose projected
-    // footprint contains a sample from this face. Rim faces have no such mate.
+    // A centroid can fall inside a cutout, or project onto a blind pocket's
+    // floor. Prefer an opposed plane backing more of the actual perimeter.
     double skinDistance(const BrepBody& body, int index) const {
         const auto& face = faces[index];
         const auto normal = face.info.outwardNormal;
         double nearest = std::numeric_limits<double>::infinity();
+        double best = 0;
         for (size_t j = 1; j < faces.size(); ++j) {
             const auto& other = faces[j].info;
-            if (other.kind != AnalyticSurfaceKind::Plane || normal.dot(other.outwardNormal) > -0.99999) continue;
+            if (other.kind != AnalyticSurfaceKind::Plane || (normal+other.outwardNormal).length() > geomTol) continue;
             const double d = (face.info.centroid-other.centroid).dot(normal);
-            if (d <= geomTol || d >= nearest) continue;
+            if (d <= geomTol) continue;
             auto overlaps = [&](Vec3 sample) {
                 BRepClass_FaceClassifier test(body.faceAt(static_cast<int>(j)),toGpPnt(sample-normal*d),1e-5);
                 return test.State() == TopAbs_IN || test.State() == TopAbs_ON;
             };
-            if (overlaps(face.info.centroid) || std::any_of(face.outerEdges.begin(),face.outerEdges.end(),
-                [&](int e){return overlaps((edges[e].midPt+face.info.centroid)/2);})) nearest = d;
+            double score = 0;
+            for (int e : face.outerEdges) {
+                if (overlaps(edges[e].midPt)) score += edges[e].lengthMm;
+                else if (overlaps((edges[e].midPt+face.info.centroid)/2)) score += 0.25*edges[e].lengthMm;
+            }
+            if (score == 0 && overlaps(face.info.centroid)) score = geomTol;
+            if (score > best || (score == best && score > 0 && d < nearest)) {
+                best = score;
+                nearest = d;
+            }
         }
         return nearest;
     }
@@ -1903,14 +2348,187 @@ int importedEdgeSlot(const ImportedPanel& p, const EdgeInspectionInfo& hinge) {
     return -1;
 }
 
+void storeOpening(SheetMetalPartModel& m, size_t panel, const CoordinateSystem& frame,
+                  const Opening& opening) {
+    if (std::abs(std::abs((opening.center-frame.origin).dot(frame.zAxis))-m.prefs.thicknessMm/2) > 1e-5 ||
+        opening.normal.cross(frame.zAxis).length() > geomTol)
+        throw std::invalid_argument("Opening is off the reconstructed panel skin");
+    const auto wire = BRepTools::OuterWire(opening.profile);
+    std::vector<CutVertex> vertices;
+    bool approximated = false;
+    bool circle = true;
+    Vec2 center, previous;
+    double radius = 0, sweep = 0;
+    int edgeCount = 0;
+    for (TopExp_Explorer it(wire,TopAbs_EDGE); it.More(); it.Next()) ++edgeCount;
+    for (BRepTools_WireExplorer it(wire); it.More(); it.Next()) {
+        --edgeCount;
+        const auto& edge = it.Current();
+        const bool rev = edge.Orientation() == TopAbs_REVERSED;
+        BRepAdaptor_Curve curve(edge);
+        auto at = [&](double u) { return frame.projectToUV(toVec3(curve.Value(u))); };
+        double start = curve.FirstParameter(), end = curve.LastParameter();
+        if (rev) std::swap(start,end);
+        if (!vertices.empty() && (previous-at(start)).length() > 1e-5)
+            throw std::invalid_argument("Discontinuous imported sheet opening");
+        previous = at(end);
+        if (curve.GetType() == GeomAbs_Circle) {
+            const auto c = curve.Circle();
+            Vec2 origin = frame.projectToUV(toVec3(c.Location()));
+            if (vertices.empty()) {
+                center = origin;
+                radius = c.Radius();
+            }
+            if ((origin-center).length() > geomTol || std::abs(c.Radius()-radius) > geomTol) circle = false;
+            const double sign = c.Axis().Direction().Dot(toGpDir(frame.zAxis)) > 0 ? 1 : -1;
+            const double angle = (end-start)*sign;
+            sweep += angle;
+            // Keep each bulge bounded, including a periodic full circle on a wall.
+            const int pieces = std::abs(angle) > kPi+1e-8 ? 2 : 1;
+            for (int i = 0; i < pieces; ++i)
+                vertices.push_back({at(start+(end-start)*i/pieces),std::tan(angle/(4*pieces))});
+        } else {
+            circle = false;
+            if (curve.GetType() != GeomAbs_Line) approximated = true;
+            const auto samples = sampledEdgeUV(curve,frame,rev,true);
+            for (size_t j = 1; j < samples.size(); ++j)
+                vertices.push_back({samples[j-1],0});
+        }
+    }
+    if (edgeCount != 0 || vertices.empty() || (previous-vertices.front().start).length() > 1e-5)
+        throw std::invalid_argument("Incomplete imported sheet opening");
+
+    if (!panel && circle && std::abs(std::abs(sweep)-2*kPi) < 1e-7) {
+        m.cutouts.push_back({center,true,2*radius,0});
+        return;
+    }
+    if (!panel && !approximated && vertices.size() == 4) {
+        Vec2 low = vertices.front().start, high = low;
+        bool rectangle = true;
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            const auto& [a,bulge] = vertices[i];
+            const Vec2 d = vertices[(i+1)%vertices.size()].start-a;
+            if (bulge != 0 || std::min(std::abs(d.x),std::abs(d.y)) > geomTol) rectangle = false;
+            low = {std::min(low.x,a.x),std::min(low.y,a.y)};
+            high = {std::max(high.x,a.x),std::max(high.y,a.y)};
+        }
+        if (rectangle) {
+            m.cutouts.push_back({(low+high)/2,false,high.x-low.x,high.y-low.y});
+            return;
+        }
+    }
+    m.cutouts.push_back({{static_cast<double>(panel),static_cast<double>(vertices.size())},
+                         approximated,wireTag,-1});
+    for (const auto& v : vertices) m.cutouts.push_back({v.start,false,0,v.bulge});
+}
+
+// An unmatched mouth can also be a stepped through-hole. Isolate the void
+// connected to this skin and verify that it stops within the measured gauge.
+double blindPocketVolume(const BrepBody& body, const Opening& mouth, double gauge) {
+    const Vec3 inward = -mouth.normal;
+    const auto probe = BRepPrimAPI_MakePrism(mouth.profile,toGpVec(inward*gauge),true).Shape();
+    const auto voids = combine<BRepAlgoAPI_Cut>(probe,body.shape(),true);
+    gp_Trsf toLocal;
+    toLocal.SetTransformation(gp_Ax3(toGpPnt(mouth.center),toGpDir(inward)));
+    constexpr double depthTol = 1e-5;
+    double volume = 0;
+    for (TopExp_Explorer it(voids,TopAbs_SOLID); it.More(); it.Next()) {
+        const auto& cavity = it.Current();
+        Bnd_Box bounds;
+        BRepBndLib::AddOptimal(BRepBuilderAPI_Transform(cavity,toLocal,false).Shape(),bounds,false,false);
+        if (bounds.IsVoid() || bounds.IsOpen())
+            throw std::invalid_argument("Invalid sheet pocket bounds");
+        // A second blind pocket on the far skin is measured from its own mouth.
+        if (bounds.CornerMin().Z() > depthTol) continue;
+        if (!(bounds.CornerMax().Z() < gauge-depthTol) || !BRepCheck_Analyzer(cavity).IsValid())
+            throw std::invalid_argument("Stepped or unverified sheet opening on face " +
+                                        std::to_string(mouth.face));
+        volume += solidVolume(cavity);
+    }
+    if (!(volume > 0 && volume < mouth.area*gauge))
+        throw std::invalid_argument("Could not verify blind pocket on face " + std::to_string(mouth.face));
+    return volume;
+}
+
+double importOpenings(SheetMetalPartModel& m, const BrepBody& body, const std::vector<ImportedPanel>& panels,
+                      double gauge) {
+    const auto openings = sheetOpenings(body,gauge);
+    if (openings.empty()) return 0;
+    auto plan = planBends(m,m.baseTabPolygonUV);
+    auto layout = layoutFlanges(m,m.baseTabPolygonUV,plan,false);
+    addBasePanels(m,plan,layout.panels);
+    std::vector<int> panelOfFace(body.faceCount()+1,-1);
+    for (const auto& p : panels) panelOfFace[p.face] = p.flange+1;
+    double omittedVolume = 0;
+    for (size_t i = 0; i < openings.size(); ++i) {
+        const auto& a = openings[i];
+        if (a.mate < 0) {
+            // The selected panel face can be opposite the machined skin.
+            if (panelOfFace[a.face] < 0 && std::none_of(layout.panels.begin(),layout.panels.end(),
+                [&](const PanelMap& panel) { return onPanel(panel,a.center,a.normal,m,m.baseTabPolygonUV,plan); }))
+                throw std::invalid_argument("Unpaired opening outside a recognized sheet panel");
+            omittedVolume += blindPocketVolume(body,a,gauge);
+            continue;
+        }
+        if (static_cast<size_t>(a.mate) < i) continue;
+        const auto& b = openings[a.mate];
+        const auto& mouth = panelOfFace[a.face] >= 0 ? a : b;
+        const int panel = panelOfFace[mouth.face];
+        if (panel < 0)
+            throw std::invalid_argument("Through-cut outside a recognized sheet panel");
+        CoordinateSystem frame = m.basePlane;
+        frame.origin = frame.toWorld({},m.prefs.thicknessMm/2);
+        if (panel > 0) frame = flangeCutFrame(layout.poses.at(panel-1));
+        storeOpening(m,static_cast<size_t>(panel),frame,mouth);
+    }
+    return omittedVolume;
+}
+
+void validateSheetConversion(const SheetMetalPartModel& m, const BrepBody& source, double omittedVolume) {
+    if (m.flanges.empty()) {
+        // A thick block can reproduce its own volume exactly as one extrusion.
+        // Test the transverse span as well, independently of edge subdivision.
+        const auto& tab = m.baseTabPolygonUV;
+        Vec2 longest;
+        for (size_t i = 0; i < tab.size(); ++i) {
+            const auto d = tab[(i+1)%tab.size()]-tab[i];
+            if (d.lengthSq() > longest.lengthSq()) longest = d;
+        }
+        const auto axis = longest.normalized();
+        for (const Vec2 dir : {axis,Vec2{-axis.y,axis.x}}) {
+            double lo = 0, hi = 0;
+            for (const auto& p : tab) {
+                const double s = (p-tab.front()).dot(dir);
+                lo = std::min(lo,s);
+                hi = std::max(hi,s);
+            }
+            if (m.prefs.thicknessMm > (hi-lo)/4+geomTol)
+                throw std::invalid_argument("Selected gauge exceeds a quarter of the plate span");
+        }
+    }
+    // Compare formed volume. The flat allowance depends on K and does not in
+    // general preserve volume. Allow for outer-curve sampling and bend relief.
+    auto rebuilt = SheetMetalOps::buildSheetMetalBody(m);
+    if (!rebuilt.ok()) throw std::invalid_argument("Sheet reconstruction failed: " + rebuilt.message);
+    const double before = solidVolume(source.shape());
+    const double after = solidVolume(rebuilt.value->shape());
+    // Laser stock retains the material removed in later blind machining.
+    const double expected = before + omittedVolume;
+    const double tolerance = m.flanges.empty() ? 0.005 : 0.03;
+    if (!std::isfinite(expected) || std::abs(expected-after) > before*tolerance)
+        throw std::invalid_argument("Reconstructed sheet volume disagrees with source (" +
+                                    std::to_string(after) + " vs " + std::to_string(expected) + " mm^3)");
+}
+
 } // namespace
 
 Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
     const BrepBody& body, int baseIndex, const std::vector<int>& rips, double overrideT, double kFactor) {
     if (body.isNull() || body.solidCount() != 1 || baseIndex < 1 || baseIndex > body.faceCount() ||
-        !std::isfinite(overrideT) || !std::isfinite(kFactor) || kFactor < 0 || kFactor > 1)
+        !std::isfinite(overrideT) || overrideT < 0 || !std::isfinite(kFactor) || kFactor < 0 || kFactor > 1)
         return Result<SheetMetalPartModel>::failure(ErrorCode::InvalidInput,"Invalid sheet conversion input");
     try {
+        if (!body.isValidSolid()) throw std::invalid_argument("Invalid source sheet solid");
         ImportTopology mesh(body,rips);
         const auto& base = mesh.faces[baseIndex].info;
         if (base.kind != AnalyticSurfaceKind::Plane) throw std::invalid_argument("Select a planar base face");
@@ -1919,57 +2537,19 @@ Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
         m.basePlane.zAxis = -base.outwardNormal;
         m.basePlane.yAxis = m.basePlane.zAxis.cross(m.basePlane.xAxis);
         const auto outer = BRepTools::OuterWire(body.faceAt(baseIndex));
-        m.baseTabPolygonUV = ensureCCWPolygon(discretizeWireToUV(outer,m.basePlane));
+        m.baseTabPolygonUV = ensureCCWPolygon(discretizeWireToUV(outer,m.basePlane,true));
         if (m.baseTabPolygonUV.size() < 3) throw std::invalid_argument("Base face has no usable outer profile");
 
-        double detected = mesh.skinDistance(body,baseIndex);
-        // A closed six-face block has no wall gauge. Distinguish a thin plate
-        // from a box by its selected face dimensions. Box stock uses the
-        // requested gauge, or the model preference when no gauge was supplied.
-        bool block = mesh.faces.size() == 7 && std::all_of(mesh.faces.begin()+1,mesh.faces.end(),
-            [](const ImportFace& face){return face.info.kind == AnalyticSurfaceKind::Plane && face.outerEdges.size()==4;});
-        if (block) {
-            double span = std::numeric_limits<double>::infinity();
-            for (int e : mesh.faces[baseIndex].outerEdges) span = std::min(span,mesh.edges[e].lengthMm);
-            bool cornerRip = std::any_of(rips.begin(),rips.end(),[&](int e) {
-                return std::abs(mesh.edges[e].midTangent.dot(base.outwardNormal)) > 0.99999;
-            });
-            block = cornerRip || detected > 0.25*span || (overrideT > 0 && overrideT < detected-1e-4);
-        }
-        if (overrideT > 0) m.prefs.thicknessMm = overrideT;
-        else if (!block && std::isfinite(detected)) m.prefs.thicknessMm = detected;
-        else if (!block) throw std::invalid_argument("Could not measure sheet thickness. Supply a wall gauge");
-        const double t = m.prefs.thicknessMm;
-        if (!(t > 1e-4)) throw std::invalid_argument("Sheet thickness is too small");
-        if (!block && std::isfinite(detected)) mesh.ripOppositeSkin(rips,detected);
+        const double detected = mesh.skinDistance(body,baseIndex);
+        if (!std::isfinite(detected) || detected <= 1e-4)
+            throw std::invalid_argument("Could not verify an opposite planar sheet skin");
+        const double t = overrideT > 0 ? overrideT : detected;
+        if (t <= 1e-4 || std::abs(t-detected) > std::max(1e-5,0.005*detected))
+            throw std::invalid_argument("Requested sheet gauge disagrees with the measured skin separation");
+        m.prefs.thicknessMm = t;
+        mesh.ripOppositeSkin(rips,detected);
         m.prefs.neutralKFactor = kFactor;
         m.prefs.innerBendRadiusMm = t;
-
-        // Reconstruct supported through-holes of the selected skin.
-        for (TopExp_Explorer it(body.faceAt(baseIndex),TopAbs_WIRE); it.More(); it.Next()) {
-            if (outer.IsSame(it.Current())) continue;
-            auto wire = TopoDS::Wire(it.Current());
-            BRepTools_WireExplorer edges(wire);
-            if (!edges.More()) continue;
-            BRepAdaptor_Curve curve(edges.Current());
-            edges.Next();
-            if (curve.GetType()==GeomAbs_Circle && !edges.More()) {
-                const auto circle = curve.Circle();
-                m.cutouts.push_back({m.basePlane.projectToUV(toVec3(circle.Location())),true,2*circle.Radius(),0});
-                continue;
-            }
-            const auto loop = ensureCCWPolygon(discretizeWireToUV(wire,m.basePlane));
-            if (loop.size() != 4) throw std::invalid_argument("Base cutout cannot be represented by a sheet cutout");
-            double x0=loop[0].x, x1=x0, y0=loop[0].y, y1=y0;
-            for (size_t j=0;j<4;++j) {
-                Vec2 edge = loop[(j+1)%4]-loop[j];
-                if (std::min(std::abs(edge.x),std::abs(edge.y)) > 1e-4)
-                    throw std::invalid_argument("Rectangular base cutout is rotated relative to the base frame");
-                x0=std::min(x0,loop[j].x); x1=std::max(x1,loop[j].x);
-                y0=std::min(y0,loop[j].y); y1=std::max(y1,loop[j].y);
-            }
-            m.cutouts.push_back({{(x0+x1)/2,(y0+y1)/2},false,x1-x0,y1-y0});
-        }
 
         std::vector<bool> visited(mesh.faces.size());
         visited[baseIndex] = true;
@@ -1983,9 +2563,7 @@ Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
             for (const auto& link : wallLinks(mesh,p.face)) {
                 if (visited[link.face]) continue;
                 const auto& wall = mesh.faces[link.face];
-                if (block && std::abs(wall.info.outwardNormal.dot(base.outwardNormal)) > 0.99999) continue;
-                if (!block && std::isfinite(detected) &&
-                    std::abs(mesh.skinDistance(body,link.face)-detected) > std::max(1e-4,detected*0.02)) continue;
+                if (std::abs(mesh.skinDistance(body,link.face)-detected) > std::max(1e-5,detected*0.005)) continue;
                 const auto& hinge = mesh.edges[link.hinge];
                 const auto& far = mesh.edges[link.tangent];
                 Vec3 along = hinge.midTangent, out;
@@ -2016,7 +2594,7 @@ Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
                     const auto& ei = mesh.edges[edge];
                     leg = std::max({leg,(ei.startPt-far.midPt).dot(wallDir),(ei.endPt-far.midPt).dot(wallDir)});
                 }
-                if (leg <= geomTol || (!link.cylinder && leg <= t+1e-4 && !block)) continue;
+                if (leg <= geomTol || (!link.cylinder && leg <= t+1e-4)) continue;
                 f.lengthMm = leg;
                 f.inset = f.bendAngleDeg > 0 ? FlangeInsetMode::MaterialInside : FlangeInsetMode::MaterialOutside;
                 if (link.cylinder) {
@@ -2057,7 +2635,10 @@ Result<SheetMetalPartModel> SheetMetalOps::convertSolidToSheetMetal(
                 if (!seam.ok()) return Result<SheetMetalPartModel>::failure(seam.code,seam.message);
             }
         }
-        return Result<SheetMetalPartModel>::success(std::move(m));
+        const double omittedVolume = importOpenings(m,body,queue,detected);
+        validateSheetConversion(m,body,omittedVolume);
+        return Result<SheetMetalPartModel>::success(std::move(m),
+            omittedVolume > 0 ? "Blind machining omitted from sheet cutouts" : "");
     } catch (const Standard_Failure& ex) {
         return Result<SheetMetalPartModel>::failure(ErrorCode::DegenerateGeometry,
             ex.GetMessageString() ? ex.GetMessageString() : "OCCT sheet conversion failed");

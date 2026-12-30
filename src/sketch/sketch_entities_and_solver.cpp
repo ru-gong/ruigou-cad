@@ -20,6 +20,8 @@
 #include <Eigen/LU>
 #include <Eigen/Core>
 #include <Eigen/QR>
+#include <Eigen/SparseCholesky>
+#include <Eigen/SparseQR>
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
@@ -35,6 +37,7 @@
 #include <GProp_GProps.hxx>
 #include <GeomAPI_Interpolate.hxx>
 #include <GeomAbs_CurveType.hxx>
+#include <Message.hxx>
 #include <NCollection_HArray1.hxx>
 #include <NCollection_HSequence.hxx>
 #include <Precision.hxx>
@@ -65,6 +68,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -84,6 +88,10 @@ constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 
+bool finiteUV(Vec2 p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y);
+}
+
 double wrapTwoPi(double angleRad) noexcept {
     double a = std::fmod(angleRad, kTwoPi);
     if (a < 0.0) {
@@ -101,18 +109,17 @@ double wrapSignedPi(double angleRad) noexcept {
 }
 
 double ccwSweepRad(double startAngle, double endAngle) noexcept {
-    double sweep = wrapTwoPi(endAngle - startAngle);
-    if (sweep < 1e-9) {
-        sweep = kTwoPi;
-    }
-    return sweep;
+    const double sweep = wrapTwoPi(endAngle - startAngle);
+    // Only coincident directions stand for a full turn. A tiny positive
+    // angle can still represent a measurable length on a large radius.
+    return sweep == 0.0 ? kTwoPi : sweep;
 }
 
 bool solveCircumcircle(const Vec2& p1, const Vec2& p2, const Vec2& p3, Vec2& centerOut, double& radiusOut) noexcept {
     const Vec2 a = p2 - p1;
     const Vec2 b = p3 - p1;
     const double d = 2.0 * a.cross(b);
-    if (std::abs(d) < 1e-11) {
+    if (!std::isfinite(d) || std::abs(d) <= 1e-12 * a.length() * b.length()) {
         return false;
     }
     const double aSq = a.lengthSq();
@@ -120,11 +127,11 @@ bool solveCircumcircle(const Vec2& p1, const Vec2& p2, const Vec2& p3, Vec2& cen
     const Vec2 rel{(b.y * aSq - a.y * bSq) / d, (a.x * bSq - b.x * aSq) / d};
     centerOut = p1 + rel;
     radiusOut = rel.length();
-    return radiusOut > 1e-9 && std::isfinite(radiusOut);
+    return radiusOut > 1e-9 && std::isfinite(radiusOut) && finiteUV(centerOut);
 }
 
 bool angleInCcwSweep(double angle, double startAngle, double sweepRad, double tol = 1e-6) noexcept {
-    if (sweepRad >= kTwoPi - 1e-7) {
+    if (sweepRad >= kTwoPi - tol) {
         return true;
     }
     const double delta = wrapTwoPi(angle - startAngle);
@@ -136,6 +143,8 @@ bool angleInCcwSweep(double angle, double startAngle, double sweepRad, double to
     }
     return false;
 }
+
+bool pointOnArcFilter(const Sketch&, const SketchCurveEntity&, const Vec2&, double tolRad = 1e-5);
 
 // Evaluates Catmull-Rom interpolation spline through points P[0..N-1], parameter u in [0, 1]
 Vec2 evalCatmullRomSpline(const std::vector<Vec2>& pts, double u, Vec2* tangentOut = nullptr) {
@@ -216,6 +225,7 @@ int Sketch::allocateEntityId() {
 }
 
 int Sketch::addPoint(const Vec2& uv, bool construction, bool fixed) {
+    if (!finiteUV(uv)) return 0;
     SketchPointEntity pt;
     pt.id = allocateEntityId();
     pt.pos = uv;
@@ -243,14 +253,17 @@ int Sketch::addLine(int p1Id, int p2Id, bool construction) {
 }
 
 int Sketch::addLineSegment(const Vec2& a, const Vec2& b, bool construction) {
+    // Either input can alias a point in points_ and become invalid on insertion.
+    const Vec2 end = b;
+    if (!finiteUV(a) || !finiteUV(end)) return 0;
     const int p1 = addPoint(a, construction, false);
-    const int p2 = addPoint(b, construction, false);
+    const int p2 = addPoint(end, construction, false);
     return addLine(p1, p2, construction);
 }
 
 int Sketch::addCircle(const Vec2& center, double radiusMm, bool construction) {
     const double r = std::abs(radiusMm);
-    if (r < 1e-7) {
+    if (!finiteUV(center) || !std::isfinite(r) || r < 1e-7) {
         return 0;
     }
     const int cId = addPoint(center, true, false);
@@ -277,13 +290,14 @@ int Sketch::addArcCenterEndpoints(const Vec2& center, const Vec2& startPt, const
     const double rStart = (startPt - center).length();
     const double rEnd = (endPt - center).length();
     const double r = 0.5 * (rStart + rEnd);
-    if (r < 1e-7) {
+    if (!std::isfinite(r) || r < 1e-7 || rStart < 1e-12 || rEnd < 1e-12) {
         return 0;
     }
     const double angStart = std::atan2(startPt.y - center.y, startPt.x - center.x);
     const double angEnd = std::atan2(endPt.y - center.y, endPt.x - center.x);
     const Vec2 exactStart = center + Vec2{r * std::cos(angStart), r * std::sin(angStart)};
     const Vec2 exactEnd = center + Vec2{r * std::cos(angEnd), r * std::sin(angEnd)};
+    if (!finiteUV(exactStart) || !finiteUV(exactEnd)) return 0;
 
     const int cId = addPoint(center, true, false);
     const int sId = addPoint(exactStart, construction, false);
@@ -323,7 +337,8 @@ int Sketch::addEllipse(const Vec2& center, double majorR, double minorR, double 
     double a = std::abs(majorR);
     double b = std::abs(minorR);
     double rot = angleRad;
-    if (a < 1e-7 || b < 1e-7) {
+    if (!finiteUV(center) || !std::isfinite(a) || !std::isfinite(b) || !std::isfinite(rot) ||
+        a < 1e-7 || b < 1e-7) {
         return 0;
     }
     if (b > a) {
@@ -344,22 +359,19 @@ int Sketch::addEllipse(const Vec2& center, double majorR, double minorR, double 
 }
 
 int Sketch::addSpline(const std::vector<Vec2>& throughPts, bool construction) {
-    if (throughPts.size() < 2) {
+    if (throughPts.size() < 2 || !std::all_of(throughPts.begin(), throughPts.end(), finiteUV)) {
         return 0;
     }
+    // Filter duplicates before mutating the sketch. An all-coincident spline
+    // must not leave an orphan point or consume an entity id.
+    if (std::none_of(throughPts.begin() + 1, throughPts.end(), [&](Vec2 p) {
+            return (p - throughPts.front()).length() >= 1e-7;
+        })) return 0;
     std::vector<int> ptIds;
     ptIds.reserve(throughPts.size());
     for (const Vec2& uv : throughPts) {
-        if (!ptIds.empty()) {
-            const SketchPointEntity* prev = findPoint(ptIds.back());
-            if (prev && (prev->pos - uv).length() < 1e-7) {
-                continue;
-            }
-        }
+        if (!ptIds.empty() && (points_.back().pos - uv).length() < 1e-7) continue;
         ptIds.push_back(addPoint(uv, construction, false));
-    }
-    if (ptIds.size() < 2) {
-        return 0;
     }
     SketchCurveEntity cv;
     cv.id = allocateEntityId();
@@ -373,7 +385,8 @@ int Sketch::addSpline(const std::vector<Vec2>& throughPts, bool construction) {
 }
 
 std::vector<int> Sketch::addRectangle2Point(const Vec2& cornerA, const Vec2& cornerB, bool addAutoConstraints) {
-    if (std::abs(cornerB.x - cornerA.x) < 1e-7 || std::abs(cornerB.y - cornerA.y) < 1e-7) {
+    if (!finiteUV(cornerA) || !finiteUV(cornerB) ||
+        std::abs(cornerB.x - cornerA.x) < 1e-7 || std::abs(cornerB.y - cornerA.y) < 1e-7) {
         return {};
     }
     const double xMin = std::min(cornerA.x, cornerB.x);
@@ -412,13 +425,14 @@ std::vector<int> Sketch::addRectangle2Point(const Vec2& cornerA, const Vec2& cor
 std::vector<int> Sketch::addRotatedRectangle3Point(const Vec2& cornerA, const Vec2& cornerB,
                                                    const Vec2& heightPoint, bool addAutoConstraints) {
     const Vec2 edge = cornerB - cornerA;
-    if (edge.length() < 1e-7) return {};
+    if (!std::isfinite(edge.length()) || edge.length() < 1e-7) return {};
     const Vec2 normal = Vec2{-edge.y, edge.x} / edge.length();
     const double height = (heightPoint - cornerA).dot(normal);
-    if (std::abs(height) < 1e-7) return {};
+    if (!std::isfinite(height) || std::abs(height) < 1e-7) return {};
     const Vec2 offset = normal * height;
-    const std::array<int, 4> points{addPoint(cornerA), addPoint(cornerB),
-                                    addPoint(cornerB + offset), addPoint(cornerA + offset)};
+    const Vec2 a = cornerA, b = cornerB;
+    if (!finiteUV(a + offset) || !finiteUV(b + offset)) return {};
+    const std::array<int, 4> points{addPoint(a), addPoint(b), addPoint(b + offset), addPoint(a + offset)};
     std::vector<int> sides;
     for (int i = 0; i < 4; ++i) sides.push_back(addLine(points[i], points[(i + 1) % 4]));
     if (addAutoConstraints) {
@@ -444,9 +458,10 @@ bool Sketch::toggleCurveConstruction(int curveId) {
 
 int Sketch::addCircle3Tangent(int curveIdA, int curveIdB, int curveIdC,
                               const Vec2& hintCenterUV, bool construction) {
-    if (curveIdA == curveIdB || curveIdA == curveIdC || curveIdB == curveIdC) return 0;
+    if (!finiteUV(hintCenterUV) || curveIdA == curveIdB || curveIdA == curveIdC || curveIdB == curveIdC) return 0;
     std::vector<GccEnt_QualifiedLin> lines;
     std::vector<GccEnt_QualifiedCirc> circles;
+    std::vector<const SketchCurveEntity*> arcs;
     std::optional<gp_Circ2d> best;
     try {
         for (int id : {curveIdA, curveIdB, curveIdC}) {
@@ -462,6 +477,7 @@ int Sketch::addCircle3Tangent(int curveIdA, int curveIdB, int curveIdC,
                 if (d.length() < 1e-7) return 0;
                 lines.push_back(GccEnt::Unqualified(gp_Lin2d(origin, gp_Dir2d(d.x, d.y))));
             } else if (curve->type == SketchCurveType::Circle || curve->type == SketchCurveType::Arc) {
+                if (curve->type == SketchCurveType::Arc) arcs.push_back(curve);
                 circles.push_back(GccEnt::Unqualified(gp_Circ2d(gp_Ax2d(origin, gp_Dir2d(1, 0)), curve->radius)));
             } else return 0;
         }
@@ -470,6 +486,18 @@ int Sketch::addCircle3Tangent(int curveIdA, int curveIdB, int curveIdC,
             if (!solutions.IsDone()) return;
             for (int i = 1; i <= solutions.NbSolutions(); ++i) {
                 const auto circle = solutions.ThisSolution(i);
+                // The analytic solver sees infinite supporting circles. A
+                // containing solution touches the far side of a finite arc.
+                const Vec2 center{circle.Location().X(), circle.Location().Y()};
+                if (!finiteUV(center) || !std::isfinite(circle.Radius())) continue;
+                if (std::any_of(arcs.begin(), arcs.end(), [&](const auto* arc) {
+                        const Vec2 c = findPoint(arc->p1)->pos;
+                        const Vec2 dir = center - c;
+                        if (dir.length() < 1e-9) return true;
+                        const bool contains = circle.Radius() > arc->radius && circle.Radius() > dir.length();
+                        const double r = contains ? -arc->radius : arc->radius;
+                        return !pointOnArcFilter(*this, *arc, c + dir.normalized() * r);
+                    })) continue;
                 if (circle.Radius() > 1e-7 &&
                     (!best || circle.Location().Distance(hint) < best->Location().Distance(hint))) best = circle;
             }
@@ -489,10 +517,11 @@ int Sketch::addCircle3Tangent(int curveIdA, int curveIdB, int curveIdC,
     return id;
 }
 
-std::vector<int> Sketch::addCenterRectangle(const Vec2& center, double width, double height, bool addAutoConstraints) {
+std::vector<int> Sketch::addCenterRectangle(const Vec2& centerUV, double width, double height, bool addAutoConstraints) {
+    const Vec2 center = centerUV;
     const double hw = 0.5 * std::abs(width);
     const double hh = 0.5 * std::abs(height);
-    if (hw < 1e-7 || hh < 1e-7) {
+    if (!finiteUV(center + Vec2{hw, hh}) || !finiteUV(center - Vec2{hw, hh}) || hw < 1e-7 || hh < 1e-7) {
         return {};
     }
 
@@ -534,16 +563,19 @@ std::vector<int> Sketch::addCenterRectangle(const Vec2& center, double width, do
     return {lBottom, lRight, lTop, lLeft};
 }
 
-std::vector<int> Sketch::addObroundSlot(const Vec2& centerA, const Vec2& centerB, double diameterMm) {
+std::vector<int> Sketch::addObroundSlot(const Vec2& a, const Vec2& b, double diameterMm) {
+    const Vec2 centerA = a, centerB = b;
     const double r = 0.5 * std::abs(diameterMm);
     const Vec2 axis = centerB - centerA;
     const double len = axis.length();
-    if (r < 1e-7 || len < 1e-7) {
+    if (!std::isfinite(r) || !std::isfinite(len) || r < 1e-7 || len < 1e-7) {
         return {};
     }
 
     const Vec2 dir = axis / len;
     const Vec2 perp{-dir.y, dir.x}; // +90 deg CCW
+    for (const auto& c : {centerA, centerB})
+        if (!finiteUV(c + perp * r) || !finiteUV(c - perp * r)) return {};
 
     const int cA = addPoint(centerA, true, false);
     const int cB = addPoint(centerB, true, false);
@@ -600,9 +632,11 @@ std::vector<int> Sketch::addObroundSlot(const Vec2& centerA, const Vec2& centerB
     return {arcA.id, lineBottom, arcB.id, lineTop};
 }
 
-std::vector<int> Sketch::addRegularPolygon(const Vec2& center, int sides, double circumRadiusMm, double startAngleRad) {
+std::vector<int> Sketch::addRegularPolygon(const Vec2& centerUV, int sides, double circumRadiusMm, double startAngleRad) {
+    const Vec2 center = centerUV;
     const double r = std::abs(circumRadiusMm);
-    if (sides < 3 || r < 1e-7) {
+    if (sides < 3 || !std::isfinite(startAngleRad) || !finiteUV(center + Vec2{r,r}) ||
+        !finiteUV(center - Vec2{r,r}) || r < 1e-7) {
         return {};
     }
 
@@ -827,18 +861,58 @@ void Sketch::clear() {
 
 namespace {
 
-enum class RowOrigin {
-    IntrinsicArc,
-    Constraint,
-    Dimension,
+// One block has fixed row count and touches only its incident scalar variables.
+// The pointers refer to stable sketch storage for the duration of solveSketch.
+struct ResidualBlock {
+    const SketchCurveEntity* arc = nullptr;
+    const SketchConstraint* constraint = nullptr;
+    const SketchDimension* dimension = nullptr;
+    std::vector<int> columns;
+    int offset = 0;
+    int rows = 0;
+    int spanChecks = 0;
+    // Perimeter is the one potentially sketch-wide dimension. Index its
+    // additive terms in the same order as columns, for local differentiation.
+    std::vector<std::vector<const SketchCurveEntity*>> perimeterTerms;
 };
 
-struct RowMeta {
-    RowOrigin origin = RowOrigin::IntrinsicArc;
-    int sourceId = 0;
+class DisjointSets {
+    std::vector<int> parent;
+    std::vector<int> size;
+public:
+    explicit DisjointSets(int count) : parent(count), size(count, 1) {
+        std::iota(parent.begin(), parent.end(), 0);
+    }
+    int root(int i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    }
+    void join(int a, int b) {
+        a = root(a);
+        b = root(b);
+        if (a == b) return;
+        if (size[a] < size[b]) std::swap(a, b);
+        parent[b] = a;
+        size[a] += size[b];
+    }
 };
 
 struct SolverState {
+    std::unordered_map<int, const SketchCurveEntity*> curves;
+    std::unordered_map<int, int> pointClass;
+    std::unordered_map<int, int> tangentBranch;
+
+    const SketchCurveEntity* findCurve(int id) const {
+        const auto it = curves.find(id);
+        return it == curves.end() ? nullptr : it->second;
+    }
+    bool coincident(int a, int b) const {
+        return a == b || pointClass.at(a) == pointClass.at(b);
+    }
+
     std::unordered_map<int, Vec2> pointPos;
     std::unordered_map<int, double> curveRadius;
     std::unordered_map<int, double> curveMinorRadius;
@@ -865,7 +939,7 @@ struct SolverState {
     static constexpr double kRotScaleMm = 10.0;
 };
 
-double computeCurveLengthInState(const Sketch& sketch, const SketchCurveEntity& cv, const SolverState& st) {
+double computeCurveLengthInState(const SketchCurveEntity& cv, const SolverState& st) {
     switch (cv.type) {
         case SketchCurveType::LineSegment: {
             const auto it1 = st.pointPos.find(cv.p1);
@@ -889,9 +963,20 @@ double computeCurveLengthInState(const Sketch& sketch, const SketchCurveEntity& 
         case SketchCurveType::Ellipse: {
             const double a = std::max(1e-7, st.curveRadius.at(cv.id));
             const double b = std::max(1e-7, st.curveMinorRadius.at(cv.id));
-            // Ramanujan's high-accuracy ellipse perimeter formula
-            const double term = std::max(0.0, (3.0 * a + b) * (a + 3.0 * b));
-            return kPi * (3.0 * (a + b) - std::sqrt(term));
+            // Complete elliptic integral E via the arithmetic-geometric
+            // mean. Normalize first to cover very eccentric ellipses.
+            const double major = std::max(a, b);
+            const double ratio = std::min(a, b) / major;
+            if (ratio < 1e-9) return 4.0 * major;
+            double x = 1, y = ratio, factor = 0.5 * (1 + ratio * ratio);
+            for (int i = 0; i < 16; ++i) {
+                const double halfDiff = 0.5 * (x - y);
+                if (halfDiff <= 1e-15 * x) break;
+                factor -= std::ldexp(halfDiff * halfDiff, i);
+                y = std::sqrt(x * y);
+                x -= halfDiff;
+            }
+            return kTwoPi * major * (factor / x);
         }
         case SketchCurveType::Spline: {
             if (cv.splinePoints.size() < 2) return 0.0;
@@ -913,13 +998,12 @@ double computeCurveLengthInState(const Sketch& sketch, const SketchCurveEntity& 
             return total;
         }
     }
-    (void)sketch;
     return 0.0;
 }
 
 double signedPointToSplineDistance(const Vec2& pt, const std::vector<Vec2>& splinePts) {
     if (splinePts.size() < 2) return 0.0;
-    const int samples = 48;
+    const int samples = std::max(48, 8 * static_cast<int>(splinePts.size()));
     double bestU = 0.0;
     double bestDistSq = std::numeric_limits<double>::max();
     for (int i = 0; i <= samples; ++i) {
@@ -943,109 +1027,121 @@ double signedPointToSplineDistance(const Vec2& pt, const std::vector<Vec2>& spli
     }
     Vec2 tang;
     const Vec2 closest = evalCatmullRomSpline(splinePts, bestU, &tang);
-    const Vec2 normal = Vec2{-tang.y, tang.x}.normalized();
-    return (pt - closest).dot(normal);
+    const Vec2 delta = pt - closest;
+    // A point on the extension beyond a clamped endpoint is off the spline.
+    if (bestU == 0.0 || bestU == 1.0 || tang.lengthSq() < 1e-14)
+        return delta.length();
+    return tang.cross(delta) / tang.length();
 }
 
-// Find connected component of non-construction curves sharing endpoints with seedCurveId
-std::vector<int> findConnectedNonConstructionChain(const Sketch& sketch, int seedCurveId) {
-    const SketchCurveEntity* seed = sketch.findCurve(seedCurveId);
-    if (!seed) return {};
-    if (seed->type == SketchCurveType::Circle || seed->type == SketchCurveType::Ellipse) {
-        return {seedCurveId};
-    }
-
-    auto curveEndpoints = [](const SketchCurveEntity& cv) -> std::vector<int> {
-        switch (cv.type) {
-            case SketchCurveType::LineSegment:
-                return {cv.p1, cv.p2};
-            case SketchCurveType::Arc:
-                return {cv.p2, cv.p3};
-            case SketchCurveType::Spline:
-                if (cv.splinePoints.size() >= 2) {
-                    return {cv.splinePoints.front(), cv.splinePoints.back()};
-                }
-                return {};
-            default:
-                return {};
-        }
+// Perimeter dimensions follow shared IDs and explicit point coincidences.
+// Do not infer a permanent connection merely from a transient XY coincidence.
+std::vector<int> findConnectedNonConstructionChain(const SolverState& st, int seed) {
+    if (!st.findCurve(seed)) return {};
+    std::unordered_map<int, std::vector<int>> incident;
+    auto endpoints = [&](const SketchCurveEntity& cv) -> std::pair<int, int> {
+        if (cv.type == SketchCurveType::LineSegment) return {cv.p1, cv.p2};
+        if (cv.type == SketchCurveType::Arc) return {cv.p2, cv.p3};
+        if (cv.type == SketchCurveType::Spline)
+            return {cv.splinePoints.front(), cv.splinePoints.back()};
+        return {0, 0};
     };
-
-    std::set<int> visitedCurves{seedCurveId};
-    std::vector<int> queue{seedCurveId};
+    for (const auto& [id, cv] : st.curves) {
+        if (cv->construction) continue;
+        const auto [a, b] = endpoints(*cv);
+        if (a) incident[st.pointClass.at(a)].push_back(id);
+        if (b) incident[st.pointClass.at(b)].push_back(id);
+    }
+    std::set<int> visited{seed};
+    std::vector<int> queue{seed};
     while (!queue.empty()) {
-        const int curId = queue.back();
+        const auto [a, b] = endpoints(*st.findCurve(queue.back()));
         queue.pop_back();
-        const SketchCurveEntity* curCv = sketch.findCurve(curId);
-        if (!curCv) continue;
-        const std::vector<int> curPts = curveEndpoints(*curCv);
-        for (const SketchCurveEntity& other : sketch.curves()) {
-            if (other.construction || visitedCurves.count(other.id)) continue;
-            const std::vector<int> otherPts = curveEndpoints(other);
-            bool shares = false;
-            for (int pa : curPts) {
-                for (int pb : otherPts) {
-                    if (pa > 0 && pa == pb) {
-                        shares = true;
-                        break;
-                    }
-                }
-                if (shares) break;
-            }
-            if (shares) {
-                visitedCurves.insert(other.id);
-                queue.push_back(other.id);
-            }
+        for (int p : {a, b}) {
+            if (!p) continue;
+            auto& adjacent = incident[st.pointClass.at(p)];
+            for (int id : adjacent) if (visited.insert(id).second) queue.push_back(id);
+            adjacent.clear();
         }
     }
-    return std::vector<int>(visitedCurves.begin(), visitedCurves.end());
+    return {visited.begin(), visited.end()};
 }
 
-bool arePointsCoincidentInSketch(const Sketch& sketch, int ptA, int ptB) {
-    if (ptA <= 0 || ptB <= 0) return false;
-    if (ptA == ptB) return true;
-    for (const SketchConstraint& c : sketch.constraints()) {
-        if (c.kind == SketchConstraintKind::Coincident && c.entityAIsPoint && c.entityBIsPoint) {
-            if ((c.entityA == ptA && c.entityB == ptB) || (c.entityA == ptB && c.entityB == ptA)) {
-                return true;
-            }
+// A conic's support along a unit normal. Circular arcs use the same
+// supporting circle, with the contact direction checked separately below.
+struct ConicSupport {
+    double a, b;
+    Vec2 axis;
+    ConicSupport(const SolverState& st, const SketchCurveEntity& cv)
+        : a(st.curveRadius.at(cv.id)), b(a), axis{1, 0} {
+        if (cv.type == SketchCurveType::Ellipse) {
+            b = st.curveMinorRadius.at(cv.id);
+            const double t = st.curveRotationRad.at(cv.id);
+            axis = {std::cos(t), std::sin(t)};
         }
     }
-    return false;
+    double height(Vec2 n) const {
+        return a == b ? a : std::hypot(a * axis.dot(n), b * axis.cross(n));
+    }
+};
+
+struct TangentContact {
+    double gap;
+    Vec2 normalA, normalB;
+};
+
+// External contact maximizes d.n - hA - hB. For internal contact flip
+// the support of the contained curve. At a zero maximum the two supports
+// have both the same location and the same tangent (stationary gap).
+TangentContact tangentContact(const SolverState& st, const SketchCurveEntity& a,
+                              const SketchCurveEntity& b, int branch) {
+    const Vec2 d = st.pointPos.at(b.p1) - st.pointPos.at(a.p1);
+    const ConicSupport sa(st, a), sb(st, b);
+    const double signA = branch == -1 ? -1.0 : 1.0; // A inside B
+    const double signB = branch == 1 ? -1.0 : 1.0;  // B inside A
+    auto gap = [&](Vec2 n) { return d.dot(n) - signA * sa.height(n) - signB * sb.height(n); };
+    Vec2 n = d.normalized();
+    if (sa.a != sa.b || sb.a != sb.b) {
+        // The center line need not be a common normal of rotated ellipses.
+        // Bracket local maxima around the full turn, then refine in angle.
+        constexpr int samples = 32;
+        constexpr double step = kTwoPi / samples;
+        auto unit = [](double t) { return Vec2{std::cos(t), std::sin(t)}; };
+        std::array<double, samples> g;
+        for (int i = 0; i < samples; ++i) g[i] = gap(unit(i * step));
+        double best = gap(n);
+        for (int i = 0; i < samples; ++i) {
+            if (g[i] < g[(i + samples - 1) % samples] || g[i] < g[(i + 1) % samples]) continue;
+            double lo = (i - 1) * step, hi = (i + 1) * step;
+            for (int k = 0; k < 52; ++k) {
+                const double l = (2 * lo + hi) / 3, r = (lo + 2 * hi) / 3;
+                if (gap(unit(l)) < gap(unit(r))) lo = l;
+                else hi = r;
+            }
+            const Vec2 candidate = unit((lo + hi) * 0.5);
+            const double value = gap(candidate);
+            if (value > best) { best = value; n = candidate; }
+        }
+    }
+    return {gap(n), n * signA, n * -signB};
 }
 
-void buildResiduals(
-    const Sketch& sketch,
-    const SolverState& st,
-    std::vector<double>& residualsOut,
-    std::vector<RowMeta>* metaOut) {
-    residualsOut.clear();
-    if (metaOut) {
-        metaOut->clear();
-    }
-
-    auto pushRow = [&](double val, RowOrigin origin, int sourceId) {
-        residualsOut.push_back(std::isfinite(val) ? val : 0.0);
-        if (metaOut) {
-            metaOut->push_back(RowMeta{origin, sourceId});
-        }
-    };
-
-    // 1. Intrinsic Arc radius consistency equations: ||p2 - p1|| = R and ||p3 - p1|| = R
-    for (const SketchCurveEntity& cv : sketch.curves()) {
-        if (cv.type == SketchCurveType::Arc) {
-            const Vec2 c = st.pointPos.at(cv.p1);
-            const Vec2 s = st.pointPos.at(cv.p2);
-            const Vec2 e = st.pointPos.at(cv.p3);
-            const double r = std::max(1e-7, st.curveRadius.at(cv.id));
-            pushRow((s - c).length() - r, RowOrigin::IntrinsicArc, cv.id);
-            pushRow((e - c).length() - r, RowOrigin::IntrinsicArc, cv.id);
-        }
+void evaluateBlock(const SolverState& st, const ResidualBlock& block,
+                   std::vector<double>& residuals, int* spanChecks = nullptr) {
+    residuals.clear();
+    auto pushRow = [&](double value) { residuals.push_back(value); };
+    if (block.arc) {
+        const auto& cv = *block.arc;
+        const Vec2 c = st.pointPos.at(cv.p1);
+        const double r = st.curveRadius.at(cv.id);
+        pushRow((st.pointPos.at(cv.p2) - c).length() - r);
+        pushRow((st.pointPos.at(cv.p3) - c).length() - r);
+        return;
     }
 
     auto resolvePoint = [&](int id, bool hintIsPoint) -> const Vec2* {
         if (id <= 0) return nullptr;
-        if (hintIsPoint || sketch.findCurve(id) == nullptr) {
+        if (hintIsPoint || st.findCurve(id) == nullptr) {
             auto it = st.pointPos.find(id);
             if (it != st.pointPos.end()) return &it->second;
         }
@@ -1054,10 +1150,26 @@ void buildResiduals(
 
     auto resolveCurve = [&](int id, bool hintIsPoint) -> const SketchCurveEntity* {
         if (id <= 0) return nullptr;
-        if (!hintIsPoint || sketch.findPoint(id) == nullptr) {
-            return sketch.findCurve(id);
+        if (!hintIsPoint || !st.pointPos.count(id)) {
+            return st.findCurve(id);
         }
         return nullptr;
+    };
+
+    // Keep radial and span errors independent. A contact on the missing
+    // part of a supporting circle cannot satisfy a finite-arc constraint.
+    auto checkArcSpan = [&](const SketchCurveEntity& cv, const Vec2& direction) {
+        if (cv.type != SketchCurveType::Arc) return;
+        const Vec2 center = st.pointPos.at(cv.p1);
+        const Vec2 s = st.pointPos.at(cv.p2) - center, e = st.pointPos.at(cv.p3) - center;
+        const double a = std::atan2(s.y, s.x);
+        const double sweep = ccwSweepRad(a, std::atan2(e.y, e.x));
+        const double angle = wrapTwoPi(std::atan2(direction.y, direction.x) - a);
+        const double miss = angle <= sweep ? 0.0 : std::min(angle - sweep, kTwoPi - angle);
+        // Lock the scale. Shrinking a trial radius cannot buy a smaller
+        // error while keeping the contact outside the allowed interval.
+        pushRow(std::max(1.0, st.initCurveRadius.at(cv.id)) * miss);
+        if (spanChecks) ++*spanChecks;
     };
 
     auto pointOnCurveResidual = [&](const Vec2& pt, const SketchCurveEntity& cv) -> double {
@@ -1066,8 +1178,8 @@ void buildResiduals(
                 const Vec2 p1 = st.pointPos.at(cv.p1);
                 const Vec2 p2 = st.pointPos.at(cv.p2);
                 const Vec2 d = p2 - p1;
-                const double len = std::max(1e-9, d.length());
-                return (pt - p1).cross(d) / len;
+                const double len = d.length();
+                return len > 1e-10 ? (pt - p1).cross(d) / len : (pt - p1).length();
             }
             case SketchCurveType::Circle:
             case SketchCurveType::Arc: {
@@ -1085,8 +1197,9 @@ void buildResiduals(
                 const double sn = std::sin(rot);
                 const double u = q.x * cs + q.y * sn;
                 const double v = -q.x * sn + q.y * cs;
-                const double rho = std::sqrt((u / a) * (u / a) + (v / b) * (v / b));
-                return (rho - 1.0) * std::sqrt(a * b);
+                const double rho = std::hypot(u / a, v / b);
+                // Convert the implicit error to millimetres along the radial ray.
+                return rho > 1e-14 ? (rho - 1.0) * (std::hypot(u, v) / rho) : -std::min(a, b);
             }
             case SketchCurveType::Spline: {
                 std::vector<Vec2> pts;
@@ -1100,135 +1213,107 @@ void buildResiduals(
         return 0.0;
     };
 
+    auto constrainPoint = [&](const Vec2& p, const SketchCurveEntity& cv) {
+        pushRow(pointOnCurveResidual(p, cv));
+        if (cv.type == SketchCurveType::Arc) checkArcSpan(cv, p - st.pointPos.at(cv.p1));
+    };
+
     // 2. All 19 Geometric Constraints
-    for (const SketchConstraint& c : sketch.constraints()) {
+    if (block.constraint) {
+        const auto& c = *block.constraint;
         const Vec2* ptA = resolvePoint(c.entityA, c.entityAIsPoint);
         const Vec2* ptB = resolvePoint(c.entityB, c.entityBIsPoint);
         const SketchCurveEntity* cvA = resolveCurve(c.entityA, c.entityAIsPoint);
         const SketchCurveEntity* cvB = resolveCurve(c.entityB, c.entityBIsPoint);
 
+        auto alignEllipse = [&](double angle) {
+            // A sin(angle) residual has a stationary point at a quarter
+            // turn and could be satisfied by collapsing the ellipse.
+            const double delta0 = st.initCurveRotationRad.at(cvA->id) - angle;
+            const double target = angle + std::round(delta0 / kPi) * kPi;
+            pushRow((st.curveRotationRad.at(cvA->id) - target) * SolverState::kRotScaleMm);
+        };
+
         switch (c.kind) {
             case SketchConstraintKind::Coincident: {
                 if (ptA && ptB) {
-                    pushRow(ptA->x - ptB->x, RowOrigin::Constraint, c.id);
-                    pushRow(ptA->y - ptB->y, RowOrigin::Constraint, c.id);
+                    pushRow(ptA->x - ptB->x);
+                    pushRow(ptA->y - ptB->y);
                 } else if (ptA && cvB) {
-                    pushRow(pointOnCurveResidual(*ptA, *cvB), RowOrigin::Constraint, c.id);
+                    constrainPoint(*ptA, *cvB);
                 } else if (cvA && ptB) {
-                    pushRow(pointOnCurveResidual(*ptB, *cvA), RowOrigin::Constraint, c.id);
+                    constrainPoint(*ptB, *cvA);
                 } else if (cvA && cvB &&
                            (cvA->type == SketchCurveType::Circle || cvA->type == SketchCurveType::Arc) &&
                            (cvB->type == SketchCurveType::Circle || cvB->type == SketchCurveType::Arc)) {
                     const Vec2 c1 = st.pointPos.at(cvA->p1);
                     const Vec2 c2 = st.pointPos.at(cvB->p1);
-                    pushRow(c1.x - c2.x, RowOrigin::Constraint, c.id);
-                    pushRow(c1.y - c2.y, RowOrigin::Constraint, c.id);
-                    pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id), RowOrigin::Constraint, c.id);
+                    pushRow(c1.x - c2.x);
+                    pushRow(c1.y - c2.y);
+                    pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id));
                 }
                 break;
             }
 
             case SketchConstraintKind::PointOnCurve: {
                 if (ptA && cvB) {
-                    pushRow(pointOnCurveResidual(*ptA, *cvB), RowOrigin::Constraint, c.id);
+                    constrainPoint(*ptA, *cvB);
                 } else if (cvA && ptB) {
-                    pushRow(pointOnCurveResidual(*ptB, *cvA), RowOrigin::Constraint, c.id);
+                    constrainPoint(*ptB, *cvA);
                 }
                 break;
             }
 
             case SketchConstraintKind::Tangent: {
                 if (!cvA || !cvB) break;
-                const SketchCurveEntity* lineCv = nullptr;
-                const SketchCurveEntity* otherCv = nullptr;
-                if (cvA->type == SketchCurveType::LineSegment && cvB->type != SketchCurveType::LineSegment) {
-                    lineCv = cvA;
-                    otherCv = cvB;
-                } else if (cvB->type == SketchCurveType::LineSegment && cvA->type != SketchCurveType::LineSegment) {
-                    lineCv = cvB;
-                    otherCv = cvA;
-                }
-
-                if (lineCv && (otherCv->type == SketchCurveType::Circle || otherCv->type == SketchCurveType::Arc)) {
-                    const Vec2 lp1 = st.pointPos.at(lineCv->p1);
-                    const Vec2 lp2 = st.pointPos.at(lineCv->p2);
-                    const Vec2 ld = lp2 - lp1;
-                    const double lLen = std::max(1e-9, ld.length());
-                    const Vec2 u = ld / lLen;
-                    const Vec2 n{-u.y, u.x};
-                    const Vec2 center = st.pointPos.at(otherCv->p1);
-                    const double r = std::max(1e-7, st.curveRadius.at(otherCv->id));
-
-                    int sharedArcPt = 0;
-                    if (otherCv->type == SketchCurveType::Arc) {
-                        if (arePointsCoincidentInSketch(sketch, lineCv->p1, otherCv->p2) ||
-                            arePointsCoincidentInSketch(sketch, lineCv->p2, otherCv->p2)) {
-                            sharedArcPt = otherCv->p2;
-                        } else if (arePointsCoincidentInSketch(sketch, lineCv->p1, otherCv->p3) ||
-                                   arePointsCoincidentInSketch(sketch, lineCv->p2, otherCv->p3)) {
-                            sharedArcPt = otherCv->p3;
+                if (cvA->type == SketchCurveType::LineSegment || cvB->type == SketchCurveType::LineSegment) {
+                    const auto& line = cvA->type == SketchCurveType::LineSegment ? *cvA : *cvB;
+                    const auto& curve = &line == cvA ? *cvB : *cvA;
+                    if (!st.curveRadius.count(curve.id)) break;
+                    const Vec2 p = st.pointPos.at(line.p1);
+                    const Vec2 v = st.pointPos.at(line.p2) - p;
+                    const Vec2 u = v.normalized(), n{-u.y, u.x};
+                    const Vec2 center = st.pointPos.at(curve.p1);
+                    int shared = 0;
+                    if (curve.type == SketchCurveType::Arc) {
+                        for (int id : {curve.p2, curve.p3}) {
+                            if (st.coincident(line.p1, id) || st.coincident(line.p2, id)) {
+                                shared = id;
+                                break;
+                            }
                         }
                     }
-
-                    if (sharedArcPt > 0) {
-                        // Exact orthogonality at shared line-arc junction (non-singular full-rank Jacobian!)
-                        const Vec2 pShared = st.pointPos.at(sharedArcPt);
-                        pushRow(u.dot(pShared - center), RowOrigin::Constraint, c.id);
+                    if (v.lengthSq() < 1e-20) {
+                        pushRow(std::numeric_limits<double>::infinity());
+                    } else if (shared) {
+                        // Orthogonality has full first-order sensitivity at a welded join.
+                        pushRow(u.dot(st.pointPos.at(shared) - center));
                     } else {
-                        const double signedDist = (center - lp1).dot(n);
-                        const double absDist = (std::abs(signedDist) > 1e-11) ? std::abs(signedDist) : signedDist;
-                        pushRow(absDist - r, RowOrigin::Constraint, c.id);
+                        const Vec2 start = st.initPointPos.at(line.p1);
+                        const double side = (st.initPointPos.at(line.p2) - start).cross(
+                            st.initPointPos.at(curve.p1) - start) < 0 ? -1.0 : 1.0;
+                        pushRow(side * (center - p).dot(n) - ConicSupport(st, curve).height(n));
+                        checkArcSpan(curve, n * -side);
                     }
-                } else if (lineCv && otherCv->type == SketchCurveType::Ellipse) {
-                    const Vec2 lp1 = st.pointPos.at(lineCv->p1);
-                    const Vec2 lp2 = st.pointPos.at(lineCv->p2);
-                    const Vec2 u = (lp2 - lp1).normalized();
-                    const Vec2 n{-u.y, u.x};
-                    const Vec2 center = st.pointPos.at(otherCv->p1);
-                    const double a = std::max(1e-7, st.curveRadius.at(otherCv->id));
-                    const double b = std::max(1e-7, st.curveMinorRadius.at(otherCv->id));
-                    const double rot = st.curveRotationRad.at(otherCv->id);
-                    const double cs = std::cos(rot);
-                    const double sn = std::sin(rot);
-                    const double nu = n.x * cs + n.y * sn;
-                    const double nv = -n.x * sn + n.y * cs;
-                    const double supportH = std::sqrt(a * a * nu * nu + b * b * nv * nv);
-                    const double dist = std::abs((center - lp1).dot(n));
-                    pushRow(dist - supportH, RowOrigin::Constraint, c.id);
-                } else if ((cvA->type == SketchCurveType::Circle || cvA->type == SketchCurveType::Arc) &&
-                           (cvB->type == SketchCurveType::Circle || cvB->type == SketchCurveType::Arc)) {
-                    const Vec2 c1 = st.pointPos.at(cvA->p1);
-                    const Vec2 c2 = st.pointPos.at(cvB->p1);
-                    const double r1 = std::max(1e-7, st.curveRadius.at(cvA->id));
-                    const double r2 = std::max(1e-7, st.curveRadius.at(cvB->id));
-
-                    int sharedPt = 0;
+                } else if (st.curveRadius.count(cvA->id) && st.curveRadius.count(cvB->id)) {
+                    int shared = 0;
                     if (cvA->type == SketchCurveType::Arc && cvB->type == SketchCurveType::Arc) {
                         for (int pa : {cvA->p2, cvA->p3}) {
-                            for (int pb : {cvB->p2, cvB->p3}) {
-                                if (arePointsCoincidentInSketch(sketch, pa, pb)) {
-                                    sharedPt = pa;
-                                    break;
-                                }
+                            if (st.coincident(pa, cvB->p2) || st.coincident(pa, cvB->p3)) {
+                                shared = pa;
+                                break;
                             }
-                            if (sharedPt > 0) break;
                         }
                     }
-                    if (sharedPt > 0) {
-                        const Vec2 pSh = st.pointPos.at(sharedPt);
-                        const Vec2 dc = c2 - c1;
-                        const double cLen = std::max(1.0, dc.length());
-                        pushRow((pSh - c1).cross(dc) / cLen, RowOrigin::Constraint, c.id);
+                    if (shared) {
+                        const Vec2 p = st.pointPos.at(shared);
+                        const Vec2 a = p - st.pointPos.at(cvA->p1), b = p - st.pointPos.at(cvB->p1);
+                        pushRow(a.cross(b) / std::max({1e-9, a.length(), b.length()}));
                     } else {
-                        const double dist = (c2 - c1).length();
-                        const double initDist = (st.initPointPos.at(cvB->p1) - st.initPointPos.at(cvA->p1)).length();
-                        const double rSum0 = st.initCurveRadius.at(cvA->id) + st.initCurveRadius.at(cvB->id);
-                        const double rDiff0 = std::abs(st.initCurveRadius.at(cvA->id) - st.initCurveRadius.at(cvB->id));
-                        if (std::abs(initDist - rDiff0) < std::abs(initDist - rSum0)) {
-                            pushRow(dist - std::abs(r1 - r2), RowOrigin::Constraint, c.id);
-                        } else {
-                            pushRow(dist - (r1 + r2), RowOrigin::Constraint, c.id);
-                        }
+                        const auto contact = tangentContact(st, *cvA, *cvB, st.tangentBranch.at(c.id));
+                        pushRow(contact.gap);
+                        checkArcSpan(*cvA, contact.normalA);
+                        checkArcSpan(*cvB, contact.normalB);
                     }
                 }
                 break;
@@ -1238,8 +1323,8 @@ void buildResiduals(
                 if (cvA && cvB && cvA->p1 > 0 && cvB->p1 > 0) {
                     const Vec2 c1 = st.pointPos.at(cvA->p1);
                     const Vec2 c2 = st.pointPos.at(cvB->p1);
-                    pushRow(c1.x - c2.x, RowOrigin::Constraint, c.id);
-                    pushRow(c1.y - c2.y, RowOrigin::Constraint, c.id);
+                    pushRow(c1.x - c2.x);
+                    pushRow(c1.y - c2.y);
                 }
                 break;
             }
@@ -1249,7 +1334,7 @@ void buildResiduals(
                     const Vec2 dA = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
                     const Vec2 dB = st.pointPos.at(cvB->p2) - st.pointPos.at(cvB->p1);
                     const double lenB = std::max(1e-9, dB.length());
-                    pushRow(dA.cross(dB) / lenB, RowOrigin::Constraint, c.id);
+                    pushRow(dA.cross(dB) / lenB);
                 }
                 break;
             }
@@ -1259,29 +1344,29 @@ void buildResiduals(
                     const Vec2 dA = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
                     const Vec2 dB = st.pointPos.at(cvB->p2) - st.pointPos.at(cvB->p1);
                     const double lenB = std::max(1e-9, dB.length());
-                    pushRow(dA.dot(dB) / lenB, RowOrigin::Constraint, c.id);
+                    pushRow(dA.dot(dB) / lenB);
                 }
                 break;
             }
 
             case SketchConstraintKind::Horizontal: {
                 if (cvA && cvA->type == SketchCurveType::LineSegment) {
-                    pushRow(st.pointPos.at(cvA->p2).y - st.pointPos.at(cvA->p1).y, RowOrigin::Constraint, c.id);
+                    pushRow(st.pointPos.at(cvA->p2).y - st.pointPos.at(cvA->p1).y);
                 } else if (ptA && ptB) {
-                    pushRow(ptB->y - ptA->y, RowOrigin::Constraint, c.id);
+                    pushRow(ptB->y - ptA->y);
                 } else if (cvA && cvA->type == SketchCurveType::Ellipse) {
-                    pushRow(st.curveRadius.at(cvA->id) * std::sin(st.curveRotationRad.at(cvA->id)), RowOrigin::Constraint, c.id);
+                    alignEllipse(0.0);
                 }
                 break;
             }
 
             case SketchConstraintKind::Vertical: {
                 if (cvA && cvA->type == SketchCurveType::LineSegment) {
-                    pushRow(st.pointPos.at(cvA->p2).x - st.pointPos.at(cvA->p1).x, RowOrigin::Constraint, c.id);
+                    pushRow(st.pointPos.at(cvA->p2).x - st.pointPos.at(cvA->p1).x);
                 } else if (ptA && ptB) {
-                    pushRow(ptB->x - ptA->x, RowOrigin::Constraint, c.id);
+                    pushRow(ptB->x - ptA->x);
                 } else if (cvA && cvA->type == SketchCurveType::Ellipse) {
-                    pushRow(st.curveRadius.at(cvA->id) * std::cos(st.curveRotationRad.at(cvA->id)), RowOrigin::Constraint, c.id);
+                    alignEllipse(0.5 * kPi);
                 }
                 break;
             }
@@ -1296,15 +1381,15 @@ void buildResiduals(
                     const Vec2 dB = b2 - b1;
                     const double lenA = std::max(1e-9, dA.length());
                     const Vec2 nA{-dA.y / lenA, dA.x / lenA};
-                    pushRow(dA.cross(dB) / lenA, RowOrigin::Constraint, c.id);
+                    pushRow(dA.cross(dB) / lenA);
                     const bool sharesEndpoint =
-                        arePointsCoincidentInSketch(sketch, cvA->p1, cvB->p1) ||
-                        arePointsCoincidentInSketch(sketch, cvA->p1, cvB->p2) ||
-                        arePointsCoincidentInSketch(sketch, cvA->p2, cvB->p1) ||
-                        arePointsCoincidentInSketch(sketch, cvA->p2, cvB->p2);
+                        st.coincident(cvA->p1, cvB->p1) ||
+                        st.coincident(cvA->p1, cvB->p2) ||
+                        st.coincident(cvA->p2, cvB->p1) ||
+                        st.coincident(cvA->p2, cvB->p2);
                     if (!sharesEndpoint) {
                         const Vec2 midB = (b1 + b2) * 0.5;
-                        pushRow((midB - a1).dot(nA), RowOrigin::Constraint, c.id);
+                        pushRow((midB - a1).dot(nA));
                     }
                 }
                 break;
@@ -1316,8 +1401,8 @@ void buildResiduals(
                 if (midPt && segCv) {
                     if (segCv->type == SketchCurveType::LineSegment) {
                         const Vec2 m = (st.pointPos.at(segCv->p1) + st.pointPos.at(segCv->p2)) * 0.5;
-                        pushRow(midPt->x - m.x, RowOrigin::Constraint, c.id);
-                        pushRow(midPt->y - m.y, RowOrigin::Constraint, c.id);
+                        pushRow(midPt->x - m.x);
+                        pushRow(midPt->y - m.y);
                     } else if (segCv->type == SketchCurveType::Arc) {
                         const Vec2 ctr = st.pointPos.at(segCv->p1);
                         const Vec2 s = st.pointPos.at(segCv->p2);
@@ -1327,8 +1412,8 @@ void buildResiduals(
                         const double aE = std::atan2(e.y - ctr.y, e.x - ctr.x);
                         const double aMid = aS + 0.5 * ccwSweepRad(aS, aE);
                         const Vec2 m = ctr + Vec2{r * std::cos(aMid), r * std::sin(aMid)};
-                        pushRow(midPt->x - m.x, RowOrigin::Constraint, c.id);
-                        pushRow(midPt->y - m.y, RowOrigin::Constraint, c.id);
+                        pushRow(midPt->x - m.x);
+                        pushRow(midPt->y - m.y);
                     }
                 }
                 break;
@@ -1336,31 +1421,36 @@ void buildResiduals(
 
             case SketchConstraintKind::EqualLength: {
                 if (cvA && cvB) {
-                    pushRow(computeCurveLengthInState(sketch, *cvA, st) - computeCurveLengthInState(sketch, *cvB, st),
-                            RowOrigin::Constraint, c.id);
+                    pushRow(computeCurveLengthInState(*cvA, st) - computeCurveLengthInState(*cvB, st));
                 }
                 break;
             }
 
             case SketchConstraintKind::EqualRadius: {
                 if (cvA && cvB && st.curveRadius.count(cvA->id) && st.curveRadius.count(cvB->id)) {
-                    pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id), RowOrigin::Constraint, c.id);
+                    pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id));
+                    if (cvA->type == SketchCurveType::Ellipse && cvB->type == SketchCurveType::Ellipse)
+                        pushRow(st.curveMinorRadius.at(cvA->id) - st.curveMinorRadius.at(cvB->id));
                 }
                 break;
             }
 
             case SketchConstraintKind::Symmetric: {
-                const SketchCurveEntity* axisCv = sketch.findCurve(c.entityC);
+                const SketchCurveEntity* axisCv = st.findCurve(c.entityC);
                 const Vec2* symCenterPt = (axisCv == nullptr) ? resolvePoint(c.entityC, true) : nullptr;
 
                 auto pushPointReflection = [&](const Vec2& p1, const Vec2& p2, const Vec2& m1, const Vec2& u, const Vec2& n) {
-                    pushRow(((p1 + p2) * 0.5 - m1).dot(n), RowOrigin::Constraint, c.id);
-                    pushRow((p2 - p1).dot(u), RowOrigin::Constraint, c.id);
+                    pushRow(((p1 + p2) * 0.5 - m1).dot(n));
+                    pushRow((p2 - p1).dot(u));
                 };
 
                 if (axisCv && axisCv->type == SketchCurveType::LineSegment) {
                     const Vec2 m1 = st.pointPos.at(axisCv->p1);
                     const Vec2 m2 = st.pointPos.at(axisCv->p2);
+                    if ((m2 - m1).lengthSq() < 1e-20) {
+                        pushRow(std::numeric_limits<double>::infinity());
+                        break;
+                    }
                     const Vec2 u = (m2 - m1).normalized();
                     const Vec2 n{-u.y, u.x};
 
@@ -1381,38 +1471,49 @@ void buildResiduals(
                             const double directCost = (refl0(a10) - b10).length() + (refl0(a20) - b20).length();
                             const double swappedCost = (refl0(a10) - b20).length() + (refl0(a20) - b10).length();
                             if (directCost <= swappedCost) {
-                                if (cvA->p1 != cvB->p1) pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p1), m1, u, n);
-                                if (cvA->p2 != cvB->p2) pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p2), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p1), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p2), m1, u, n);
                             } else {
-                                if (cvA->p1 != cvB->p2) pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p2), m1, u, n);
-                                if (cvA->p2 != cvB->p1) pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p1), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p2), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p1), m1, u, n);
                             }
+                        } else if (cvA->type == SketchCurveType::Ellipse && cvB->type == SketchCurveType::Ellipse) {
+                            pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p1), m1, u, n);
+                            pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id));
+                            pushRow(st.curveMinorRadius.at(cvA->id) - st.curveMinorRadius.at(cvB->id));
+                            // Ellipse axes are undirected, so headings are equivalent modulo pi.
+                            const double delta = st.curveRotationRad.at(cvA->id) + st.curveRotationRad.at(cvB->id)
+                                               - 2 * std::atan2(u.y, u.x);
+                            const Vec2 initial = st.initPointPos.at(axisCv->p2) - st.initPointPos.at(axisCv->p1);
+                            const double delta0 = st.initCurveRotationRad.at(cvA->id) + st.initCurveRotationRad.at(cvB->id)
+                                                - 2 * std::atan2(initial.y, initial.x);
+                            const double branch = std::round(delta0 / kPi) * kPi;
+                            pushRow(SolverState::kRotScaleMm * wrapSignedPi(delta - branch));
                         } else if ((cvA->type == SketchCurveType::Circle || cvA->type == SketchCurveType::Arc) &&
                                    (cvB->type == SketchCurveType::Circle || cvB->type == SketchCurveType::Arc)) {
                             pushPointReflection(st.pointPos.at(cvA->p1), st.pointPos.at(cvB->p1), m1, u, n);
-                            pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id), RowOrigin::Constraint, c.id);
+                            pushRow(st.curveRadius.at(cvA->id) - st.curveRadius.at(cvB->id));
                             if (cvA->type == SketchCurveType::Arc && cvB->type == SketchCurveType::Arc) {
                                 // Reflection reverses CCW/CW, so p2 reflects to p3 and p3 reflects to p2
-                                if (cvA->p2 != cvB->p3) pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p3), m1, u, n);
-                                if (cvA->p3 != cvB->p2) pushPointReflection(st.pointPos.at(cvA->p3), st.pointPos.at(cvB->p2), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p2), st.pointPos.at(cvB->p3), m1, u, n);
+                                pushPointReflection(st.pointPos.at(cvA->p3), st.pointPos.at(cvB->p2), m1, u, n);
                             }
                         }
                     }
                 } else if (symCenterPt && ptA && ptB) {
-                    pushRow(0.5 * (ptA->x + ptB->x) - symCenterPt->x, RowOrigin::Constraint, c.id);
-                    pushRow(0.5 * (ptA->y + ptB->y) - symCenterPt->y, RowOrigin::Constraint, c.id);
+                    pushRow(0.5 * (ptA->x + ptB->x) - symCenterPt->x);
+                    pushRow(0.5 * (ptA->y + ptB->y) - symCenterPt->y);
                 }
                 break;
             }
 
             case SketchConstraintKind::Fixed: {
                 auto fixPointId = [&](int pid) {
-                    const SketchPointEntity* pe = sketch.findPoint(pid);
-                    if (pe && !pe->fixed) {
+                    if (st.varPointX.count(pid)) {
                         const Vec2 cur = st.pointPos.at(pid);
                         const Vec2 init = st.initPointPos.at(pid);
-                        pushRow(cur.x - init.x, RowOrigin::Constraint, c.id);
-                        pushRow(cur.y - init.y, RowOrigin::Constraint, c.id);
+                        pushRow(cur.x - init.x);
+                        pushRow(cur.y - init.y);
                     }
                 };
                 if (ptA) {
@@ -1425,7 +1526,7 @@ void buildResiduals(
                             break;
                         case SketchCurveType::Circle:
                             fixPointId(cvA->p1);
-                            pushRow(st.curveRadius.at(cvA->id) - st.initCurveRadius.at(cvA->id), RowOrigin::Constraint, c.id);
+                            pushRow(st.curveRadius.at(cvA->id) - st.initCurveRadius.at(cvA->id));
                             break;
                         case SketchCurveType::Arc:
                             fixPointId(cvA->p1);
@@ -1434,10 +1535,9 @@ void buildResiduals(
                             break;
                         case SketchCurveType::Ellipse:
                             fixPointId(cvA->p1);
-                            pushRow(st.curveRadius.at(cvA->id) - st.initCurveRadius.at(cvA->id), RowOrigin::Constraint, c.id);
-                            pushRow(st.curveMinorRadius.at(cvA->id) - st.initCurveMinorRadius.at(cvA->id), RowOrigin::Constraint, c.id);
-                            pushRow((st.curveRotationRad.at(cvA->id) - st.initCurveRotationRad.at(cvA->id)) * SolverState::kRotScaleMm,
-                                    RowOrigin::Constraint, c.id);
+                            pushRow(st.curveRadius.at(cvA->id) - st.initCurveRadius.at(cvA->id));
+                            pushRow(st.curveMinorRadius.at(cvA->id) - st.initCurveMinorRadius.at(cvA->id));
+                            pushRow((st.curveRotationRad.at(cvA->id) - st.initCurveRotationRad.at(cvA->id)) * SolverState::kRotScaleMm);
                             break;
                         case SketchCurveType::Spline:
                             for (int pid : cvA->splinePoints) {
@@ -1457,7 +1557,7 @@ void buildResiduals(
                     const double dirSign = st.constraintAngleBranch.count(c.id) ? st.constraintAngleBranch.at(c.id) : 1.0;
                     const Vec2 uTarget{dirSign * std::cos(targetRad), dirSign * std::sin(targetRad)};
                     const double delta = std::atan2(uTarget.cross(d), uTarget.dot(d));
-                    pushRow(len * delta, RowOrigin::Constraint, c.id);
+                    pushRow(len * delta);
                 } else if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                     const Vec2 dA = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
                     const Vec2 dB = st.pointPos.at(cvB->p2) - st.pointPos.at(cvB->p1);
@@ -1465,16 +1565,16 @@ void buildResiduals(
                     const Vec2 vB = dB * dirSign;
                     const double curAngle = std::atan2(dA.cross(vB), dA.dot(vB));
                     const double scale = std::max(10.0, 0.5 * (dA.length() + dB.length()));
-                    pushRow(scale * wrapSignedPi(curAngle - targetRad), RowOrigin::Constraint, c.id);
+                    pushRow(scale * wrapSignedPi(curAngle - targetRad));
                 }
                 break;
             }
 
             case SketchConstraintKind::ConstantLength: {
                 if (ptA && ptB) {
-                    pushRow((*ptB - *ptA).length() - c.auxValue, RowOrigin::Constraint, c.id);
+                    pushRow((*ptB - *ptA).length() - c.auxValue);
                 } else if (cvA) {
-                    pushRow(computeCurveLengthInState(sketch, *cvA, st) - c.auxValue, RowOrigin::Constraint, c.id);
+                    pushRow(computeCurveLengthInState(*cvA, st) - c.auxValue);
                 }
                 break;
             }
@@ -1483,13 +1583,10 @@ void buildResiduals(
                 if (cvA && cvA->type == SketchCurveType::LineSegment) {
                     const Vec2 d = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
                     const double m = c.auxValue;
-                    const double invNorm = 1.0 / std::sqrt(1.0 + m * m);
-                    pushRow((-m * d.x + d.y) * invNorm, RowOrigin::Constraint, c.id);
+                    const double norm = std::hypot(1.0, m);
+                    pushRow(d.y / norm - (m / norm) * d.x);
                 } else if (cvA && cvA->type == SketchCurveType::Ellipse) {
-                    const double m = c.auxValue;
-                    const double targetRot = std::atan(m);
-                    pushRow(st.curveRadius.at(cvA->id) * std::sin(st.curveRotationRad.at(cvA->id) - targetRot),
-                            RowOrigin::Constraint, c.id);
+                    alignEllipse(std::atan(c.auxValue));
                 }
                 break;
             }
@@ -1500,15 +1597,14 @@ void buildResiduals(
                         const Vec2 pPrev = st.pointPos.at(cvA->splinePoints[i - 1]);
                         const Vec2 pCur = st.pointPos.at(cvA->splinePoints[i]);
                         const Vec2 pNext = st.pointPos.at(cvA->splinePoints[i + 1]);
-                        pushRow((pNext - pCur).length() - (pCur - pPrev).length(), RowOrigin::Constraint, c.id);
+                        pushRow((pNext - pCur).length() - (pCur - pPrev).length());
                     }
                 } else if (cvA && cvA->type == SketchCurveType::Ellipse && !cvB) {
                     const double ratio = (c.auxValue > 1e-9) ? c.auxValue : 1.0;
-                    pushRow(st.curveRadius.at(cvA->id) - ratio * st.curveMinorRadius.at(cvA->id), RowOrigin::Constraint, c.id);
+                    pushRow(st.curveRadius.at(cvA->id) - ratio * st.curveMinorRadius.at(cvA->id));
                 } else if (cvA && cvB) {
                     const double ratio = (c.auxValue > 1e-9) ? c.auxValue : 1.0;
-                    pushRow(computeCurveLengthInState(sketch, *cvA, st) - ratio * computeCurveLengthInState(sketch, *cvB, st),
-                            RowOrigin::Constraint, c.id);
+                    pushRow(computeCurveLengthInState(*cvA, st) - ratio * computeCurveLengthInState(*cvB, st));
                 }
                 break;
             }
@@ -1519,21 +1615,20 @@ void buildResiduals(
                         const Vec2 pPrev = st.pointPos.at(cvA->splinePoints[i - 1]);
                         const Vec2 pCur = st.pointPos.at(cvA->splinePoints[i]);
                         const Vec2 pNext = st.pointPos.at(cvA->splinePoints[i + 1]);
-                        pushRow((pNext - pCur).length() - c.auxValue * (pCur - pPrev).length(), RowOrigin::Constraint, c.id);
+                        pushRow((pNext - pCur).length() - c.auxValue * (pCur - pPrev).length());
                     }
                 } else if (cvA && cvA->type == SketchCurveType::Ellipse && c.auxValue > 1e-9) {
-                    pushRow(st.curveRadius.at(cvA->id) - c.auxValue * st.curveMinorRadius.at(cvA->id),
-                            RowOrigin::Constraint, c.id);
+                    pushRow(st.curveRadius.at(cvA->id) - c.auxValue * st.curveMinorRadius.at(cvA->id));
                 } else if (cvA && cvB && c.auxValue > 1e-9) {
-                    pushRow(computeCurveLengthInState(sketch, *cvA, st) - c.auxValue * computeCurveLengthInState(sketch, *cvB, st),
-                            RowOrigin::Constraint, c.id);
+                    pushRow(computeCurveLengthInState(*cvA, st) - c.auxValue * computeCurveLengthInState(*cvB, st));
                 }
                 break;
             }
         }
     }
 
-    // 3. All 8 Non-Reference Driving Dimensions
+    if (!block.dimension) return;
+    // 3. Non-reference driving dimensions
     auto entityAnchorPos = [&](int id, bool isPt) -> std::optional<Vec2> {
         if (const Vec2* p = resolvePoint(id, isPt)) {
             return *p;
@@ -1549,10 +1644,8 @@ void buildResiduals(
         return std::nullopt;
     };
 
-    for (const SketchDimension& d : sketch.dimensions()) {
-        if (d.referenceOnly) {
-            continue;
-        }
+    {
+        const auto& d = *block.dimension;
         const Vec2* ptA = resolvePoint(d.entityA, d.entityAIsPoint);
         const Vec2* ptB = resolvePoint(d.entityB, d.entityBIsPoint);
         const SketchCurveEntity* cvA = resolveCurve(d.entityA, d.entityAIsPoint);
@@ -1563,12 +1656,12 @@ void buildResiduals(
             case SketchDimensionKind::HorizontalDistance: {
                 if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
                     const double dx = st.pointPos.at(cvA->p2).x - st.pointPos.at(cvA->p1).x;
-                    pushRow(sgn * dx - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(sgn * dx - d.value);
                 } else {
                     const auto aPos = entityAnchorPos(d.entityA, d.entityAIsPoint);
                     const auto bPos = entityAnchorPos(d.entityB, d.entityBIsPoint);
                     if (aPos && bPos) {
-                        pushRow(sgn * (bPos->x - aPos->x) - d.value, RowOrigin::Dimension, d.id);
+                        pushRow(sgn * (bPos->x - aPos->x) - d.value);
                     }
                 }
                 break;
@@ -1577,12 +1670,12 @@ void buildResiduals(
             case SketchDimensionKind::VerticalDistance: {
                 if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
                     const double dy = st.pointPos.at(cvA->p2).y - st.pointPos.at(cvA->p1).y;
-                    pushRow(sgn * dy - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(sgn * dy - d.value);
                 } else {
                     const auto aPos = entityAnchorPos(d.entityA, d.entityAIsPoint);
                     const auto bPos = entityAnchorPos(d.entityB, d.entityBIsPoint);
                     if (aPos && bPos) {
-                        pushRow(sgn * (bPos->y - aPos->y) - d.value, RowOrigin::Dimension, d.id);
+                        pushRow(sgn * (bPos->y - aPos->y) - d.value);
                     }
                 }
                 break;
@@ -1590,16 +1683,16 @@ void buildResiduals(
 
             case SketchDimensionKind::LinearParallel: {
                 if (cvA && d.entityB == 0) {
-                    pushRow(computeCurveLengthInState(sketch, *cvA, st) - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(computeCurveLengthInState(*cvA, st) - d.value);
                 } else if (ptA && ptB) {
-                    pushRow((*ptB - *ptA).length() - d.value, RowOrigin::Dimension, d.id);
+                    pushRow((*ptB - *ptA).length() - d.value);
                 } else if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                     const Vec2 a1 = st.pointPos.at(cvA->p1);
                     const Vec2 a2 = st.pointPos.at(cvA->p2);
                     const Vec2 midB = (st.pointPos.at(cvB->p1) + st.pointPos.at(cvB->p2)) * 0.5;
                     const Vec2 uA = (a2 - a1).normalized();
                     const Vec2 nA{-uA.y, uA.x};
-                    pushRow(sgn * (midB - a1).dot(nA) - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(sgn * (midB - a1).dot(nA) - d.value);
                 } else {
                     const Vec2* p = ptA ? ptA : ptB;
                     const SketchCurveEntity* line = (cvB && cvB->type == SketchCurveType::LineSegment)
@@ -1610,7 +1703,7 @@ void buildResiduals(
                         const Vec2 l2 = st.pointPos.at(line->p2);
                         const Vec2 u = (l2 - l1).normalized();
                         const Vec2 n{-u.y, u.x};
-                        pushRow(sgn * (*p - l1).dot(n) - d.value, RowOrigin::Dimension, d.id);
+                        pushRow(sgn * (*p - l1).dot(n) - d.value);
                     }
                 }
                 break;
@@ -1626,7 +1719,7 @@ void buildResiduals(
                     const Vec2 l2 = st.pointPos.at(line->p2);
                     const Vec2 u = (l2 - l1).normalized();
                     const Vec2 n{-u.y, u.x};
-                    pushRow(sgn * (*p - l1).dot(n) - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(sgn * (*p - l1).dot(n) - d.value);
                 }
                 break;
             }
@@ -1640,33 +1733,33 @@ void buildResiduals(
                     const Vec2 vB = dB * br.first;
                     const double ang = br.second * std::atan2(dA.cross(vB), dA.dot(vB));
                     const double scale = std::max(10.0, 0.5 * (dA.length() + dB.length()));
-                    pushRow(scale * wrapSignedPi(ang - targetRad), RowOrigin::Dimension, d.id);
+                    pushRow(scale * wrapSignedPi(ang - targetRad));
                 } else if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::Arc) {
                     const Vec2 ctr = st.pointPos.at(cvA->p1);
                     const Vec2 s = st.pointPos.at(cvA->p2);
                     const Vec2 e = st.pointPos.at(cvA->p3);
                     const double sweep = ccwSweepRad(std::atan2(s.y - ctr.y, s.x - ctr.x), std::atan2(e.y - ctr.y, e.x - ctr.x));
                     const double scale = std::max(10.0, st.curveRadius.at(cvA->id));
-                    pushRow(scale * (sweep - targetRad), RowOrigin::Dimension, d.id);
+                    pushRow(scale * (sweep - targetRad));
                 } else if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
                     const Vec2 dir = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
                     const double ang = std::atan2(dir.y, dir.x);
                     const double scale = std::max(10.0, dir.length());
-                    pushRow(scale * wrapSignedPi(ang - targetRad), RowOrigin::Dimension, d.id);
+                    pushRow(scale * wrapSignedPi(ang - targetRad));
                 }
                 break;
             }
 
             case SketchDimensionKind::Radius: {
                 if (cvA && st.curveRadius.count(cvA->id)) {
-                    pushRow(st.curveRadius.at(cvA->id) - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(st.curveRadius.at(cvA->id) - d.value);
                 }
                 break;
             }
 
             case SketchDimensionKind::Diameter: {
                 if (cvA && st.curveRadius.count(cvA->id)) {
-                    pushRow(2.0 * st.curveRadius.at(cvA->id) - d.value, RowOrigin::Dimension, d.id);
+                    pushRow(2.0 * st.curveRadius.at(cvA->id) - d.value);
                 }
                 break;
             }
@@ -1676,22 +1769,431 @@ void buildResiduals(
                 const auto itChain = st.perimeterCurveIds.find(d.id);
                 if (itChain != st.perimeterCurveIds.end()) {
                     for (int cid : itChain->second) {
-                        if (const SketchCurveEntity* pcv = sketch.findCurve(cid)) {
-                            perim += computeCurveLengthInState(sketch, *pcv, st);
+                        if (const SketchCurveEntity* pcv = st.findCurve(cid)) {
+                            perim += computeCurveLengthInState(*pcv, st);
                         }
                     }
                 }
-                pushRow(perim - d.value, RowOrigin::Dimension, d.id);
+                pushRow(perim - d.value);
                 break;
             }
         }
     }
 }
 
-double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, const SolverState& st) {
+// Coordinates and radii live in the state maps. A perturbation writes one
+// scalar, without copying a sketch or unpacking the other components.
+struct SolverVariable {
+    double* value = nullptr;
+    double scale = 1.0;
+    bool radius = false;
+    void set(double x) const { *value = x / scale; }
+};
+
+struct SolverComponent {
+    std::vector<ResidualBlock> blocks;
+    std::vector<int> variables; // local -> global
+    int rows = 0;
+    std::vector<std::pair<int, int>> ellipseAxes;
+};
+
+std::vector<SolverComponent> buildComponents(const Sketch& sketch, const SolverState& st, int count) {
+    DisjointSets graph(count);
+    std::vector<ResidualBlock> blocks;
+    std::vector<double> values;
+    auto add = [&](ResidualBlock block) {
+        evaluateBlock(st, block, values, &block.spanChecks);
+        if (values.empty()) return;
+        block.rows = static_cast<int>(values.size());
+        auto& cols = block.columns;
+        auto include = [&](const auto& map, int id) {
+            auto it = map.find(id);
+            if (it != map.end()) cols.push_back(it->second);
+        };
+        const auto* c = block.constraint;
+        const auto* d = block.dimension;
+        const bool xOnly = (c && c->kind == SketchConstraintKind::Vertical) ||
+                           (d && d->kind == SketchDimensionKind::HorizontalDistance);
+        const bool yOnly = (c && c->kind == SketchConstraintKind::Horizontal) ||
+                           (d && d->kind == SketchDimensionKind::VerticalDistance);
+        auto point = [&](int id) {
+            if (!yOnly) include(st.varPointX, id);
+            if (!xOnly) include(st.varPointY, id);
+        };
+        auto entity = [&](int id) {
+            if (!id) return;
+            const auto* cv = st.findCurve(id);
+            if (!cv) { point(id); return; }
+            if ((c && c->kind == SketchConstraintKind::EqualRadius) ||
+                (d && (d->kind == SketchDimensionKind::Radius || d->kind == SketchDimensionKind::Diameter))) {
+                include(st.varRadius, id);
+                include(st.varMinorRadius, id);
+                return;
+            }
+            if ((c && c->kind == SketchConstraintKind::Concentric) ||
+                (d && (xOnly || yOnly) && cv->type != SketchCurveType::LineSegment)) {
+                point(cv->p1);
+                return;
+            }
+            if (c && cv->type == SketchCurveType::Ellipse && (xOnly || yOnly || c->kind == SketchConstraintKind::Slope)) {
+                include(st.varRotation, id);
+                return;
+            }
+            point(cv->p1);
+            point(cv->p2);
+            point(cv->p3);
+            for (int pid : cv->splinePoints) point(pid);
+            include(st.varRadius, id);
+            include(st.varMinorRadius, id);
+            include(st.varRotation, id);
+        };
+        std::unordered_map<int, std::vector<const SketchCurveEntity*>> terms;
+        if (block.arc) entity(block.arc->id);
+        if (c) {
+            entity(c->entityA);
+            entity(c->entityB);
+            if (c->kind == SketchConstraintKind::Symmetric) entity(c->entityC);
+        }
+        if (d) {
+            if (d->kind == SketchDimensionKind::Perimeter) {
+                for (int id : st.perimeterCurveIds.at(d->id)) {
+                    const auto* curve = st.findCurve(id);
+                    const size_t first = cols.size();
+                    entity(id);
+                    for (size_t k = first; k < cols.size(); ++k) {
+                        auto& list = terms[cols[k]];
+                        if (list.empty() || list.back() != curve) list.push_back(curve);
+                    }
+                }
+            } else {
+                entity(d->entityA);
+                entity(d->entityB);
+            }
+        }
+        std::sort(cols.begin(), cols.end());
+        cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+        for (int col : cols) {
+            graph.join(cols.front(), col);
+            if (!terms.empty()) block.perimeterTerms.push_back(std::move(terms.at(col)));
+        }
+        blocks.push_back(std::move(block));
+    };
+    for (const auto& cv : sketch.curves())
+        if (cv.type == SketchCurveType::Arc) add({&cv});
+    for (const auto& c : sketch.constraints()) add({nullptr, &c});
+    for (const auto& d : sketch.dimensions())
+        if (!d.referenceOnly) add({nullptr, nullptr, &d});
+
+    // Fixed-only equations still participate in conflict reporting. Unreferenced
+    // variables have no component and contribute one free DOF each.
+    std::vector<SolverComponent> components;
+    std::vector<int> byRoot(count, -1), local(count, -1);
+    for (auto& block : blocks) {
+        int index = -1;
+        if (!block.columns.empty()) {
+            int& slot = byRoot[graph.root(block.columns.front())];
+            if (slot < 0) slot = static_cast<int>(components.size());
+            index = slot;
+        }
+        if (index < 0 || index == static_cast<int>(components.size())) components.emplace_back();
+        auto& part = index < 0 ? components.back() : components[index];
+        for (int& col : block.columns) {
+            if (local[col] < 0) {
+                local[col] = static_cast<int>(part.variables.size());
+                part.variables.push_back(col);
+            }
+            col = local[col];
+        }
+        block.offset = part.rows;
+        part.rows += block.rows;
+        part.blocks.push_back(std::move(block));
+    }
+    for (const auto& curve : sketch.curves()) {
+        if (curve.type != SketchCurveType::Ellipse) continue;
+        const int a = st.varRadius.at(curve.id), b = st.varMinorRadius.at(curve.id);
+        if (local[a] >= 0 && local[b] >= 0)
+            components[byRoot[graph.root(a)]].ellipseAxes.emplace_back(local[a], local[b]);
+    }
+    return components;
+}
+
+using SparseJacobian = Eigen::SparseMatrix<double>;
+
+// Numerical rank uses the undamped Jacobian. For selection queries solve
+// R11 * x = -R12.col(j) one free direction at a time, without a dense kernel.
+int sparseRank(const SparseJacobian& jac, const std::vector<int>& variables, std::vector<bool>* free) {
+    double maxNorm = 0;
+    for (int j = 0; j < jac.cols(); ++j) maxNorm = std::max(maxNorm, jac.col(j).norm());
+    if (!std::isfinite(maxNorm)) return -1;
+    if (maxNorm <= 1e-9) return 0;
+    Eigen::SparseQR<SparseJacobian, Eigen::COLAMDOrdering<int>> qr;
+    qr.setPivotThreshold(maxNorm * 1e-6);
+    if (!free && jac.rows() < jac.cols()) {
+        // Every row of the transposed input needs a structural entry.
+        SparseJacobian transposed = jac.transpose();
+        for (int j = 0; j < jac.cols(); ++j)
+            if (jac.outerIndexPtr()[j] == jac.outerIndexPtr()[j + 1]) transposed.coeffRef(j, 0) = 0.0;
+        transposed.makeCompressed();
+        qr.compute(transposed);
+    } else qr.compute(jac);
+    if (qr.info() != Eigen::Success) return -1;
+    const int rank = static_cast<int>(qr.rank());
+    if (free && rank > 0) {
+        const auto& order = qr.colsPermutation().indices();
+        for (int i = 0; i < rank; ++i) (*free)[variables[order(i)]] = false;
+        for (int j = rank; j < jac.cols(); ++j) {
+            Eigen::VectorXd rhs = Eigen::VectorXd::Zero(rank);
+            for (SparseJacobian::InnerIterator it(qr.matrixR(), j); it; ++it)
+                if (it.row() < rank) rhs(it.row()) = -it.value();
+            qr.matrixR().topLeftCorner(rank, rank).triangularView<Eigen::Upper>().solveInPlace(rhs);
+            if (!rhs.allFinite()) return -1;
+            const double tol = 1e-7 * std::hypot(1.0, rhs.norm());
+            for (int i = 0; i < rank; ++i)
+                if (std::abs(rhs(i)) > tol) (*free)[variables[order(i)]] = true;
+        }
+    }
+    return rank;
+}
+
+// Constant one-row derivatives avoid subtracting close, translated
+// coordinates and skip both perturbations on common drafting constraints.
+std::optional<double> linearDerivative(const SolverState& st, const ResidualBlock& block, int global) {
+    auto coefficient = [global](const auto& map, int id) -> double {
+        auto it = map.find(id);
+        return it != map.end() && it->second == global ? 1.0 : 0.0;
+    };
+    if (const auto* d = block.dimension) {
+        if (d->kind == SketchDimensionKind::Radius || d->kind == SketchDimensionKind::Diameter)
+            return coefficient(st.varRadius, d->entityA) * (d->kind == SketchDimensionKind::Diameter ? 2 : 1);
+    }
+    const auto* c = block.constraint;
+    if (!c) return {};
+    if (c->kind == SketchConstraintKind::EqualRadius && block.rows == 1)
+        return coefficient(st.varRadius, c->entityA) - coefficient(st.varRadius, c->entityB);
+    if (c->kind != SketchConstraintKind::Horizontal && c->kind != SketchConstraintKind::Vertical) return {};
+    const auto* curve = st.findCurve(c->entityA);
+    if (curve && curve->type == SketchCurveType::Ellipse) return coefficient(st.varRotation, curve->id);
+    const auto& axis = c->kind == SketchConstraintKind::Horizontal ? st.varPointY : st.varPointX;
+    return coefficient(axis, curve ? curve->p2 : c->entityB) - coefficient(axis, curve ? curve->p1 : c->entityA);
+}
+
+struct SolverDiagnostics {
+    int rank = 0;
+    int equations = 0;
+    std::set<int> constraints, dimensions;
+};
+
+bool solveComponent(const SolverComponent& part, const SolverState& st,
+                    const std::vector<SolverVariable>& variables, const std::vector<double>& initial,
+                    SketchSolveReport& report, SolverDiagnostics& diagnostics, std::vector<bool>* free) {
+    const int n = static_cast<int>(part.variables.size());
+    const int m = part.rows;
+    const bool sparse = n > 48;
+    // For wide systems (notably a single driving perimeter), forming J'J
+    // would turn one long row into a dense n-by-n clique. Solve the equivalent
+    // damped system in residual space: dx = -D^-1 J' (I + J D^-1 J')^-1 r.
+    const bool dual = sparse && m < n && (m < n / 2 ||
+        std::any_of(part.blocks.begin(), part.blocks.end(), [](const auto& b) { return !b.perimeterTerms.empty(); }));
+    auto var = [&](int j) -> const SolverVariable& { return variables[part.variables[j]]; };
+    Eigen::VectorXd x(n), r(m);
+    for (int j = 0; j < n; ++j) x(j) = initial[part.variables[j]];
+    auto unpack = [&](const Eigen::VectorXd& v) {
+        for (int j = 0; j < n; ++j) var(j).set(v(j));
+    };
+    std::vector<double> plus, minus;
+    auto evaluate = [&](const Eigen::VectorXd& v, Eigen::VectorXd& result) {
+        if (!v.allFinite()) return false;
+        unpack(v);
+        for (const auto& block : part.blocks) {
+            evaluateBlock(st, block, plus);
+            if (static_cast<int>(plus.size()) != block.rows) return false;
+            std::copy(plus.begin(), plus.end(), result.data() + block.offset);
+        }
+        return result.allFinite() && std::isfinite(result.squaredNorm());
+    };
+    if (!evaluate(x, r)) return false;
+
+    Eigen::MatrixXd denseJ;
+    SparseJacobian sparseJ;
+    std::vector<Eigen::Triplet<double>> entries;
+    if (sparse) sparseJ.resize(m, n);
+    else denseJ.setZero(m, n);
+    auto jacobian = [&]() {
+        entries.clear();
+        for (const auto& block : part.blocks) {
+            for (size_t index = 0; index < block.columns.size(); ++index) {
+                const int j = block.columns[index];
+                if (auto value = linearDerivative(st, block, part.variables[j])) {
+                    if (sparse) entries.emplace_back(block.offset, j, *value);
+                    else denseJ(block.offset, j) = *value;
+                    continue;
+                }
+                const auto& v = var(j);
+                // Avoid perturbations of many millimetres far from the origin.
+                const double h = std::max(1e-6, 32 * std::numeric_limits<double>::epsilon() * std::abs(x(j)));
+                const double hi = x(j) + h, lo = v.radius ? std::max(x(j) * 0.5, x(j) - h) : x(j) - h;
+                auto sample = [&](double value, std::vector<double>& result) {
+                    v.set(value);
+                    if (block.perimeterTerms.empty()) {
+                        evaluateBlock(st, block, result);
+                    } else {
+                        double length = 0;
+                        for (const auto* cv : block.perimeterTerms[index])
+                            length += computeCurveLengthInState(*cv, st);
+                        result.assign(1, length);
+                    }
+                };
+                sample(hi, plus);
+                sample(lo, minus);
+                v.set(x(j));
+                if (static_cast<int>(plus.size()) != block.rows || minus.size() != plus.size()) return false;
+                for (int k = 0; k < block.rows; ++k) {
+                    const int row = block.offset + k;
+                    double derivative = (plus[k] - minus[k]) / (hi - lo);
+                    // At a distance cusp (e.g. coincident points with nonzero
+                    // target length), a symmetric difference can be exactly zero.
+                    if (block.perimeterTerms.empty() && derivative == 0 && std::abs(r(row)) > 1e-7 &&
+                        std::abs(plus[k] - r(row)) > 0.1 * h)
+                        derivative = (plus[k] - r(row)) / (hi - x(j));
+                    if (!std::isfinite(derivative)) return false;
+                    // A contact may slide into the allowed sweep from its
+                    // endpoint. An inactive inequality does not consume a DOF.
+                    if (k >= block.rows - block.spanChecks && r(row) <= 1e-7) derivative = 0;
+                    if (sparse) {
+                        // Preserve one structural entry on flat rows for SparseQR.
+                        if (derivative != 0.0 || j == block.columns.front())
+                            entries.emplace_back(row, j, derivative);
+                    } else denseJ(row, j) = derivative;
+                }
+            }
+        }
+        if (sparse) sparseJ.setFromTriplets(entries.begin(), entries.end());
+        return true;
+    };
+
+    double lambda = 1e-6;
+    bool currentJacobian = false;
+    for (int iter = 0; n && iter < 80 && r.lpNorm<Eigen::Infinity>() >= 1e-7; ++iter) {
+        if (!jacobian()) return false;
+        currentJacobian = true;
+        Eigen::VectorXd rhs;
+        Eigen::MatrixXd denseNormal;
+        SparseJacobian sparseNormal;
+        if (sparse) {
+            if (!dual) {
+                sparseNormal = sparseJ.transpose() * sparseJ;
+                if (!sparseNormal.coeffs().allFinite()) return false;
+            }
+            rhs = -(sparseJ.transpose() * r);
+        } else {
+            denseNormal = denseJ.transpose() * denseJ;
+            rhs = -(denseJ.transpose() * r);
+            if (!denseNormal.allFinite()) return false;
+        }
+        if (!rhs.allFinite()) return false;
+        if (rhs.lpNorm<Eigen::Infinity>() < 1e-13) break;
+        report.iterations = std::max(report.iterations, iter + 1);
+        Eigen::SimplicialLDLT<SparseJacobian> ldlt;
+        bool accepted = false;
+        for (int retry = 0; retry < 10; ++retry) {
+            Eigen::VectorXd step;
+            if (sparse) {
+                SparseJacobian lhs;
+                Eigen::VectorXd inverseD;
+                if (dual) {
+                    inverseD.resize(n);
+                    for (int j = 0; j < n; ++j)
+                        inverseD(j) = 1.0 / (lambda * std::max(1.0, sparseJ.col(j).squaredNorm()) + 1e-12);
+                    lhs = (sparseJ * inverseD.asDiagonal()) * sparseJ.transpose();
+                    for (int i = 0; i < m; ++i) lhs.coeffRef(i, i) += 1.0;
+                } else {
+                    lhs = sparseNormal;
+                    for (int j = 0; j < n; ++j)
+                        lhs.coeffRef(j, j) += lambda * std::max(1.0, sparseNormal.coeff(j, j)) + 1e-12;
+                }
+                lhs.makeCompressed();
+                if (!lhs.coeffs().allFinite()) return false;
+                if (retry == 0) ldlt.analyzePattern(lhs);
+                ldlt.factorize(lhs);
+                if (ldlt.info() != Eigen::Success) {
+                    lambda = std::min(1e9, lambda * 8);
+                    continue;
+                }
+                if (dual) {
+                    const Eigen::VectorXd y = ldlt.solve(r);
+                    step = -(inverseD.asDiagonal() * (sparseJ.transpose() * y));
+                } else step = ldlt.solve(rhs);
+            } else {
+                Eigen::MatrixXd lhs = denseNormal;
+                lhs.diagonal().array() += lambda * denseNormal.diagonal().array().max(1.0) + 1e-12;
+                if (!lhs.allFinite()) return false;
+                step = lhs.colPivHouseholderQr().solve(rhs);
+            }
+            const double length = step.norm();
+            if (!std::isfinite(length)) return false;
+            if (length > 250.0) step *= 250.0 / length;
+            Eigen::VectorXd trial = x + step, residual(m);
+            for (int j = 0; j < n; ++j)
+                if (var(j).radius) trial(j) = std::max(1e-7, trial(j));
+            // Project onto the admissible semi-axis order without swapping
+            // the meaning of a driving major-radius dimension or rotating it.
+            for (const auto& [a, b] : part.ellipseAxes) {
+                if (trial(b) > trial(a)) trial(a) = trial(b) = 0.5 * trial(a) + 0.5 * trial(b);
+            }
+            if (!evaluate(trial, residual)) return false;
+            if (residual.squaredNorm() < r.squaredNorm()) {
+                x.swap(trial);
+                r.swap(residual);
+                lambda = std::max(1e-11, lambda * 0.3);
+                currentJacobian = false;
+                accepted = true;
+                break;
+            }
+            lambda = std::min(1e9, lambda * 8.0);
+        }
+        if (!accepted) {
+            unpack(x);
+            break;
+        }
+    }
+
+    int rank = 0;
+    if (n) {
+        if (!currentJacobian && !jacobian()) return false;
+        if (sparse) {
+            rank = sparseRank(sparseJ, part.variables, free);
+            if (rank < 0) return false;
+        } else {
+            Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(denseJ);
+            qr.setThreshold(1e-6);
+            if (qr.maxPivot() > 1e-9) rank = static_cast<int>(qr.rank());
+            if (free && rank > 0) {
+                Eigen::FullPivLU<Eigen::MatrixXd> lu(denseJ);
+                lu.setThreshold(1e-6);
+                Eigen::MatrixXd kernel = lu.kernel();
+                if (lu.dimensionOfKernel()) kernel.colwise().normalize();
+                for (int j = 0; j < n; ++j)
+                    (*free)[part.variables[j]] = kernel.row(j).norm() > 1e-7;
+            }
+        }
+    }
+    diagnostics.rank += rank;
+    const double worst = r.lpNorm<Eigen::Infinity>();
+    report.maxResidual = std::max(report.maxResidual, worst);
+    for (const auto& block : part.blocks) {
+        diagnostics.equations += block.rows - block.spanChecks;
+        if (worst <= 1e-4 || r.segment(block.offset, block.rows).lpNorm<Eigen::Infinity>() <
+                             std::max(1e-4, worst * 0.1)) continue;
+        if (block.constraint) diagnostics.constraints.insert(block.constraint->id);
+        if (block.dimension) diagnostics.dimensions.insert(block.dimension->id);
+    }
+    return true;
+}
+
+double measureDimensionValue(const SketchDimension& d, const SolverState& st) {
     auto resolvePoint = [&](int id, bool hintIsPoint) -> const Vec2* {
         if (id <= 0) return nullptr;
-        if (hintIsPoint || sketch.findCurve(id) == nullptr) {
+        if (hintIsPoint || st.findCurve(id) == nullptr) {
             auto it = st.pointPos.find(id);
             if (it != st.pointPos.end()) return &it->second;
         }
@@ -1699,8 +2201,8 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
     };
     auto resolveCurve = [&](int id, bool hintIsPoint) -> const SketchCurveEntity* {
         if (id <= 0) return nullptr;
-        if (!hintIsPoint || sketch.findPoint(id) == nullptr) {
-            return sketch.findCurve(id);
+        if (!hintIsPoint || !st.pointPos.count(id)) {
+            return st.findCurve(id);
         }
         return nullptr;
     };
@@ -1709,21 +2211,28 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
     const SketchCurveEntity* cvA = resolveCurve(d.entityA, d.entityAIsPoint);
     const SketchCurveEntity* cvB = resolveCurve(d.entityB, d.entityBIsPoint);
 
+    auto anchor = [&](const Vec2* p, const SketchCurveEntity* cv) -> std::optional<Vec2> {
+        if (p) return *p;
+        if (!cv || !st.pointPos.count(cv->p1)) return std::nullopt;
+        if (cv->type == SketchCurveType::LineSegment)
+            return (st.pointPos.at(cv->p1) + st.pointPos.at(cv->p2)) * 0.5;
+        return st.pointPos.at(cv->p1);
+    };
     switch (d.kind) {
         case SketchDimensionKind::HorizontalDistance:
+        case SketchDimensionKind::VerticalDistance: {
+            Vec2 delta;
             if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
-                return std::abs(st.pointPos.at(cvA->p2).x - st.pointPos.at(cvA->p1).x);
+                delta = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
+            } else {
+                const auto a = anchor(ptA, cvA), b = anchor(ptB, cvB);
+                if (!a || !b) break;
+                delta = *b - *a;
             }
-            if (ptA && ptB) return std::abs(ptB->x - ptA->x);
-            break;
-        case SketchDimensionKind::VerticalDistance:
-            if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
-                return std::abs(st.pointPos.at(cvA->p2).y - st.pointPos.at(cvA->p1).y);
-            }
-            if (ptA && ptB) return std::abs(ptB->y - ptA->y);
-            break;
+            return std::abs(d.kind == SketchDimensionKind::HorizontalDistance ? delta.x : delta.y);
+        }
         case SketchDimensionKind::LinearParallel:
-            if (cvA && d.entityB == 0) return computeCurveLengthInState(sketch, *cvA, st);
+            if (cvA && d.entityB == 0) return computeCurveLengthInState(*cvA, st);
             if (ptA && ptB) return (*ptB - *ptA).length();
             if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                 const Vec2 a1 = st.pointPos.at(cvA->p1);
@@ -1732,7 +2241,7 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
                 const Vec2 midB = (st.pointPos.at(cvB->p1) + st.pointPos.at(cvB->p2)) * 0.5;
                 return std::abs((midB - a1).dot(nA));
             }
-            break;
+            [[fallthrough]];
         case SketchDimensionKind::PointToLinePerpendicular: {
             const Vec2* p = ptA ? ptA : ptB;
             const SketchCurveEntity* line = (cvB && cvB->type == SketchCurveType::LineSegment)
@@ -1747,6 +2256,15 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
             break;
         }
         case SketchDimensionKind::Angular:
+            if (cvA && !d.entityB && cvA->type == SketchCurveType::Arc) {
+                const Vec2 center = st.pointPos.at(cvA->p1);
+                const Vec2 a = st.pointPos.at(cvA->p2) - center, b = st.pointPos.at(cvA->p3) - center;
+                return ccwSweepRad(std::atan2(a.y, a.x), std::atan2(b.y, b.x)) * kRadToDeg;
+            }
+            if (cvA && !d.entityB && cvA->type == SketchCurveType::LineSegment) {
+                const Vec2 v = st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1);
+                return std::atan2(v.y, v.x) * kRadToDeg;
+            }
             if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                 const Vec2 dA = (st.pointPos.at(cvA->p2) - st.pointPos.at(cvA->p1)).normalized();
                 const Vec2 dB = (st.pointPos.at(cvB->p2) - st.pointPos.at(cvB->p1)).normalized();
@@ -1764,8 +2282,8 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
             auto it = st.perimeterCurveIds.find(d.id);
             if (it != st.perimeterCurveIds.end()) {
                 for (int cid : it->second) {
-                    if (const SketchCurveEntity* pcv = sketch.findCurve(cid)) {
-                        perim += computeCurveLengthInState(sketch, *pcv, st);
+                    if (const SketchCurveEntity* pcv = st.findCurve(cid)) {
+                        perim += computeCurveLengthInState(*pcv, st);
                     }
                 }
             }
@@ -1783,6 +2301,14 @@ double measureDimensionValue(const Sketch& sketch, const SketchDimension& d, con
 
 static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expressions, std::vector<int>* movable) {
     SketchSolveReport report;
+    auto invalidSolution = [&]() {
+        report.state = SketchDofState::OverConstrained;
+        report.converged = false;
+        report.maxResidual = std::numeric_limits<double>::infinity();
+        report.redundantOrConflictingCount = 1;
+        report.statusTextZh = "草图求解遇到无效几何、引用或数值，已保留原几何";
+        return report;
+    };
 
     for (SketchConstraint& c : sketch.constraintsMut()) {
         c.conflicting = false;
@@ -1813,7 +2339,7 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         }
     }
 
-    if (sketch.points().empty() && sketch.curves().empty()) {
+    if (sketch.points().empty() && sketch.curves().empty() && sketch.constraints().empty() && sketch.dimensions().empty()) {
         report.state = SketchDofState::FullyConstrained;
         report.remainingDof = 0;
         report.converged = true;
@@ -1821,11 +2347,16 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         return report;
     }
 
-    // 2. Assemble initial state & parameter vector x
+    // 2. Snapshot the geometry in SolverState. All trial values stay here until
+    // the residuals, Jacobian and final rank diagnosis have been validated.
     SolverState st;
     std::vector<double> xInit;
 
+    DisjointSets coincidences(static_cast<int>(sketch.points().size()));
     for (const SketchPointEntity& pt : sketch.points()) {
+        const int index = static_cast<int>(st.pointClass.size());
+        if (pt.id <= 0 || !st.pointClass.emplace(pt.id, index).second) return invalidSolution();
+        if (!std::isfinite(pt.pos.x) || !std::isfinite(pt.pos.y)) return invalidSolution();
         st.pointPos[pt.id] = pt.pos;
         st.initPointPos[pt.id] = pt.pos;
         if (!pt.fixed) {
@@ -1836,16 +2367,39 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         }
     }
 
+    for (const auto& c : sketch.constraints()) {
+        if (c.kind == SketchConstraintKind::Coincident &&
+            st.pointClass.count(c.entityA) && st.pointClass.count(c.entityB))
+            coincidences.join(st.pointClass.at(c.entityA), st.pointClass.at(c.entityB));
+    }
+    for (auto& [id, index] : st.pointClass) index = coincidences.root(index);
+
     for (const SketchCurveEntity& cv : sketch.curves()) {
+        if (cv.id <= 0 || st.pointPos.count(cv.id) || !st.curves.emplace(cv.id, &cv).second)
+            return invalidSolution();
+        if (cv.type == SketchCurveType::Spline) {
+            if (cv.splinePoints.size() < 2) return invalidSolution();
+            for (int id : cv.splinePoints) if (!st.pointPos.count(id)) return invalidSolution();
+        } else {
+            if (!st.pointPos.count(cv.p1)) return invalidSolution();
+            if ((cv.type == SketchCurveType::LineSegment || cv.type == SketchCurveType::Arc) &&
+                !st.pointPos.count(cv.p2)) return invalidSolution();
+            if (cv.type == SketchCurveType::Arc && !st.pointPos.count(cv.p3)) return invalidSolution();
+        }
+        if (!std::isfinite(cv.radius) || !std::isfinite(cv.minorRadius) || !std::isfinite(cv.rotationRad)) {
+            return invalidSolution();
+        }
         if (cv.type == SketchCurveType::Circle || cv.type == SketchCurveType::Arc || cv.type == SketchCurveType::Ellipse) {
-            const double r0 = std::max(1e-6, cv.radius);
+            if (cv.radius <= 0.0) return invalidSolution();
+            const double r0 = cv.radius;
             st.curveRadius[cv.id] = r0;
             st.initCurveRadius[cv.id] = r0;
             st.varRadius[cv.id] = static_cast<int>(xInit.size());
             xInit.push_back(r0);
         }
         if (cv.type == SketchCurveType::Ellipse) {
-            const double b0 = std::max(1e-6, cv.minorRadius);
+            if (cv.minorRadius <= 0.0) return invalidSolution();
+            const double b0 = cv.minorRadius;
             st.curveMinorRadius[cv.id] = b0;
             st.initCurveMinorRadius[cv.id] = b0;
             st.curveRotationRad[cv.id] = cv.rotationRad;
@@ -1858,14 +2412,16 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         }
     }
 
+    auto missing = [&](int id) { return !st.pointPos.count(id) && !st.curves.count(id); };
+
     // Lock initial orientation signs & branches for smooth differentiable residuals
     auto anchorInit = [&](int id, bool isPt) -> std::optional<Vec2> {
         if (id <= 0) return std::nullopt;
-        if (isPt || sketch.findCurve(id) == nullptr) {
+        if (isPt || st.findCurve(id) == nullptr) {
             auto it = st.initPointPos.find(id);
             if (it != st.initPointPos.end()) return it->second;
         }
-        if (const SketchCurveEntity* cv = sketch.findCurve(id)) {
+        if (const SketchCurveEntity* cv = st.findCurve(id)) {
             if (cv->type == SketchCurveType::LineSegment) {
                 return (st.initPointPos.at(cv->p1) + st.initPointPos.at(cv->p2)) * 0.5;
             }
@@ -1877,10 +2433,30 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
     };
 
     for (const SketchConstraint& c : sketch.constraints()) {
+        if (!std::isfinite(c.auxValue) || missing(c.entityA) || (c.entityB && missing(c.entityB)) ||
+            (c.kind == SketchConstraintKind::Symmetric && missing(c.entityC))) return invalidSolution();
+        if (c.kind == SketchConstraintKind::Tangent &&
+            st.curveRadius.count(c.entityA) && st.curveRadius.count(c.entityB)) {
+            const auto& a = *st.findCurve(c.entityA);
+            const auto& b = *st.findCurve(c.entityB);
+            int branch = 0;
+            double best = std::abs(tangentContact(st, a, b, 0).gap);
+            // Equal concentric circles have infinitely many common points,
+            // never an isolated internal tangency.
+            const bool coincidentCircles = a.type != SketchCurveType::Ellipse &&
+                b.type != SketchCurveType::Ellipse && std::abs(a.radius - b.radius) < 1e-9 &&
+                (st.pointPos.at(a.p1) - st.pointPos.at(b.p1)).length() < 1e-9;
+            for (int candidate : {-1, 1}) {
+                if (coincidentCircles) break;
+                const double error = std::abs(tangentContact(st, a, b, candidate).gap);
+                if (error < best) { best = error; branch = candidate; }
+            }
+            st.tangentBranch[c.id] = branch;
+        }
         if (c.kind == SketchConstraintKind::ConstantAngle) {
             const double targetRad = c.auxValue * kDegToRad;
-            const SketchCurveEntity* cvA = sketch.findCurve(c.entityA);
-            const SketchCurveEntity* cvB = sketch.findCurve(c.entityB);
+            const SketchCurveEntity* cvA = st.findCurve(c.entityA);
+            const SketchCurveEntity* cvB = st.findCurve(c.entityB);
             if (cvA && cvA->type == SketchCurveType::LineSegment && !cvB) {
                 const Vec2 d = st.initPointPos.at(cvA->p2) - st.initPointPos.at(cvA->p1);
                 const Vec2 uPos{std::cos(targetRad), std::sin(targetRad)};
@@ -1896,6 +2472,9 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
     }
 
     for (const SketchDimension& d : sketch.dimensions()) {
+        if (!d.referenceOnly && (!std::isfinite(d.value) || (d.entityB && missing(d.entityB)) ||
+            (missing(d.entityA) && !(d.entityA == 0 && d.kind == SketchDimensionKind::Perimeter))))
+            return invalidSolution();
         if (d.kind == SketchDimensionKind::Perimeter) {
             if (d.entityA == 0) {
                 std::vector<int> allProfileIds;
@@ -1904,12 +2483,12 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 }
                 st.perimeterCurveIds[d.id] = std::move(allProfileIds);
             } else {
-                st.perimeterCurveIds[d.id] = findConnectedNonConstructionChain(sketch, d.entityA);
+                st.perimeterCurveIds[d.id] = findConnectedNonConstructionChain(st, d.entityA);
             }
         }
 
         if (d.kind == SketchDimensionKind::HorizontalDistance) {
-            const SketchCurveEntity* cvA = (!d.entityAIsPoint) ? sketch.findCurve(d.entityA) : nullptr;
+            const SketchCurveEntity* cvA = st.findCurve(d.entityA);
             if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
                 const double dx = st.initPointPos.at(cvA->p2).x - st.initPointPos.at(cvA->p1).x;
                 st.dimSign[d.id] = (dx >= 0.0 || d.value < 0.0) ? 1.0 : -1.0;
@@ -1921,7 +2500,7 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 }
             }
         } else if (d.kind == SketchDimensionKind::VerticalDistance) {
-            const SketchCurveEntity* cvA = (!d.entityAIsPoint) ? sketch.findCurve(d.entityA) : nullptr;
+            const SketchCurveEntity* cvA = st.findCurve(d.entityA);
             if (cvA && d.entityB == 0 && cvA->type == SketchCurveType::LineSegment) {
                 const double dy = st.initPointPos.at(cvA->p2).y - st.initPointPos.at(cvA->p1).y;
                 st.dimSign[d.id] = (dy >= 0.0 || d.value < 0.0) ? 1.0 : -1.0;
@@ -1933,8 +2512,8 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 }
             }
         } else if (d.kind == SketchDimensionKind::LinearParallel || d.kind == SketchDimensionKind::PointToLinePerpendicular) {
-            const SketchCurveEntity* cvA = (!d.entityAIsPoint) ? sketch.findCurve(d.entityA) : nullptr;
-            const SketchCurveEntity* cvB = (!d.entityBIsPoint) ? sketch.findCurve(d.entityB) : nullptr;
+            const SketchCurveEntity* cvA = st.findCurve(d.entityA);
+            const SketchCurveEntity* cvB = st.findCurve(d.entityB);
             if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                 const Vec2 a1 = st.initPointPos.at(cvA->p1);
                 const Vec2 uA = (st.initPointPos.at(cvA->p2) - a1).normalized();
@@ -1942,7 +2521,7 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 const Vec2 midB = (st.initPointPos.at(cvB->p1) + st.initPointPos.at(cvB->p2)) * 0.5;
                 st.dimSign[d.id] = ((midB - a1).dot(nA) >= 0.0 || d.value == 0.0) ? 1.0 : -1.0;
             } else {
-                const auto pPt = d.entityAIsPoint ? anchorInit(d.entityA, true) : anchorInit(d.entityB, true);
+                const auto pPt = anchorInit(cvA ? d.entityB : d.entityA, true);
                 const SketchCurveEntity* line = (cvB && cvB->type == SketchCurveType::LineSegment)
                                                     ? cvB
                                                     : ((cvA && cvA->type == SketchCurveType::LineSegment) ? cvA : nullptr);
@@ -1954,8 +2533,8 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 }
             }
         } else if (d.kind == SketchDimensionKind::Angular) {
-            const SketchCurveEntity* cvA = (!d.entityAIsPoint) ? sketch.findCurve(d.entityA) : nullptr;
-            const SketchCurveEntity* cvB = (!d.entityBIsPoint) ? sketch.findCurve(d.entityB) : nullptr;
+            const SketchCurveEntity* cvA = st.findCurve(d.entityA);
+            const SketchCurveEntity* cvB = st.findCurve(d.entityB);
             if (cvA && cvB && cvA->type == SketchCurveType::LineSegment && cvB->type == SketchCurveType::LineSegment) {
                 const Vec2 dA = st.initPointPos.at(cvA->p2) - st.initPointPos.at(cvA->p1);
                 const Vec2 dB = st.initPointPos.at(cvB->p2) - st.initPointPos.at(cvB->p1);
@@ -1978,67 +2557,29 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         }
     }
 
-    auto unpackX = [&](const Eigen::VectorXd& xVec) {
-        for (const auto& [pid, idxX] : st.varPointX) {
-            const int idxY = st.varPointY.at(pid);
-            st.pointPos[pid] = Vec2{xVec(idxX), xVec(idxY)};
-        }
-        for (const auto& [cid, idxR] : st.varRadius) {
-            st.curveRadius[cid] = std::max(1e-6, std::abs(xVec(idxR)));
-        }
-        for (const auto& [cid, idxB] : st.varMinorRadius) {
-            st.curveMinorRadius[cid] = std::max(1e-6, std::abs(xVec(idxB)));
-        }
-        for (const auto& [cid, idxRot] : st.varRotation) {
-            st.curveRotationRad[cid] = xVec(idxRot) / SolverState::kRotScaleMm;
-        }
-    };
-
     const int numVars = static_cast<int>(xInit.size());
-    Eigen::VectorXd x(numVars);
-    for (int j = 0; j < numVars; ++j) {
-        x(j) = xInit[j];
+    std::vector<SolverVariable> variables(numVars);
+    for (const auto& [id, j] : st.varPointX) {
+        variables[j].value = &st.pointPos.at(id).x;
+        variables[st.varPointY.at(id)].value = &st.pointPos.at(id).y;
     }
+    for (const auto& [id, j] : st.varRadius) variables[j] = {&st.curveRadius.at(id), 1, true};
+    for (const auto& [id, j] : st.varMinorRadius) variables[j] = {&st.curveMinorRadius.at(id), 1, true};
+    for (const auto& [id, j] : st.varRotation) variables[j] = {&st.curveRotationRad.at(id), SolverState::kRotScaleMm};
+    if (!std::all_of(xInit.begin(), xInit.end(), [](double v) { return std::isfinite(v); }))
+        return invalidSolution();
 
-    std::vector<double> rStd;
-    std::vector<RowMeta> rowMeta;
-    unpackX(x);
-    buildResiduals(sketch, st, rStd, &rowMeta);
-    const int numRows = static_cast<int>(rStd.size());
-
-    auto evalR = [&](const Eigen::VectorXd& xVec) -> Eigen::VectorXd {
-        unpackX(xVec);
-        buildResiduals(sketch, st, rStd, nullptr);
-        Eigen::VectorXd res(static_cast<Eigen::Index>(rStd.size()));
-        for (std::size_t i = 0; i < rStd.size(); ++i) {
-            res(static_cast<Eigen::Index>(i)) = rStd[i];
-        }
-        return res;
-    };
-
-    auto computeJacobian = [&](const Eigen::VectorXd& xBase) -> Eigen::MatrixXd {
-        Eigen::MatrixXd J = Eigen::MatrixXd::Zero(numRows, numVars);
-        if (numRows == 0 || numVars == 0) {
-            return J;
-        }
-        Eigen::VectorXd xPert = xBase;
-        for (int j = 0; j < numVars; ++j) {
-            const double h = 1e-7 * std::max(1.0, std::abs(xBase(j)));
-            xPert(j) = xBase(j) + h;
-            const Eigen::VectorXd rPlus = evalR(xPert);
-            xPert(j) = xBase(j) - h;
-            const Eigen::VectorXd rMinus = evalR(xPert);
-            xPert(j) = xBase(j);
-            J.col(j) = (rPlus - rMinus) / (2.0 * h);
-        }
-        return J;
-    };
-
-    auto collectMovable = [&](const Eigen::MatrixXd* nullspace) {
-        if (!movable) return;
+    // No geometry or measured dimension is published until all components pass.
+    SolverDiagnostics diagnostics;
+    std::vector<bool> free(movable ? numVars : 0, true);
+    for (const auto& part : buildComponents(sketch, st, numVars)) {
+        if (!solveComponent(part, st, variables, xInit, report, diagnostics, movable ? &free : nullptr))
+            return invalidSolution();
+    }
+    if (movable) {
         auto freeVariable = [&](const auto& indices, int id) {
             const auto it = indices.find(id);
-            return it != indices.end() && (!nullspace || nullspace->row(it->second).norm() > 1e-7);
+            return it != indices.end() && free[it->second];
         };
         auto freePoint = [&](int id) { return freeVariable(st.varPointX, id) || freeVariable(st.varPointY, id); };
         for (const auto& c : sketch.curves()) {
@@ -2047,168 +2588,16 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
                 freeVariable(st.varRadius, c.id) || freeVariable(st.varMinorRadius, c.id) ||
                 freeVariable(st.varRotation, c.id)) movable->push_back(c.id);
         }
-    };
-
-    if (numRows == 0) {
-        collectMovable(nullptr);
-        for (auto& d : sketch.dimensionsMut()) if (d.referenceOnly) d.value = measureDimensionValue(sketch, d, st);
-        report.remainingDof = numVars;
-        report.maxResidual = 0.0;
-        report.converged = true;
-        if (numVars == 0) {
-            report.state = SketchDofState::FullyConstrained;
-            report.statusTextZh = "草图完全约束";
-        } else {
-            report.state = SketchDofState::UnderConstrained;
-            report.statusTextZh = "草图需要 " + std::to_string(numVars) + " 个约束";
-        }
-        return report;
     }
-
-    Eigen::VectorXd r = evalR(x);
-    double maxRes = (r.size() > 0) ? r.lpNorm<Eigen::Infinity>() : 0.0;
-    double cost = 0.5 * r.squaredNorm();
-
-    // 3. Damped Levenberg-Marquardt Solver ((J^T J + lambda I) dx = -J^T r)
-    if (numVars > 0 && maxRes >= 1e-7) {
-        double lambda = 1e-6;
-        constexpr int kMaxIterations = 80;
-
-        for (int iter = 0; iter < kMaxIterations; ++iter) {
-            if (maxRes < 1e-7) {
-                break;
-            }
-            const Eigen::MatrixXd J = computeJacobian(x);
-            const Eigen::MatrixXd JtJ = J.transpose() * J;
-            const Eigen::VectorXd negJtr = -J.transpose() * r;
-
-            if (negJtr.lpNorm<Eigen::Infinity>() < 1e-13) {
-                break;
-            }
-
-            bool accepted = false;
-            Eigen::VectorXd dx = Eigen::VectorXd::Zero(numVars);
-            for (int sub = 0; sub < 10; ++sub) {
-                Eigen::MatrixXd lhs = JtJ;
-                for (int j = 0; j < numVars; ++j) {
-                    lhs(j, j) += lambda * std::max(1.0, JtJ(j, j)) + 1e-12;
-                }
-
-                Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qrSolver(lhs);
-                dx = qrSolver.solve(negJtr);
-
-                const double stepNorm = dx.norm();
-                if (!std::isfinite(stepNorm)) {
-                    lambda *= 10.0;
-                    continue;
-                }
-                if (stepNorm > 250.0) {
-                    dx *= (250.0 / stepNorm);
-                }
-
-                Eigen::VectorXd xTry = x + dx;
-                // Keep radii strictly positive
-                for (const auto& [cid, idxR] : st.varRadius) {
-                    if (xTry(idxR) < 1e-5) xTry(idxR) = 1e-5;
-                }
-                for (const auto& [cid, idxB] : st.varMinorRadius) {
-                    if (xTry(idxB) < 1e-5) xTry(idxB) = 1e-5;
-                }
-
-                const Eigen::VectorXd rTry = evalR(xTry);
-                const double costTry = 0.5 * rTry.squaredNorm();
-                const double maxResTry = rTry.lpNorm<Eigen::Infinity>();
-
-                if (costTry < cost || maxResTry < maxRes) {
-                    x = xTry;
-                    r = rTry;
-                    cost = costTry;
-                    maxRes = maxResTry;
-                    lambda = std::max(1e-11, lambda * 0.3);
-                    accepted = true;
-                    break;
-                }
-                lambda = std::min(1e9, lambda * 8.0);
-            }
-
-            report.iterations = iter + 1;
-            if (!accepted || dx.lpNorm<Eigen::Infinity>() < 1e-12) {
-                break;
-            }
-        }
-    }
-
-    // Write converged coordinates & curve parameters back into Sketch
-    unpackX(x);
-    r = evalR(x);
-    maxRes = (r.size() > 0) ? r.lpNorm<Eigen::Infinity>() : 0.0;
-
-    for (SketchPointEntity& pt : sketch.pointsMut()) {
-        if (!pt.fixed && st.pointPos.count(pt.id)) {
-            pt.pos = st.pointPos.at(pt.id);
-        }
-    }
-    for (SketchCurveEntity& cv : sketch.curvesMut()) {
-        if (st.curveRadius.count(cv.id)) {
-            cv.radius = std::max(1e-6, st.curveRadius.at(cv.id));
-        }
-        if (st.curveMinorRadius.count(cv.id)) {
-            cv.minorRadius = std::max(1e-6, st.curveMinorRadius.at(cv.id));
-        }
-        if (st.curveRotationRad.count(cv.id)) {
-            cv.rotationRad = st.curveRotationRad.at(cv.id);
-        }
-    }
-
-    // Update driven (reference-only) dimension values to live geometry
-    for (SketchDimension& d : sketch.dimensionsMut()) {
-        if (d.referenceOnly) {
-            d.value = measureDimensionValue(sketch, d, st);
-        }
-    }
-
-    // 4. Numerical Rank & Exact DOF / Over-Constrained Conflict Diagnosis via ColPivHouseholderQR
-    int rank = 0;
-    if (numVars > 0 && numRows > 0) {
-        const Eigen::MatrixXd JFinal = computeJacobian(x);
-        if (movable) {
-            Eigen::FullPivLU<Eigen::MatrixXd> lu(JFinal);
-            lu.setThreshold(1e-6);
-            if (lu.dimensionOfKernel() > 0) {
-                Eigen::MatrixXd kernel = lu.kernel();
-                kernel.colwise().normalize();
-                collectMovable(&kernel);
-            }
-        }
-        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qrRank(JFinal);
-        qrRank.setThreshold(1e-6);
-        if (qrRank.maxPivot() > 1e-9) {
-            rank = static_cast<int>(qrRank.rank());
-        }
-    }
-
-    const int remainingDof = std::max(0, numVars - rank);
+    const int rank = diagnostics.rank;
+    const int numRows = diagnostics.equations;
+    const int remainingDof = numVars - rank;
     report.remainingDof = remainingDof;
-    report.maxResidual = maxRes;
-
-    if (maxRes > 1e-4) {
+    if (report.maxResidual > 1e-4) {
         report.state = SketchDofState::OverConstrained;
         report.converged = false;
-
-        std::set<int> conflictConstraints;
-        std::set<int> conflictDimensions;
-        const double conflictThresh = std::max(1e-4, 0.1 * maxRes);
-
-        for (int i = 0; i < numRows; ++i) {
-            if (std::abs(r(i)) >= conflictThresh) {
-                if (rowMeta[i].origin == RowOrigin::Constraint) {
-                    conflictConstraints.insert(rowMeta[i].sourceId);
-                } else if (rowMeta[i].origin == RowOrigin::Dimension) {
-                    conflictDimensions.insert(rowMeta[i].sourceId);
-                }
-            }
-        }
-
+        const auto& conflictConstraints = diagnostics.constraints;
+        const auto& conflictDimensions = diagnostics.dimensions;
         for (SketchConstraint& c : sketch.constraintsMut()) {
             if (conflictConstraints.count(c.id)) {
                 c.conflicting = true;
@@ -2225,6 +2614,7 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         report.redundantOrConflictingCount = std::max(
             1, std::max(numRows - rank, static_cast<int>(conflictConstraints.size() + conflictDimensions.size())));
         report.statusTextZh = "草图存在过约束冲突";
+        return report;
     } else {
         report.converged = true;
         report.redundantOrConflictingCount = std::max(0, numRows - rank);
@@ -2237,6 +2627,19 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
         }
     }
 
+    for (auto& d : sketch.dimensionsMut()) {
+        if (!d.referenceOnly) continue;
+        d.value = measureDimensionValue(d, st);
+        if (!std::isfinite(d.value)) return invalidSolution();
+    }
+    for (auto& pt : sketch.pointsMut()) {
+        if (!pt.fixed) pt.pos = st.pointPos.at(pt.id);
+    }
+    for (auto& cv : sketch.curvesMut()) {
+        if (st.curveRadius.count(cv.id)) cv.radius = st.curveRadius.at(cv.id);
+        if (st.curveMinorRadius.count(cv.id)) cv.minorRadius = st.curveMinorRadius.at(cv.id);
+        if (st.curveRotationRad.count(cv.id)) cv.rotationRad = st.curveRotationRad.at(cv.id);
+    }
     return report;
 }
 
@@ -2245,7 +2648,16 @@ static SketchSolveReport solveSketch(Sketch& sketch, const ExpressionTable* expr
 // ============================================================================
 
 SketchSolveReport SketchSolverAndTools::solve(Sketch& sketch, const ExpressionTable* expressions) {
-    return solveSketch(sketch, expressions, nullptr);
+    // Formula evaluation can update dimensions before the solve. Restore those
+    // values on failure while retaining conflict flags for the diagnostic UI.
+    std::vector<double> values;
+    values.reserve(sketch.dimensions().size());
+    for (const auto& d : sketch.dimensions()) values.push_back(d.value);
+    auto report = solveSketch(sketch, expressions, nullptr);
+    if (report.state == SketchDofState::OverConstrained || !report.converged) {
+        for (std::size_t i = 0; i < values.size(); ++i) sketch.dimensionsMut()[i].value = values[i];
+    }
+    return report;
 }
 
 std::vector<int> SketchSolverAndTools::findMovableCurveIds(const Sketch& sketch) {
@@ -2321,54 +2733,51 @@ CurveClosestHit closestPointOnSketchCurve(const Sketch& sketch, const SketchCurv
             if (!ctr) return hit;
             const double cs = std::cos(cv.rotationRad);
             const double sn = std::sin(cv.rotationRad);
-            auto evalElips = [&](double ang) -> Vec2 {
-                const double lx = cv.radius * std::cos(ang);
-                const double ly = cv.minorRadius * std::sin(ang);
-                return ctr->pos + Vec2{lx * cs - ly * sn, lx * sn + ly * cs};
-            };
-            const int N = 72;
-            for (int i = 0; i < N; ++i) {
-                const double ang = kTwoPi * static_cast<double>(i) / static_cast<double>(N);
-                const Vec2 p = evalElips(ang);
-                const double dist = (queryUV - p).length();
-                if (dist < hit.distance) {
-                    hit.distance = dist;
-                    hit.param = ang;
-                    hit.pointUV = p;
-                }
+            // In the query's quadrant the stationarity condition divided by
+            // sin(t)*cos(t) is monotone. Bisection also covers axis queries,
+            // where an unrestricted Newton step can jump to the far side.
+            const Vec2 d = queryUV - ctr->pos;
+            const double x = d.x * cs + d.y * sn, y = d.y * cs - d.x * sn;
+            const double a = cv.radius, b = cv.minorRadius;
+            if (!(a > 0 && b > 0)) return hit;
+            double lo = 0, hi = 0.5 * kPi;
+            for (int i = 0; i < 48; ++i) {
+                const double angle = 0.5 * (lo + hi);
+                const double c = std::cos(angle), s = std::sin(angle);
+                const double derivative = (b - a) * (b + a) * s * c + a * std::abs(x) * s - b * std::abs(y) * c;
+                if (derivative < 0) lo = angle;
+                else hi = angle;
             }
-            // Refine angle via Newton steps
-            double ang = hit.param;
-            for (int it = 0; it < 6; ++it) {
-                const Vec2 p = evalElips(ang);
-                const Vec2 dp{
-                    (-cv.radius * std::sin(ang)) * cs - (cv.minorRadius * std::cos(ang)) * sn,
-                    (-cv.radius * std::sin(ang)) * sn + (cv.minorRadius * std::cos(ang)) * cs};
-                const double dpSq = dp.lengthSq();
-                if (dpSq < 1e-14) break;
-                ang += (queryUV - p).dot(dp) / dpSq;
-            }
-            hit.param = wrapTwoPi(ang);
-            hit.pointUV = evalElips(hit.param);
+            const double angle = 0.5 * (lo + hi);
+            const double c = std::copysign(std::cos(angle), x), s = std::copysign(std::sin(angle), y);
+            hit.param = wrapTwoPi(std::atan2(s, c));
+            hit.pointUV = ctr->pos + Vec2{a * c * cs - b * s * sn, a * c * sn + b * s * cs};
             hit.distance = (queryUV - hit.pointUV).length();
             return hit;
         }
         case SketchCurveType::Spline: {
             std::vector<Vec2> pts;
             for (int pid : cv.splinePoints) {
-                if (const auto* pt = sketch.findPoint(pid)) pts.push_back(pt->pos);
+                const auto* pt = sketch.findPoint(pid);
+                if (!pt || !finiteUV(pt->pos)) return hit;
+                pts.push_back(pt->pos);
             }
             if (pts.size() < 2) return hit;
-            const int N = 64;
-            for (int i = 0; i <= N; ++i) {
-                const double u = static_cast<double>(i) / static_cast<double>(N);
+            auto improve = [&](double u) {
                 const Vec2 p = evalCatmullRomSpline(pts, u);
                 const double dist = (queryUV - p).length();
-                if (dist < hit.distance) {
-                    hit.distance = dist;
-                    hit.param = u;
-                    hit.pointUV = p;
-                }
+                if (dist >= hit.distance) return false;
+                hit = {p, u, dist};
+                return true;
+            };
+            const size_t count = std::max<size_t>(64, 8 * (pts.size() - 1));
+            for (size_t i = 0; i <= count; ++i) improve(double(i) / count);
+            for (int i = 0; i < 8; ++i) {
+                Vec2 tangent;
+                evalCatmullRomSpline(pts, hit.param, &tangent);
+                if (tangent.lengthSq() < 1e-16) break;
+                const double du = (queryUV - hit.pointUV).dot(tangent) / tangent.lengthSq();
+                if (!std::isfinite(du) || !improve(std::clamp(hit.param + du, 0.0, 1.0))) break;
             }
             return hit;
         }
@@ -2381,13 +2790,15 @@ bool intersectInfiniteLines(const Vec2& a1, const Vec2& a2, const Vec2& b1, cons
     const Vec2 dA = a2 - a1;
     const Vec2 dB = b2 - b1;
     const double denom = dA.cross(dB);
-    if (std::abs(denom) < 1e-11 * std::max(1.0, std::sqrt(dA.lengthSq() * dB.lengthSq()))) {
+    if (!std::isfinite(denom) || std::abs(denom) <= 1e-11 * dA.length() * dB.length()) {
         return false;
     }
     const Vec2 ab = b1 - a1;
     const double tA = ab.cross(dB) / denom;
     const double tB = ab.cross(dA) / denom;
-    ptOut = a1 + dA * tA;
+    const Vec2 hit = a1 + dA * tA;
+    if (!finiteUV(hit) || !std::isfinite(tB)) return false;
+    ptOut = hit;
     if (tAOut) *tAOut = tA;
     if (tBOut) *tBOut = tB;
     return true;
@@ -2397,27 +2808,26 @@ std::vector<Vec2> intersectLineWithCircle(const Vec2& l1, const Vec2& l2, bool f
                                           const Vec2& center, double radius) {
     std::vector<Vec2> out;
     const Vec2 d = l2 - l1;
-    const double a = d.lengthSq();
-    if (a < 1e-14) return out;
-    const Vec2 f = l1 - center;
-    const double b = 2.0 * f.dot(d);
-    const double c = f.lengthSq() - radius * radius;
-    double disc = b * b - 4.0 * a * c;
-    if (disc < -1e-9) return out;
-    if (disc < 0.0) disc = 0.0;
-    const double sqrtDisc = std::sqrt(disc);
-    const double t1 = (-b - sqrtDisc) / (2.0 * a);
-    const double t2 = (-b + sqrtDisc) / (2.0 * a);
-    auto acceptT = [&](double t) {
-        if (!finiteSegment || (t >= -1e-7 && t <= 1.0 + 1e-7)) {
-            const Vec2 p = l1 + d * (finiteSegment ? std::clamp(t, 0.0, 1.0) : t);
-            if (out.empty() || (out.back() - p).length() > 1e-6) {
-                out.push_back(p);
-            }
-        }
-    };
-    acceptT(t1);
-    acceptT(t2);
+    const double len = d.length();
+    if (!(len >= 1e-7) || !std::isfinite(len) || !(radius > 0)) return out;
+    const Vec2 u = d / len;
+    // Work in the local frame of the line. The quadratic discriminant loses
+    // small radii on long lines, particularly at a tangent cap.
+    const double normal = (l1 - center).cross(u);
+    const double gap = radius - std::abs(normal);
+    // Include roundoff in the world coordinates. Otherwise a translated
+    // tangent can acquire two fictitious roots separated by several microns.
+    const double scale = std::max({radius, l1.length(), l2.length(), center.length(), (l1 - center).length()});
+    const double eps = 32 * std::numeric_limits<double>::epsilon() * scale;
+    if (gap < -eps) return out;
+    const double halfChord = gap <= eps ? 0.0 : std::sqrt(gap * (radius + std::abs(normal)));
+    const Vec2 foot = center + Vec2{u.y, -u.x} * normal;
+    for (double shift : {-halfChord, halfChord}) {
+        const Vec2 p = foot + u * shift;
+        const double along = (p - l1).dot(u);
+        if (finiteSegment && (along < -1e-7 || along > len + 1e-7)) continue;
+        if (finiteUV(p) && (out.empty() || (out.back() - p).length() > 1e-7)) out.push_back(p);
+    }
     return out;
 }
 
@@ -2425,14 +2835,15 @@ std::vector<Vec2> intersectCircleWithCircle(const Vec2& c1, double r1, const Vec
     std::vector<Vec2> out;
     const Vec2 delta = c2 - c1;
     const double d = delta.length();
-    if (d < 1e-10 || d > r1 + r2 + 1e-7 || d < std::abs(r1 - r2) - 1e-7) {
+    const double sum = r1 + r2, diff = r1 - r2;
+    const double eps = 32 * std::numeric_limits<double>::epsilon() *
+                       std::max({d, sum, c1.length(), c2.length()});
+    if (!(d > eps) || !(r1 > 0 && r2 > 0) || d > sum + eps || d < std::abs(diff) - eps) {
         return out;
     }
-    const double a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-    double hSq = r1 * r1 - a * a;
-    if (hSq < -1e-8) return out;
-    if (hSq < 0.0) hSq = 0.0;
-    const double h = std::sqrt(hSq);
+    const double a = 0.5 * (sum * (diff / d) + d);
+    const double h = std::min(sum - d, d - std::abs(diff)) <= eps ? 0.0 :
+        0.5 * std::sqrt((sum - d) * (sum + d) * ((d - diff) / d) * ((d + diff) / d));
     const Vec2 u = delta / d;
     const Vec2 perp{-u.y, u.x};
     const Vec2 mid = c1 + u * a;
@@ -2443,7 +2854,7 @@ std::vector<Vec2> intersectCircleWithCircle(const Vec2& c1, double r1, const Vec
     return out;
 }
 
-bool pointOnArcFilter(const Sketch& sketch, const SketchCurveEntity& arcCv, const Vec2& pt, double tolRad = 1e-5) {
+bool pointOnArcFilter(const Sketch& sketch, const SketchCurveEntity& arcCv, const Vec2& pt, double tolRad) {
     if (arcCv.type != SketchCurveType::Arc) return true;
     const auto* ctr = sketch.findPoint(arcCv.p1);
     const auto* sPt = sketch.findPoint(arcCv.p2);
@@ -2645,6 +3056,24 @@ std::pair<int, int> curveEndpoints(const SketchCurveEntity& c) {
     return {};
 }
 
+bool hasCurvePoints(const Sketch& sketch, const SketchCurveEntity& c) {
+    auto exists = [&](int id) {
+        const auto* p = sketch.findPoint(id);
+        return p && finiteUV(p->pos);
+    };
+    if (!exists(c.p1)) return false;
+    switch (c.type) {
+    case SketchCurveType::LineSegment: return exists(c.p2);
+    case SketchCurveType::Arc: return exists(c.p2) && exists(c.p3);
+    case SketchCurveType::Circle:
+    case SketchCurveType::Ellipse: return true;
+    case SketchCurveType::Spline:
+        return c.splinePoints.size() >= 2 && c.p1 == c.splinePoints.front() && c.p2 == c.splinePoints.back() &&
+               std::all_of(c.splinePoints.begin(), c.splinePoints.end(), exists);
+    }
+    return false;
+}
+
 template<class F>
 void visitCurvePointIds(SketchCurveEntity& c, F visit) {
     for (int* id : {&c.p1, &c.p2, &c.p3}) if (*id) visit(*id);
@@ -2655,7 +3084,12 @@ void visitCurvePointIds(SketchCurveEntity& c, F visit) {
 // are searched as well so rounding at a cell boundary cannot leave a crack.
 class EndpointIndex {
 public:
+    explicit EndpointIndex(double weldTolerance = 1e-4) : tolerance(weldTolerance) {}
     int findOrInsert(const Vec2& uv, int id) {
+        // Out-of-range floating-to-integer conversion is undefined. Skip
+        // spatial welding at coordinates beyond the representable grid.
+        constexpr double limit = static_cast<double>(std::numeric_limits<long long>::max()) * 0.5;
+        if (!finiteUV(uv) || std::max(std::abs(uv.x), std::abs(uv.y)) > tolerance * limit) return id;
         const auto x = static_cast<long long>(std::floor(uv.x / tolerance));
         const auto y = static_cast<long long>(std::floor(uv.y / tolerance));
         for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) {
@@ -2667,7 +3101,7 @@ public:
         return id;
     }
 private:
-    static constexpr double tolerance = 1e-4;
+    double tolerance;
     std::map<std::pair<long long, long long>, std::vector<std::pair<Vec2, int>>> cells;
 };
 
@@ -2694,7 +3128,7 @@ void appendPatternInstance(Sketch& sketch, const std::set<int>& ids, const Vec2&
     EndpointIndex endpoints;
     for (int id : ids) {
         const auto* source = sketch.findCurve(id);
-        if (!source) continue;
+        if (!source || !hasCurvePoints(sketch, *source)) continue;
         const auto original = *source; // Primitive creation can reallocate the curve vector.
         auto position = [&](int pid) {
             return pivot + rotatedUV(sketch.findPoint(pid)->pos - pivot, angle) + offset;
@@ -2755,7 +3189,8 @@ bool SketchSolverAndTools::makeCorner(Sketch& sketch, int curveIdA, const Vec2& 
     auto supported = [](const SketchCurveEntity* c) {
         return c && (c->type == SketchCurveType::LineSegment || c->type == SketchCurveType::Arc);
     };
-    if (a == b || !supported(a) || !supported(b)) return false;
+    if (a == b || !supported(a) || !supported(b) || !hasCurvePoints(sketch, *a) || !hasCurvePoints(sketch, *b))
+        return false;
     auto pos = [&](int id) { return sketch.findPoint(id)->pos; };
     std::vector<Vec2> hits;
     const bool lineA = a->type == SketchCurveType::LineSegment, lineB = b->type == SketchCurveType::LineSegment;
@@ -2794,7 +3229,9 @@ bool SketchSolverAndTools::makeCorner(Sketch& sketch, int curveIdA, const Vec2& 
     // Moving either retained endpoint would collapse one of the selected spans.
     const auto [a0, a1] = curveEndpoints(*a);
     const auto [b0, b1] = curveEndpoints(*b);
-    if ((joint == a0 ? a1 : a0) == other || (other == b0 ? b1 : b0) == joint) return false;
+    const int keepA = joint == a0 ? a1 : a0, keepB = other == b0 ? b1 : b0;
+    if (keepA == other || keepB == joint || (pos(keepA) - corner).length() < 1e-7 ||
+        (pos(keepB) - corner).length() < 1e-7) return false;
     jointPoint->pos = corner;
     jointPoint->fixed |= otherPoint->fixed;
     if (joint != other) {
@@ -2820,7 +3257,8 @@ bool SketchSolverAndTools::makeCorner(Sketch& sketch, int curveIdA, const Vec2& 
 std::vector<int> SketchSolverAndTools::patternLinear(Sketch& sketch, const std::vector<int>& curveIds,
         const Vec2& dir1UV, int count1, double pitch1Mm, const Vec2& dir2UV, int count2, double pitch2Mm) {
     std::vector<int> result;
-    if (!std::isfinite(pitch1Mm) || !std::isfinite(pitch2Mm) || count1 < 1 || count2 < 1 || (count1 > 1 && dir1UV.length() < 1e-9) ||
+    if (!finiteUV(dir1UV) || !finiteUV(dir2UV) || !std::isfinite(pitch1Mm) || !std::isfinite(pitch2Mm) ||
+        count1 < 1 || count2 < 1 || (count1 > 1 && dir1UV.length() < 1e-9) ||
         (count2 > 1 && dir2UV.length() < 1e-9)) return result;
     const Vec2 dx = dir1UV.normalized() * pitch1Mm, dy = dir2UV.normalized() * pitch2Mm;
     const std::set<int> ids(curveIds.begin(), curveIds.end());
@@ -2832,17 +3270,20 @@ std::vector<int> SketchSolverAndTools::patternLinear(Sketch& sketch, const std::
 std::vector<int> SketchSolverAndTools::patternCircular(Sketch& sketch, const std::vector<int>& curveIds,
         const Vec2& centerUV, int totalCount, double spanAngleDeg) {
     std::vector<int> result;
-    if (totalCount < 2 || !std::isfinite(spanAngleDeg)) return result;
+    if (totalCount < 2 || !std::isfinite(spanAngleDeg) || !finiteUV(centerUV)) return result;
+    const Vec2 pivot = centerUV;
     const bool full = std::abs(std::abs(spanAngleDeg) - 360.0) < 1e-8;
     const double step = spanAngleDeg * kDegToRad / (full ? totalCount : totalCount - 1);
     const std::set<int> ids(curveIds.begin(), curveIds.end());
-    for (int i = 1; i < totalCount; ++i) appendPatternInstance(sketch, ids, {}, centerUV, step * i, result);
+    for (int i = 1; i < totalCount; ++i) appendPatternInstance(sketch, ids, {}, pivot, step * i, result);
     return result;
 }
 
 void SketchSolverAndTools::transformCurves(Sketch& sketch, const std::vector<int>& curveIds,
         const Vec2& translationUV, const Vec2& pivotUV, double rotateAngleRad, double scaleFactor) {
-    if (!std::isfinite(scaleFactor) || std::abs(scaleFactor) < 1e-12 || !std::isfinite(rotateAngleRad)) return;
+    if (!finiteUV(translationUV) || !finiteUV(pivotUV) || !std::isfinite(scaleFactor) ||
+        std::abs(scaleFactor) < 1e-12 || !std::isfinite(rotateAngleRad)) return;
+    const Vec2 pivot = pivotUV, translation = translationUV;
     std::set<int> points;
     for (int id : std::set<int>(curveIds.begin(), curveIds.end())) {
         auto* curve = sketch.findCurve(id);
@@ -2856,7 +3297,7 @@ void SketchSolverAndTools::transformCurves(Sketch& sketch, const std::vector<int
         }
     }
     for (int id : points) if (auto* pt = sketch.findPoint(id))
-        pt->pos = pivotUV + rotatedUV(pt->pos - pivotUV, rotateAngleRad) * scaleFactor + translationUV;
+        pt->pos = pivot + rotatedUV(pt->pos - pivot, rotateAngleRad) * scaleFactor + translation;
 }
 
 std::vector<SketchOpenEndDiagnostic> SketchSolverAndTools::findOpenProfileEnds(const Sketch& sketch, double gapHintRadiusMm) {
@@ -3193,7 +3634,7 @@ SketchSnapResult SketchSolverAndTools::snapCursor(
                         const auto* ctr = sketch.findPoint(cv.p1);
                         if (!ctr) continue;
                         const double startRadialErr = std::abs((start - ctr->pos).length() - cv.radius);
-                        if (startRadialErr <= tol) {
+                        if (startRadialErr <= tol && pointOnArcFilter(sketch, cv, start)) {
                             const Vec2 rDir = (start - ctr->pos).normalized();
                             const Vec2 tDir{-rDir.y, rDir.x};
                             if (std::abs(delta.dot(rDir)) <= tol) {
@@ -3219,12 +3660,17 @@ SketchSnapResult SketchSolverAndTools::snapCursor(
                                 for (double sgn : {1.0, -1.0}) {
                                     const double tanAng = baseAng + sgn * alpha;
                                     const Vec2 tanDir{std::cos(tanAng), std::sin(tanAng)};
+                                    const Vec2 contact = start + tanDir * toCtr.dot(tanDir);
+                                    if (!pointOnArcFilter(sketch, cv, contact)) continue;
                                     const double proj = delta.dot(tanDir);
                                     if (proj > 0.0) {
                                         const Vec2 foot = start + tanDir * proj;
                                         if ((res.snappedUV - foot).length() <= tol) {
-                                            if (canAdjustPos || res.kind == SketchSnapKind::PointOnCurve) {
+                                            if (canAdjustPos) {
                                                 res.snappedUV = foot;
+                                            } else if (res.kind == SketchSnapKind::PointOnCurve && res.targetCurveId == cv.id) {
+                                                if ((res.snappedUV - contact).length() > tol) continue;
+                                                res.snappedUV = contact;
                                             }
                                             res.inferredTangent = true;
                                             res.guideLineStartUV = start;
@@ -3492,6 +3938,16 @@ bool SketchSolverAndTools::quickTrimAt(Sketch& sketch, const Vec2& clickUV, doub
         return true;
     }
 
+    // Reuse the center and every retained endpoint. Recreating coincident
+    // points here would break connectivity with neighboring walls and caps.
+    auto retainedArc = [&](int start, int end) {
+        SketchCurveEntity arc = target;
+        arc.id = sketch.allocateEntityId();
+        arc.type = SketchCurveType::Arc;
+        arc.p2 = start;
+        arc.p3 = end;
+        sketch.curvesMut().push_back(std::move(arc));
+    };
     if (target.type == SketchCurveType::Circle) {
         const Vec2 ctrPos = sketch.findPoint(target.p1)->pos;
         const int oldCenterId = target.p1;
@@ -3511,9 +3967,9 @@ bool SketchSolverAndTools::quickTrimAt(Sketch& sketch, const Vec2& clickUV, doub
         }
 
         sketch.removeCurve(target.id);
-        cleanupOrphanPoints(sketch, {oldCenterId});
 
         if (angles.size() < 2) {
+            cleanupOrphanPoints(sketch, {oldCenterId});
             return true;
         }
 
@@ -3534,7 +3990,8 @@ bool SketchSolverAndTools::quickTrimAt(Sketch& sketch, const Vec2& clickUV, doub
         const double keepEndAng = angles[spanIdx];
         const Vec2 keepStart = ctrPos + Vec2{r * std::cos(keepStartAng), r * std::sin(keepStartAng)};
         const Vec2 keepEnd = ctrPos + Vec2{r * std::cos(keepEndAng), r * std::sin(keepEndAng)};
-        sketch.addArcCenterEndpoints(ctrPos, keepStart, keepEnd, isConstr);
+        const int start = sketch.addPoint(keepStart, isConstr);
+        retainedArc(start, sketch.addPoint(keepEnd, isConstr));
         return true;
     }
 
@@ -3590,20 +4047,18 @@ bool SketchSolverAndTools::quickTrimAt(Sketch& sketch, const Vec2& clickUV, doub
             return ctrPos + Vec2{r * std::cos(ang), r * std::sin(ang)};
         };
 
-        if (spanIdx == 0) {
-            sketch.addArcCenterEndpoints(ctrPos, ptAtT(knots[1]), ePos, isConstr);
-        } else if (spanIdx + 2 == knots.size()) {
-            sketch.addArcCenterEndpoints(ctrPos, sPos, ptAtT(knots[spanIdx]), isConstr);
-        } else {
-            sketch.addArcCenterEndpoints(ctrPos, sPos, ptAtT(knots[spanIdx]), isConstr);
-            sketch.addArcCenterEndpoints(ctrPos, ptAtT(knots[spanIdx + 1]), ePos, isConstr);
-        }
+        if (spanIdx > 0) retainedArc(oldS, sketch.addPoint(ptAtT(knots[spanIdx]), isConstr));
+        if (spanIdx + 2 < knots.size()) retainedArc(sketch.addPoint(ptAtT(knots[spanIdx + 1]), isConstr), oldE);
         cleanupOrphanPoints(sketch, {oldC, oldS, oldE});
         return true;
     }
 
-    // Spline / Ellipse fallback: remove whole curve
+    // A partial trim of a spline or ellipse cannot be represented by these
+    // primitives. Leave it intact instead of deleting unselected spans.
+    if (!rawIntersections.empty()) return false;
     sketch.removeCurve(target.id);
+    cleanupOrphanPoints(sketch, target.splinePoints);
+    cleanupOrphanPoints(sketch, {target.p1, target.p2});
     return true;
 }
 
@@ -3635,6 +4090,7 @@ bool SketchSolverAndTools::quickExtendAt(Sketch& sketch, const Vec2& clickUV, do
         if (!p1 || !p2) return false;
 
         auto tryExtendLineEnd = [&](bool extendEndP2) -> bool {
+            if ((extendEndP2 ? p2 : p1)->fixed || (p2->pos - p1->pos).length() < 1e-7) return false;
             const Vec2 origin = extendEndP2 ? p2->pos : p1->pos;
             const Vec2 rayDir = extendEndP2 ? (p2->pos - p1->pos).normalized() : (p1->pos - p2->pos).normalized();
             double bestRayDist = std::numeric_limits<double>::max();
@@ -3723,6 +4179,7 @@ bool SketchSolverAndTools::quickExtendAt(Sketch& sketch, const Vec2& clickUV, do
         if (circleHits.empty()) return false;
 
         auto tryExtendArcEnd = [&](bool extendEndP3) -> bool {
+            if ((extendEndP3 ? ePt : sPt)->fixed) return false;
             double bestDeltaAngle = kTwoPi - curSweep - 1e-5;
             bool found = false;
             Vec2 bestPos{0.0, 0.0};
@@ -3759,7 +4216,7 @@ bool SketchSolverAndTools::quickExtendAt(Sketch& sketch, const Vec2& clickUV, do
 // ============================================================================
 
 Result<int> SketchSolverAndTools::filletCorner(Sketch& sketch, int lineCurveA, int lineCurveB, double radiusMm) {
-    if (radiusMm <= 1e-6 || lineCurveA == lineCurveB) {
+    if (!std::isfinite(radiusMm) || radiusMm <= 1e-6 || lineCurveA == lineCurveB) {
         return Result<int>::failure(ErrorCode::InvalidInput, "Invalid fillet parameters");
     }
     SketchCurveEntity* ca = sketch.findCurve(lineCurveA);
@@ -3813,6 +4270,9 @@ Result<int> SketchSolverAndTools::filletCorner(Sketch& sketch, int lineCurveA, i
     const Vec2 tanB = vertexUV + uB * trimDist;
     const Vec2 bisector = (uA + uB).normalized();
     const Vec2 arcCenter = vertexUV + bisector * (radiusMm / std::sin(halfTheta));
+    if (!finiteUV(tanA) || !finiteUV(tanB) || !finiteUV(arcCenter)) {
+        return Result<int>::failure(ErrorCode::DegenerateGeometry, "Invalid fillet geometry");
+    }
 
     const int idTanA = sketch.addPoint(tanA, false, false);
     const int idTanB = sketch.addPoint(tanB, false, false);
@@ -3842,23 +4302,9 @@ Result<int> SketchSolverAndTools::filletCorner(Sketch& sketch, int lineCurveA, i
     filletArc.radius = radiusMm;
     filletArc.construction = false;
 
-    // Allocate unique ID via Sketch::addCircle-style insertion on curvesMut:
-    // Use addArcCenterEndpoints pattern? Wait: we want filletArc to share exact point IDs idCtr, idTanA, idTanB!
-    // Create a temporary dummy constraint to advance nextId_ safely or create an arc and rebind p1, p2, p3:
-    const int arcId = sketch.addArcCenterEndpoints(arcCenter,
-                                                   (crossOrient >= 0.0) ? tanA : tanB,
-                                                   (crossOrient >= 0.0) ? tanB : tanA,
-                                                   false);
-    SketchCurveEntity* createdArc = sketch.findCurve(arcId);
-    const int tempC = createdArc->p1;
-    const int tempS = createdArc->p2;
-    const int tempE = createdArc->p3;
-    createdArc->p1 = idCtr;
-    createdArc->p2 = (crossOrient >= 0.0) ? idTanA : idTanB;
-    createdArc->p3 = (crossOrient >= 0.0) ? idTanB : idTanA;
-    createdArc->radius = radiusMm;
-
-    cleanupOrphanPoints(sketch, {oldNearA, oldNearB, tempC, tempS, tempE});
+    const int arcId = filletArc.id = sketch.allocateEntityId();
+    sketch.curvesMut().push_back(filletArc);
+    cleanupOrphanPoints(sketch, {oldNearA, oldNearB});
 
     SketchConstraint tan1;
     tan1.kind = SketchConstraintKind::Tangent;
@@ -3876,7 +4322,8 @@ Result<int> SketchSolverAndTools::filletCorner(Sketch& sketch, int lineCurveA, i
 }
 
 Result<int> SketchSolverAndTools::chamferCorner(Sketch& sketch, int lineCurveA, int lineCurveB, double dist1Mm, double dist2Mm) {
-    if (dist1Mm <= 1e-6 || dist2Mm <= 1e-6 || lineCurveA == lineCurveB) {
+    if (!std::isfinite(dist1Mm) || !std::isfinite(dist2Mm) ||
+        dist1Mm <= 1e-6 || dist2Mm <= 1e-6 || lineCurveA == lineCurveB) {
         return Result<int>::failure(ErrorCode::InvalidInput, "Invalid chamfer distances");
     }
     SketchCurveEntity* ca = sketch.findCurve(lineCurveA);
@@ -3939,208 +4386,381 @@ Result<int> SketchSolverAndTools::chamferCorner(Sketch& sketch, int lineCurveA, 
 // SketchSolverAndTools::offsetChain, mirrorEntities, project3DEdgeIntoSketch
 // ============================================================================
 
-std::vector<int> SketchSolverAndTools::offsetChain(Sketch& sketch, const std::vector<int>& curveIds, double offsetMm) {
-    std::vector<int> created;
-    if (curveIds.empty() || std::abs(offsetMm) < 1e-9) {
-        return created;
+namespace {
+
+// During traversal an arc can run either way. Only convert back to the
+// sketch's CCW storage convention after computing and joining all offsets.
+struct OffsetSpan {
+    SketchCurveType type = SketchCurveType::LineSegment;
+    bool construction = false;
+    int first = 0, last = 0;
+    std::vector<Vec2> pts;
+    Vec2 center;
+    double radius = 0.0;
+    double sweep = 0.0;
+
+    void reverse() {
+        std::swap(first, last);
+        std::reverse(pts.begin(), pts.end());
+        sweep = -sweep;
     }
 
-    std::vector<const SketchCurveEntity*> validCurves;
-    for (int cid : curveIds) {
-        if (const SketchCurveEntity* cv = sketch.findCurve(cid)) {
-            validCurves.push_back(cv);
+    Vec2 tangent(bool end) const {
+        if (type == SketchCurveType::Arc) {
+            const Vec2 v = (end ? pts.back() : pts.front()) - center;
+            return Vec2{-v.y, v.x}.normalized() * (sweep > 0 ? 1.0 : -1.0);
         }
+        return (end ? pts.back() - pts[pts.size() - 2] : pts[1] - pts.front()).normalized();
     }
-    if (validCurves.empty()) return created;
+};
 
-    // Check if validCurves form a connected polygon of LineSegments so we can miter corners cleanly
-    bool allLines = true;
-    for (const auto* cv : validCurves) {
-        if (cv->type != SketchCurveType::LineSegment) {
-            allLines = false;
-            break;
-        }
-    }
+struct OffsetPath {
+    std::deque<OffsetSpan> spans;
+    bool closed = false;
+};
 
-    if (allLines && validCurves.size() >= 2) {
-        struct DirectedSeg {
-            Vec2 a;
-            Vec2 b;
-            int startPtId = 0;
-            int endPtId = 0;
-            bool construction = false;
+double offsetArea2(const OffsetPath& path) {
+    // Translate to a local origin before summation. Chord areas alone miss
+    // semicircles and even give zero for a two-arc lens.
+    const Vec2 origin = path.spans.front().pts.front();
+    double sum = 0.0;
+    for (const auto& span : path.spans) {
+        Vec2 prev = span.pts.front() - origin;
+        auto add = [&](Vec2 next) {
+            sum += prev.cross(next - origin);
+            prev = next - origin;
         };
-        std::vector<DirectedSeg> chain;
-        std::vector<bool> used(validCurves.size(), false);
-        chain.push_back({sketch.findPoint(validCurves[0]->p1)->pos,
-                         sketch.findPoint(validCurves[0]->p2)->pos,
-                         validCurves[0]->p1,
-                         validCurves[0]->p2,
-                         validCurves[0]->construction});
-        used[0] = true;
+        if (span.type == SketchCurveType::Spline) {
+            const size_t n = (span.pts.size() - 1) * 8;
+            for (size_t i = 1; i <= n; ++i) add(evalCatmullRomSpline(span.pts, double(i) / n));
+        } else {
+            add(span.pts.back());
+            sum += span.radius * span.radius * (span.sweep - std::sin(span.sweep));
+        }
+    }
+    return sum;
+}
 
-        bool grew = true;
-        while (grew) {
-            grew = false;
-            for (std::size_t i = 0; i < validCurves.size(); ++i) {
-                if (used[i]) continue;
-                const auto* cv = validCurves[i];
-                const Vec2 p1 = sketch.findPoint(cv->p1)->pos;
-                const Vec2 p2 = sketch.findPoint(cv->p2)->pos;
-                if (cv->p1 == chain.back().endPtId || (p1 - chain.back().b).length() < 1e-5) {
-                    chain.push_back({p1, p2, cv->p1, cv->p2, cv->construction});
-                    used[i] = true;
-                    grew = true;
-                    break;
-                }
-                if (cv->p2 == chain.back().endPtId || (p2 - chain.back().b).length() < 1e-5) {
-                    chain.push_back({p2, p1, cv->p2, cv->p1, cv->construction});
-                    used[i] = true;
-                    grew = true;
-                    break;
-                }
-                if (cv->p2 == chain.front().startPtId || (p2 - chain.front().a).length() < 1e-5) {
-                    chain.insert(chain.begin(), {p1, p2, cv->p1, cv->p2, cv->construction});
-                    used[i] = true;
-                    grew = true;
-                    break;
-                }
-                if (cv->p1 == chain.front().startPtId || (p1 - chain.front().a).length() < 1e-5) {
-                    chain.insert(chain.begin(), {p2, p1, cv->p2, cv->p1, cv->construction});
-                    used[i] = true;
-                    grew = true;
-                    break;
-                }
+bool shiftOffsetSpan(OffsetSpan& span, double right) {
+    if (span.type == SketchCurveType::Arc) {
+        span.radius += span.sweep > 0 ? right : -right;
+        if (!(span.radius > 1e-7) || !std::isfinite(span.radius)) return false;
+        for (Vec2& p : span.pts) p = span.center + (p - span.center).normalized() * span.radius;
+    } else if (span.type == SketchCurveType::LineSegment) {
+        const Vec2 u = span.tangent(false);
+        for (Vec2& p : span.pts) p = p + Vec2{u.y, -u.x} * right;
+    } else {
+        // A spline parallel is generally not another cubic. Interpolate
+        // samples on the true normal, preserving the original knot locations.
+        const auto source = std::move(span.pts);
+        const size_t count = (source.size() - 1) * (source.size() == 2 ? 1 : 8);
+        span.pts.clear();
+        span.pts.reserve(count + 1);
+        for (size_t i = 0; i <= count; ++i) {
+            Vec2 t;
+            const Vec2 p = evalCatmullRomSpline(source, double(i) / count, &t);
+            if (t.lengthSq() < 1e-20) return false;
+            const Vec2 shifted = p + Vec2{t.y, -t.x}.normalized() * right;
+            if (i && (shifted - span.pts.back()).dot(t) <= 0.0) return false;
+            span.pts.push_back(shifted);
+        }
+    }
+    return std::all_of(span.pts.begin(), span.pts.end(), finiteUV);
+}
+
+// Intersections of the two supporting lines/circles. For splines the
+// terminal secant is used to trim or extend the end of the interpolant.
+std::vector<Vec2> offsetIntersections(const OffsetSpan& a, const OffsetSpan& b) {
+    if (a.sweep && b.sweep)
+        return intersectCircleWithCircle(a.center, a.radius, b.center, b.radius);
+    const Vec2 p = a.pts[a.pts.size() - 2], q = a.pts.back();
+    const Vec2 r = b.pts.front(), s = b.pts[1];
+    if (a.sweep) return intersectLineWithCircle(r, s, false, a.center, a.radius);
+    if (b.sweep) return intersectLineWithCircle(p, q, false, b.center, b.radius);
+    Vec2 hit;
+    if (intersectInfiniteLines(p, q, r, s, hit)) return {hit};
+    return {};
+}
+
+bool trimOffsetSpan(OffsetSpan& span, Vec2 start, Vec2 end) {
+    if (!finiteUV(start) || !finiteUV(end)) return false;
+    if (span.sweep) {
+        // Track signed angular changes at both ends. Recomputing a wrapped
+        // sweep directly could turn a consumed fillet into a nearly full arc.
+        auto delta = [&](Vec2 from, Vec2 to) {
+            const Vec2 a = from - span.center, b = to - span.center;
+            return std::atan2(a.cross(b), a.dot(b));
+        };
+        const double sweep = span.sweep + delta(span.pts.back(), end) - delta(span.pts.front(), start);
+        if (sweep * span.sweep <= 0 || std::abs(sweep) > kTwoPi + 1e-9 ||
+            std::abs(sweep) < 1e-9 || std::abs(sweep) * span.radius < 1e-7 ||
+            std::abs((start - span.center).length() - span.radius) > 1e-7 ||
+            std::abs((end - span.center).length() - span.radius) > 1e-7) return false;
+        span.sweep = sweep;
+    } else {
+        const Vec2 head = span.tangent(false), tail = span.tangent(true);
+        // Trim away crossed end samples, keeping the interior samples in order.
+        if (span.pts.size() > 2) {
+            auto first = span.pts.begin() + 1;
+            while (first != span.pts.end() - 1 && (*first - start).dot(head) <= 1e-7) ++first;
+            span.pts.erase(span.pts.begin() + 1, first);
+            while (span.pts.size() > 2 && (end - span.pts[span.pts.size() - 2]).dot(tail) <= 1e-7)
+                span.pts.erase(span.pts.end() - 2);
+        }
+        if (span.pts.size() == 2 && (end - start).dot(head) < 1e-7) return false;
+    }
+    span.pts.front() = start;
+    span.pts.back() = end;
+    return true;
+}
+
+// Test finite spans, including both contacts between adjacent arcs. Only a
+// joint shared by immediate neighbors is allowed. Spline checks use the
+// sampled parallel, while line and circular intersections remain analytic.
+bool simpleOffsetPath(const OffsetPath& path) {
+    std::vector<OffsetSpan> pieces;
+    for (const auto& span : path.spans) {
+        if (span.type != SketchCurveType::Spline) {
+            pieces.push_back(span);
+        } else {
+            for (size_t i = 1; i < span.pts.size(); ++i) {
+                auto& line = pieces.emplace_back();
+                line.pts = {span.pts[i - 1], span.pts[i]};
             }
         }
+    }
+    struct Bounds { double xmin, xmax, ymin, ymax; };
+    std::vector<Bounds> bounds;
+    bounds.reserve(pieces.size());
+    for (const auto& span : pieces) {
+        const auto& a = span.pts.front();
+        const auto& b = span.pts.back();
+        const auto& c = span.center;
+        const double r = span.radius;
+        bounds.push_back(span.sweep ? Bounds{c.x - r, c.x + r, c.y - r, c.y + r} :
+            Bounds{std::min(a.x,b.x), std::max(a.x,b.x), std::min(a.y,b.y), std::max(a.y,b.y)});
+    }
+    auto contains = [](const OffsetSpan& s, Vec2 p) {
+        if (!s.sweep) {
+            const Vec2 d = s.pts.back() - s.pts.front();
+            const double t = (p - s.pts.front()).dot(d.normalized());
+            return t >= -1e-7 && t <= d.length() + 1e-7;
+        }
+        const Vec2 a = (s.sweep > 0 ? s.pts.front() : s.pts.back()) - s.center;
+        return angleInCcwSweep(std::atan2(p.y - s.center.y, p.x - s.center.x),
+                               std::atan2(a.y, a.x), std::abs(s.sweep), 1e-7 / s.radius);
+    };
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto& a = pieces[i];
+        for (size_t j = i + 1; j < pieces.size(); ++j) {
+            const auto& x = bounds[i];
+            const auto& y = bounds[j];
+            if (x.xmax + 1e-7 < y.xmin || y.xmax + 1e-7 < x.xmin ||
+                x.ymax + 1e-7 < y.ymin || y.ymax + 1e-7 < x.ymin) continue;
+            const auto& b = pieces[j];
+            const bool next = j == i + 1;
+            const bool wrap = path.closed && !i && j + 1 == pieces.size();
+            auto allowed = [&](Vec2 p) {
+                return (next && (p - a.pts.back()).length() < 1e-6) ||
+                       (wrap && (p - a.pts.front()).length() < 1e-6);
+            };
+            const auto hits = offsetIntersections(a, b);
+            for (Vec2 p : hits) if (contains(a, p) && contains(b, p) && !allowed(p)) return false;
+            if (!hits.empty() || bool(a.sweep) != bool(b.sweep)) continue;
+            // Coincident supports have no discrete intersections.
+            if (a.sweep) {
+                if ((a.center - b.center).length() > 1e-7 || std::abs(a.radius - b.radius) > 1e-7) continue;
+            } else if (std::abs((b.pts.front() - a.pts.front()).cross(a.tangent(false))) > 1e-7) continue;
+            if ((next && a.tangent(true).dot(b.tangent(false)) < 0) ||
+                (wrap && a.tangent(false).dot(b.tangent(true)) < 0)) return false;
+            for (Vec2 p : a.pts) if (contains(b, p) && !allowed(p)) return false;
+            for (Vec2 p : b.pts) if (contains(a, p) && !allowed(p)) return false;
+        }
+    }
+    return true;
+}
 
-        if (chain.size() == validCurves.size()) {
-            const bool isClosed = (chain.front().startPtId == chain.back().endPtId) ||
-                                  ((chain.front().a - chain.back().b).length() < 1e-5);
+bool offsetPath(OffsetPath& path, double distance) {
+    auto& spans = path.spans;
+    const size_t n = spans.size();
+    // Retain left-positive open lines and radius-positive individual arcs.
+    const double area = path.closed ? offsetArea2(path) : 0.0;
+    if (path.closed && (!std::isfinite(area) || std::abs(area) < 1e-14)) return false;
+    const bool rightPositive = path.closed ? area > 0 : n == 1 && spans.front().sweep;
+    const double right = rightPositive ? distance : -distance;
+    std::vector<Vec2> vertices;
+    for (auto& span : spans) {
+        vertices.push_back(span.pts.front());
+        if (!shiftOffsetSpan(span, right)) return false;
+    }
 
-            // For closed loops, positive offsetMm expands outward regardless of CW/CCW loop winding
-            double outwardSign = 1.0;
-            if (isClosed && chain.size() >= 3) {
-                double signedArea2 = 0.0;
-                for (const auto& s : chain) {
-                    signedArea2 += s.a.x * s.b.y - s.b.x * s.a.y;
-                }
-                // For a CCW loop (signedArea2 > 0), right-hand normal (dir.y, -dir.x) points outward
-                outwardSign = (signedArea2 >= 0.0) ? 1.0 : -1.0;
+    std::vector<Vec2> starts(n), ends(n);
+    std::map<size_t, OffsetSpan> bridges;
+    starts.front() = spans.front().pts.front();
+    ends.back() = spans.back().pts.back();
+    for (size_t i = path.closed ? 0 : 1; i < n; ++i) {
+        const size_t prev = (i + n - 1) % n;
+        const auto& a = spans[prev];
+        const auto& b = spans[i];
+        const Vec2 p = a.pts.back(), q = b.pts.front();
+        if ((p - q).length() <= 1e-7) {
+            // At C1 joints, including both ends of a stadium, avoid taking
+            // the square root of a near-zero intersection discriminant.
+            ends[prev] = starts[i] = a.sweep ? p : q;
+            continue;
+        }
+        const auto hits = offsetIntersections(a, b);
+        if (!hits.empty()) {
+            auto score = [&](Vec2 v) { return (v - p).lengthSq() + (v - q).lengthSq(); };
+            ends[prev] = starts[i] = *std::min_element(hits.begin(), hits.end(),
+                [&](Vec2 v, Vec2 w) { return score(v) < score(w); });
+            continue;
+        }
+        // Diverging normals can leave disjoint supports. The rolling circle
+        // centered on the original corner is tangent to both shifted spans.
+        if (right * a.tangent(true).cross(b.tangent(false)) <= 0) return false;
+        auto& arc = bridges[prev];
+        arc.type = SketchCurveType::Arc;
+        arc.construction = a.construction && b.construction;
+        arc.pts = {p, q};
+        arc.center = vertices[i];
+        arc.radius = std::abs(right);
+        const Vec2 u = p - arc.center, v = q - arc.center;
+        arc.sweep = std::atan2(u.cross(v), u.dot(v));
+        if (arc.sweep * right <= 0 || !trimOffsetSpan(arc, p, q)) return false;
+        ends[prev] = p;
+        starts[i] = q;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (!trimOffsetSpan(spans[i], starts[i], ends[i])) return false;
+    for (auto it = bridges.rbegin(); it != bridges.rend(); ++it)
+        spans.insert(spans.begin() + it->first + 1, std::move(it->second));
+    return (!path.closed || area * offsetArea2(path) > 0) && simpleOffsetPath(path);
+}
+
+} // namespace
+
+std::vector<int> SketchSolverAndTools::offsetChain(Sketch& sketch, const std::vector<int>& curveIds, double offsetMm) {
+    if (curveIds.empty() || !std::isfinite(offsetMm) || std::abs(offsetMm) < 1e-9) return {};
+
+    // Stage all components before writing any points. Invalid radii, branches
+    // or collapsed spans must not leave a partial profile in the sketch.
+    std::vector<OffsetSpan> edges;
+    std::map<int, std::vector<size_t>> incident;
+    EndpointIndex nodes(1e-5);
+    std::vector<SketchCurveEntity> closedConics;
+    std::set<int> seen;
+    for (int id : curveIds) {
+        const auto* cv = sketch.findCurve(id);
+        if (!cv || !seen.insert(id).second) continue;
+        const auto* p = sketch.findPoint(cv->p1);
+        if (!p || !finiteUV(p->pos)) return {};
+        if (cv->type == SketchCurveType::Circle || cv->type == SketchCurveType::Ellipse) {
+            auto& copy = closedConics.emplace_back(*cv);
+            copy.radius += offsetMm;
+            copy.minorRadius += offsetMm;
+            if (!std::isfinite(copy.radius) || copy.radius <= 1e-7 ||
+                (cv->type == SketchCurveType::Ellipse &&
+                 (!std::isfinite(copy.rotationRad) || !std::isfinite(copy.minorRadius) || copy.minorRadius <= 1e-7))) return {};
+            continue;
+        }
+
+        const auto [first, last] = curveEndpoints(*cv);
+        const auto* start = sketch.findPoint(first);
+        const auto* end = sketch.findPoint(last);
+        if (!start || !end || !finiteUV(start->pos) || !finiteUV(end->pos)) return {};
+        const size_t index = edges.size();
+        auto& span = edges.emplace_back();
+        span.type = cv->type;
+        span.construction = cv->construction;
+        span.first = nodes.findOrInsert(start->pos, first);
+        span.last = nodes.findOrInsert(end->pos, last);
+        incident[span.first].push_back(index);
+        incident[span.last].push_back(index);
+        if (incident[span.first].size() > 2 || incident[span.last].size() > 2) return {};
+        if (span.type == SketchCurveType::Spline) {
+            if (cv->splinePoints.size() < 2 || first != cv->splinePoints.front() || last != cv->splinePoints.back()) return {};
+            for (int pid : cv->splinePoints) {
+                const auto* knot = sketch.findPoint(pid);
+                if (!knot || !finiteUV(knot->pos)) return {};
+                span.pts.push_back(knot->pos);
             }
+        } else {
+            span.pts = {start->pos, end->pos};
+            if (span.type == SketchCurveType::Arc) {
+                span.center = p->pos;
+                span.radius = cv->radius;
+                const Vec2 u = start->pos - p->pos, v = end->pos - p->pos;
+                if (!(span.radius > 0) || !std::isfinite(span.radius) ||
+                    std::abs(u.length() - span.radius) > 1e-4 || std::abs(v.length() - span.radius) > 1e-4) return {};
+                span.sweep = ccwSweepRad(std::atan2(u.y, u.x), std::atan2(v.y, v.x));
+            } else if (span.first == span.last) return {};
+        }
+    }
 
-            std::vector<std::pair<Vec2, Vec2>> shiftedLines;
-            shiftedLines.reserve(chain.size());
-            for (const auto& s : chain) {
-                const Vec2 u = (s.b - s.a).normalized();
-                const Vec2 nOut = isClosed ? Vec2{u.y * outwardSign, -u.x * outwardSign} : Vec2{-u.y, u.x};
-                const Vec2 shift = nOut * offsetMm;
-                shiftedLines.emplace_back(s.a + shift, s.b + shift);
+    std::vector<OffsetPath> paths;
+    std::vector<bool> used(edges.size());
+    for (size_t i = 0; i < edges.size(); ++i) {
+        if (used[i]) continue;
+        auto& path = paths.emplace_back();
+        auto& spans = path.spans;
+        spans.push_back(std::move(edges[i]));
+        used[i] = true;
+        for (bool append : {true, false}) {
+            while (spans.front().first != spans.back().last) {
+                const int joint = append ? spans.back().last : spans.front().first;
+                const auto& neighbors = incident.at(joint);
+                auto it = std::find_if(neighbors.begin(), neighbors.end(), [&](size_t j) { return !used[j]; });
+                if (it == neighbors.end()) break;
+                auto& next = edges[*it];
+                used[*it] = true;
+                if ((append ? next.first : next.last) != joint) next.reverse();
+                if (append) spans.push_back(std::move(next));
+                else spans.push_front(std::move(next));
             }
+        }
+        path.closed = spans.front().first == spans.back().last;
+        if (!offsetPath(path, offsetMm)) return {};
+    }
 
-            if (isClosed) {
-                const std::size_t n = shiftedLines.size();
-                std::vector<int> miterPts(n, 0);
-                for (std::size_t i = 0; i < n; ++i) {
-                    const auto& prevL = shiftedLines[(i + n - 1) % n];
-                    const auto& curL = shiftedLines[i];
-                    Vec2 corner = curL.first;
-                    intersectInfiniteLines(prevL.first, prevL.second, curL.first, curL.second, corner);
-                    miterPts[i] = sketch.addPoint(corner, chain[i].construction, false);
-                }
-                for (std::size_t i = 0; i < n; ++i) {
-                    created.push_back(sketch.addLine(miterPts[i], miterPts[(i + 1) % n], chain[i].construction));
-                }
-                return created;
+    // Share the actual point IDs at all joints, including the closing seam.
+    std::vector<int> created;
+    for (const auto& path : paths) {
+        const auto& spans = path.spans;
+        const int first = sketch.addPoint(spans.front().pts.front(), spans.front().construction);
+        int start = first;
+        for (const auto& span : spans) {
+            const int end = path.closed && &span == &spans.back() ? first :
+                sketch.addPoint(span.pts.back(), span.construction);
+            SketchCurveEntity result;
+            result.type = span.type;
+            result.construction = span.construction;
+            if (span.type == SketchCurveType::Arc) {
+                result.p1 = sketch.addPoint(span.center, true);
+                result.p2 = span.sweep > 0 ? start : end;
+                result.p3 = span.sweep > 0 ? end : start;
+                result.radius = span.radius;
             } else {
-                const std::size_t n = shiftedLines.size();
-                std::vector<int> chainPts(n + 1, 0);
-                chainPts[0] = sketch.addPoint(shiftedLines.front().first, chain.front().construction, false);
-                for (std::size_t i = 1; i < n; ++i) {
-                    Vec2 corner = shiftedLines[i].first;
-                    intersectInfiniteLines(shiftedLines[i - 1].first, shiftedLines[i - 1].second,
-                                           shiftedLines[i].first, shiftedLines[i].second, corner);
-                    chainPts[i] = sketch.addPoint(corner, chain[i].construction, false);
+                result.p1 = start;
+                result.p2 = end;
+                if (span.type == SketchCurveType::Spline) {
+                    result.splinePoints.push_back(start);
+                    for (size_t i = 1; i + 1 < span.pts.size(); ++i)
+                        result.splinePoints.push_back(sketch.addPoint(span.pts[i], span.construction));
+                    result.splinePoints.push_back(end);
                 }
-                chainPts[n] = sketch.addPoint(shiftedLines.back().second, chain.back().construction, false);
-                for (std::size_t i = 0; i < n; ++i) {
-                    created.push_back(sketch.addLine(chainPts[i], chainPts[i + 1], chain[i].construction));
-                }
-                return created;
             }
+            result.id = sketch.allocateEntityId();
+            created.push_back(result.id);
+            sketch.curvesMut().push_back(std::move(result));
+            start = end;
         }
     }
-
-    // Per-curve offset (Circles, Arcs, Ellipses, Splines, or disjoint mixed curves)
-    for (int cid : curveIds) {
-        const SketchCurveEntity* cvPtr = sketch.findCurve(cid);
-        if (!cvPtr) continue;
-        const SketchCurveEntity cv = *cvPtr;
-        switch (cv.type) {
-            case SketchCurveType::LineSegment: {
-                const Vec2 a = sketch.findPoint(cv.p1)->pos;
-                const Vec2 b = sketch.findPoint(cv.p2)->pos;
-                const Vec2 u = (b - a).normalized();
-                const Vec2 n{-u.y, u.x};
-                const int nl = sketch.addLineSegment(a + n * offsetMm, b + n * offsetMm, cv.construction);
-                if (nl > 0) created.push_back(nl);
-                break;
-            }
-            case SketchCurveType::Circle: {
-                const Vec2 c = sketch.findPoint(cv.p1)->pos;
-                const double nr = cv.radius + offsetMm;
-                if (nr > 1e-5) {
-                    const int nc = sketch.addCircle(c, nr, cv.construction);
-                    if (nc > 0) created.push_back(nc);
-                }
-                break;
-            }
-            case SketchCurveType::Arc: {
-                const Vec2 c = sketch.findPoint(cv.p1)->pos;
-                const Vec2 s = sketch.findPoint(cv.p2)->pos;
-                const Vec2 e = sketch.findPoint(cv.p3)->pos;
-                const double nr = cv.radius + offsetMm;
-                if (nr > 1e-5) {
-                    const Vec2 ns = c + (s - c).normalized() * nr;
-                    const Vec2 ne = c + (e - c).normalized() * nr;
-                    const int na = sketch.addArcCenterEndpoints(c, ns, ne, cv.construction);
-                    if (na > 0) created.push_back(na);
-                }
-                break;
-            }
-            case SketchCurveType::Ellipse: {
-                const Vec2 c = sketch.findPoint(cv.p1)->pos;
-                const double na = cv.radius + offsetMm;
-                const double nb = cv.minorRadius + offsetMm;
-                if (na > 1e-5 && nb > 1e-5) {
-                    const int ne = sketch.addEllipse(c, na, nb, cv.rotationRad, cv.construction);
-                    if (ne > 0) created.push_back(ne);
-                }
-                break;
-            }
-            case SketchCurveType::Spline: {
-                std::vector<Vec2> origPts;
-                for (int pid : cv.splinePoints) {
-                    if (const auto* p = sketch.findPoint(pid)) origPts.push_back(p->pos);
-                }
-                if (origPts.size() >= 2) {
-                    std::vector<Vec2> offPts;
-                    offPts.reserve(origPts.size());
-                    for (std::size_t i = 0; i < origPts.size(); ++i) {
-                        const double u = static_cast<double>(i) / static_cast<double>(origPts.size() - 1);
-                        Vec2 tang;
-                        evalCatmullRomSpline(origPts, u, &tang);
-                        const Vec2 n = Vec2{-tang.y, tang.x}.normalized();
-                        offPts.push_back(origPts[i] + n * offsetMm);
-                    }
-                    const int ns = sketch.addSpline(offPts, cv.construction);
-                    if (ns > 0) created.push_back(ns);
-                }
-                break;
-            }
-        }
+    for (const auto& c : closedConics) {
+        const Vec2 center = sketch.findPoint(c.p1)->pos;
+        created.push_back(c.type == SketchCurveType::Circle ? sketch.addCircle(center, c.radius, c.construction) :
+            sketch.addEllipse(center, c.radius, c.minorRadius, c.rotationRad, c.construction));
     }
-
     return created;
 }
 
@@ -4167,128 +4787,42 @@ std::vector<int> SketchSolverAndTools::mirrorEntities(Sketch& sketch, const std:
     };
 
     std::map<int, int> mirroredPoints;
-    auto getOrCreateMirroredPoint = [&](int origPtId) -> int {
-        auto it = mirroredPoints.find(origPtId);
-        if (it != mirroredPoints.end()) {
-            return it->second;
-        }
-        const SketchPointEntity* origPt = sketch.findPoint(origPtId);
-        if (!origPt) return 0;
-        const int newPtId = sketch.addPoint(reflectUV(origPt->pos), origPt->construction, false);
-        mirroredPoints[origPtId] = newPtId;
-
-        SketchConstraint sym;
-        sym.kind = SketchConstraintKind::Symmetric;
-        sym.entityA = origPtId;
-        sym.entityB = newPtId;
-        sym.entityC = mirrorLineCurveId;
-        sym.entityAIsPoint = true;
-        sym.entityBIsPoint = true;
-        sketch.addConstraint(sym);
-        return newPtId;
-    };
-
+    std::set<int> seen;
     for (int cid : curveIds) {
-        if (cid == mirrorLineCurveId) continue;
-        const SketchCurveEntity* cvPtr = sketch.findCurve(cid);
-        if (!cvPtr) continue;
-        const SketchCurveEntity cv = *cvPtr;
-
-        switch (cv.type) {
-            case SketchCurveType::LineSegment: {
-                const int np1 = getOrCreateMirroredPoint(cv.p1);
-                const int np2 = getOrCreateMirroredPoint(cv.p2);
-                const int nl = sketch.addLine(np1, np2, cv.construction);
-                if (nl > 0) created.push_back(nl);
-                break;
+        if (cid == mirrorLineCurveId || !seen.insert(cid).second) continue;
+        const auto* source = sketch.findCurve(cid);
+        if (!source || !hasCurvePoints(sketch, *source)) continue;
+        SketchCurveEntity copy = *source;
+        bool valid = copy.p1 > 0;
+        visitCurvePointIds(copy, [&](int pid) {
+            const auto* p = sketch.findPoint(pid);
+            if (!p || !finiteUV(reflectUV(p->pos))) valid = false;
+        });
+        if (!valid) continue;
+        const bool ellipse = copy.type == SketchCurveType::Ellipse;
+        visitCurvePointIds(copy, [&](int& pid) {
+            auto [it, isNew] = mirroredPoints.try_emplace(pid, 0);
+            if (isNew) {
+                const auto* p = sketch.findPoint(pid);
+                it->second = sketch.addPoint(reflectUV(p->pos), p->construction);
+                if (!ellipse)
+                    sketch.addConstraint({0, SketchConstraintKind::Symmetric, pid, it->second,
+                                          mirrorLineCurveId, true, true});
             }
-            case SketchCurveType::Circle: {
-                const int ncPt = getOrCreateMirroredPoint(cv.p1);
-                const int tempCirc = sketch.addCircle(sketch.findPoint(ncPt)->pos, cv.radius, cv.construction);
-                if (tempCirc > 0) {
-                    SketchCurveEntity* newCv = sketch.findCurve(tempCirc);
-                    const int orphanCtr = newCv->p1;
-                    newCv->p1 = ncPt;
-                    cleanupOrphanPoints(sketch, {orphanCtr});
-
-                    SketchConstraint eqR;
-                    eqR.kind = SketchConstraintKind::EqualRadius;
-                    eqR.entityA = cid;
-                    eqR.entityB = tempCirc;
-                    eqR.entityAIsPoint = false;
-                    eqR.entityBIsPoint = false;
-                    sketch.addConstraint(eqR);
-                    created.push_back(tempCirc);
-                }
-                break;
-            }
-            case SketchCurveType::Arc: {
-                // Mirroring across a line reverses orientation, so swap p2 and p3 to preserve CCW convention!
-                const int ncPt = getOrCreateMirroredPoint(cv.p1);
-                const int nsPt = getOrCreateMirroredPoint(cv.p3);
-                const int nePt = getOrCreateMirroredPoint(cv.p2);
-                const int tempArc = sketch.addArcCenterEndpoints(
-                    sketch.findPoint(ncPt)->pos,
-                    sketch.findPoint(nsPt)->pos,
-                    sketch.findPoint(nePt)->pos,
-                    cv.construction);
-                if (tempArc > 0) {
-                    SketchCurveEntity* newCv = sketch.findCurve(tempArc);
-                    const int oc = newCv->p1;
-                    const int os = newCv->p2;
-                    const int oe = newCv->p3;
-                    newCv->p1 = ncPt;
-                    newCv->p2 = nsPt;
-                    newCv->p3 = nePt;
-                    cleanupOrphanPoints(sketch, {oc, os, oe});
-
-                    SketchConstraint eqR;
-                    eqR.kind = SketchConstraintKind::EqualRadius;
-                    eqR.entityA = cid;
-                    eqR.entityB = tempArc;
-                    eqR.entityAIsPoint = false;
-                    eqR.entityBIsPoint = false;
-                    sketch.addConstraint(eqR);
-                    created.push_back(tempArc);
-                }
-                break;
-            }
-            case SketchCurveType::Ellipse: {
-                const int ncPt = getOrCreateMirroredPoint(cv.p1);
-                const double mirroredRot = 2.0 * axisAngle - cv.rotationRad;
-                const int tempElips = sketch.addEllipse(
-                    sketch.findPoint(ncPt)->pos, cv.radius, cv.minorRadius, mirroredRot, cv.construction);
-                if (tempElips > 0) {
-                    SketchCurveEntity* newCv = sketch.findCurve(tempElips);
-                    const int oc = newCv->p1;
-                    newCv->p1 = ncPt;
-                    cleanupOrphanPoints(sketch, {oc});
-                    created.push_back(tempElips);
-                }
-                break;
-            }
-            case SketchCurveType::Spline: {
-                std::vector<int> newSplinePts;
-                newSplinePts.reserve(cv.splinePoints.size());
-                std::vector<Vec2> dummyUV;
-                for (int pid : cv.splinePoints) {
-                    const int mpid = getOrCreateMirroredPoint(pid);
-                    newSplinePts.push_back(mpid);
-                    dummyUV.push_back(sketch.findPoint(mpid)->pos);
-                }
-                const int tempSp = sketch.addSpline(dummyUV, cv.construction);
-                if (tempSp > 0) {
-                    SketchCurveEntity* newCv = sketch.findCurve(tempSp);
-                    const std::vector<int> orphans = newCv->splinePoints;
-                    newCv->splinePoints = newSplinePts;
-                    newCv->p1 = newSplinePts.front();
-                    newCv->p2 = newSplinePts.back();
-                    cleanupOrphanPoints(sketch, orphans);
-                    created.push_back(tempSp);
-                }
-                break;
-            }
+            pid = it->second;
+        });
+        // Reflection flips orientation. Store the same finite span CCW.
+        if (copy.type == SketchCurveType::Arc) std::swap(copy.p2, copy.p3);
+        if (ellipse) copy.rotationRad = 2.0 * axisAngle - copy.rotationRad;
+        copy.id = sketch.allocateEntityId();
+        if (ellipse) {
+            // The curve-level constraint also reflects the center and angle.
+            sketch.addConstraint({0, SketchConstraintKind::Symmetric, cid, copy.id, mirrorLineCurveId, false, false});
+        } else if (copy.type == SketchCurveType::Circle || copy.type == SketchCurveType::Arc) {
+            sketch.addConstraint({0, SketchConstraintKind::EqualRadius, cid, copy.id, 0, false, false});
         }
+        created.push_back(copy.id);
+        sketch.curvesMut().push_back(std::move(copy));
     }
 
     return created;
@@ -4530,7 +5064,8 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
                 return Result<int>::failure(ErrorCode::InvalidInput, "所选草图点不存在或已被删除");
             }
         } else {
-            if (!sketch.findCurve(id)) {
+            const auto* cv = sketch.findCurve(id);
+            if (!cv || !hasCurvePoints(sketch, *cv)) {
                 return Result<int>::failure(ErrorCode::InvalidInput, "所选草图曲线不存在或已被删除");
             }
         }
@@ -4643,16 +5178,16 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
 
         case SketchConstraintKind::Tangent: {
             if (picks.size() != 2 || picks[0].second || picks[1].second) {
-                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 2 条曲线（直线与圆/圆弧/椭圆，或两个圆/圆弧）");
+                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 2 条曲线（直线、圆、圆弧或椭圆）");
             }
             const int idA = picks[0].first;
             const int idB = picks[1].first;
             const bool valid =
                 (isLineCurve(idA) && hasCenterCurve(idB)) ||
                 (hasCenterCurve(idA) && isLineCurve(idB)) ||
-                (isCircOrArcCurve(idA) && isCircOrArcCurve(idB));
+                (hasCenterCurve(idA) && hasCenterCurve(idB));
             if (!valid) {
-                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 1 条直线与 1 个圆/圆弧/椭圆，或 2 个圆/圆弧");
+                return Result<int>::failure(ErrorCode::InvalidInput, "相切约束需要选择 1 条直线与 1 个圆/圆弧/椭圆，或 2 个圆/圆弧/椭圆");
             }
             SketchConstraint c;
             c.kind = SketchConstraintKind::Tangent;
@@ -4734,7 +5269,7 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
         case SketchConstraintKind::EqualRadius: {
             if (picks.size() != 2 || picks[0].second || picks[1].second ||
                 !hasCenterCurve(picks[0].first) || !hasCenterCurve(picks[1].first)) {
-                return Result<int>::failure(ErrorCode::InvalidInput, "等半径约束需要选择 2 个圆或圆弧");
+                return Result<int>::failure(ErrorCode::InvalidInput, "等半径约束需要选择 2 个圆、圆弧或椭圆");
             }
             SketchConstraint c;
             c.kind = SketchConstraintKind::EqualRadius;
@@ -4750,7 +5285,7 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
             if (picks.size() != 3) {
                 return Result<int>::failure(
                     ErrorCode::InvalidInput,
-                    "对称约束需要依次选择 3 个对象：2 个对称对象（点/直线/圆弧）与 1 条对称中心线（或中心点）");
+                    "对称约束需要依次选择 3 个对象：2 个对称对象（点/直线/圆/圆弧/椭圆）与 1 条对称中心线（或中心点）");
             }
             std::vector<int> ptIds;
             std::vector<int> lineIds;
@@ -4760,7 +5295,7 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
                     ptIds.push_back(id);
                 } else if (isLineCurve(id)) {
                     lineIds.push_back(id);
-                } else if (isCircOrArcCurve(id)) {
+                } else if (hasCenterCurve(id)) {
                     circIds.push_back(id);
                 }
             }
@@ -4779,7 +5314,8 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
                 c.entityC = ptIds[2];
                 c.entityAIsPoint = true;
                 c.entityBIsPoint = true;
-            } else if (circIds.size() == 2 && lineIds.size() == 1) {
+            } else if (circIds.size() == 2 && lineIds.size() == 1 &&
+                       isCircOrArcCurve(circIds[0]) == isCircOrArcCurve(circIds[1])) {
                 c.entityA = circIds[0];
                 c.entityB = circIds[1];
                 c.entityC = lineIds[0];
@@ -4794,7 +5330,7 @@ Result<int> SketchSolverAndTools::applyInteractiveConstraint(
             } else {
                 return Result<int>::failure(
                     ErrorCode::InvalidInput,
-                    "对称约束仅支持：(2个点 + 1条对称轴直线)、(3个点)、(2条直线 + 第3条对称轴直线) 或 (2个圆/圆弧 + 1条对称轴直线)");
+                    "对称约束支持 3 个点，或 2 个点、2 条直线、2 个圆/圆弧、2 个椭圆与 1 条对称轴直线");
             }
             lastAddedId = sketch.addConstraint(c);
             break;
@@ -4904,10 +5440,14 @@ gp_Pln sketchPlane(const CoordinateSystem& frame) {
 TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const gp_Ax3& axes) {
     const CoordinateSystem& frame = sketch.plane();
     const gp_Dir zDir = axes.Direction(), xDir = axes.XDirection();
+    auto point = [&](int id) -> const SketchPointEntity* {
+        const auto* p = sketch.findPoint(id);
+        return p && std::isfinite(p->pos.x) && std::isfinite(p->pos.y) ? p : nullptr;
+    };
     switch (cv.type) {
         case SketchCurveType::LineSegment: {
-            const auto* p1 = sketch.findPoint(cv.p1);
-            const auto* p2 = sketch.findPoint(cv.p2);
+            const auto* p1 = point(cv.p1);
+            const auto* p2 = point(cv.p2);
             if (!p1 || !p2) break;
             const gp_Pnt gp1 = toGpPnt(frame.toWorld(p1->pos));
             const gp_Pnt gp2 = toGpPnt(frame.toWorld(p2->pos));
@@ -4923,8 +5463,8 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
         }
 
         case SketchCurveType::Circle: {
-            const auto* ctr = sketch.findPoint(cv.p1);
-            if (!ctr || cv.radius <= 1e-6) break;
+            const auto* ctr = point(cv.p1);
+            if (!ctr || !std::isfinite(cv.radius) || cv.radius <= 1e-6) break;
             const gp_Pnt gpC = toGpPnt(frame.toWorld(ctr->pos));
             const gp_Circ circ(gp_Ax2(gpC, zDir, xDir), cv.radius);
             BRepBuilderAPI_MakeEdge me(circ);
@@ -4935,15 +5475,18 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
         }
 
         case SketchCurveType::Arc: {
-            const auto* ctr = sketch.findPoint(cv.p1);
-            const auto* sPt = sketch.findPoint(cv.p2);
-            const auto* ePt = sketch.findPoint(cv.p3);
-            if (!ctr || !sPt || !ePt || cv.radius <= 1e-6) break;
+            const auto* ctr = point(cv.p1);
+            const auto* sPt = point(cv.p2);
+            const auto* ePt = point(cv.p3);
+            if (!ctr || !sPt || !ePt || !std::isfinite(cv.radius) || cv.radius <= 1e-6 ||
+                (sPt->pos - ctr->pos).length() <= Precision::Confusion() ||
+                (ePt->pos - ctr->pos).length() <= Precision::Confusion()) break;
             const double aS = std::atan2(sPt->pos.y - ctr->pos.y, sPt->pos.x - ctr->pos.x);
             const double aE = std::atan2(ePt->pos.y - ctr->pos.y, ePt->pos.x - ctr->pos.x);
-            const double sweep = ccwSweepRad(aS, aE);
+            const double sweep = wrapTwoPi(aE - aS);
 
-            if ((sPt->pos - ePt->pos).length() <= 1e-5 || sweep >= kTwoPi - 1e-5) {
+            // An angular tolerance alone can close a sizeable gap on a large arc.
+            if ((sPt->pos - ePt->pos).length() <= Precision::Confusion()) {
                 const gp_Pnt gpC = toGpPnt(frame.toWorld(ctr->pos));
                 const gp_Circ circ(gp_Ax2(gpC, zDir, xDir), cv.radius);
                 BRepBuilderAPI_MakeEdge me(circ);
@@ -4951,6 +5494,7 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
                     return me.Edge();
                 }
             } else {
+                if (sweep == 0.0) break;
                 const double aMid = aS + 0.5 * sweep;
                 const double rEff = 0.5 * ((sPt->pos - ctr->pos).length() + (ePt->pos - ctr->pos).length());
                 const Vec2 midUV = ctr->pos + Vec2{rEff * std::cos(aMid), rEff * std::sin(aMid)};
@@ -4980,8 +5524,9 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
         }
 
         case SketchCurveType::Ellipse: {
-            const auto* ctr = sketch.findPoint(cv.p1);
-            if (!ctr || cv.radius <= 1e-6 || cv.minorRadius <= 1e-6) break;
+            const auto* ctr = point(cv.p1);
+            if (!ctr || !std::isfinite(cv.radius) || !std::isfinite(cv.minorRadius) ||
+                !std::isfinite(cv.rotationRad) || cv.radius <= 1e-6 || cv.minorRadius <= 1e-6) break;
             double maj = cv.radius;
             double min = cv.minorRadius;
             double rot = cv.rotationRad;
@@ -5003,12 +5548,10 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
         case SketchCurveType::Spline: {
             std::vector<gp_Pnt> worldPts;
             for (int pid : cv.splinePoints) {
-                if (const auto* pt = sketch.findPoint(pid)) {
-                    const gp_Pnt wp = toGpPnt(frame.toWorld(pt->pos));
-                    if (worldPts.empty() || wp.Distance(worldPts.back()) > 1e-6) {
-                        worldPts.push_back(wp);
-                    }
-                }
+                const auto* pt = point(pid);
+                if (!pt) return {};
+                const gp_Pnt wp = toGpPnt(frame.toWorld(pt->pos));
+                if (worldPts.empty() || wp.Distance(worldPts.back()) > 1e-6) worldPts.push_back(wp);
             }
             if (worldPts.size() < 2) break;
             bool periodic = false;
@@ -5035,32 +5578,46 @@ TopoDS_Edge profileEdge(const Sketch& sketch, const SketchCurveEntity& cv, const
     return {};
 }
 
-occ::handle<NCollection_HSequence<TopoDS_Shape>> profileEdges(const Sketch& sketch, bool skipInvalid = false) {
-    occ::handle<NCollection_HSequence<TopoDS_Shape>> edges = new NCollection_HSequence<TopoDS_Shape>();
+struct ProfileInput {
+    std::vector<std::pair<int, TopoDS_Edge>> edges;
+    std::string warning;
+};
+
+ProfileInput profileEdges(const Sketch& sketch, bool skipInvalid = false) {
+    ProfileInput input;
     const gp_Ax3 axes = sketchPlane(sketch.plane()).Position();
+    int invalid = 0, firstInvalid = 0;
     for (const auto& cv : sketch.curves()) {
         if (cv.construction) continue;
         try {
             const auto edge = profileEdge(sketch, cv, axes);
-            if (!edge.IsNull()) edges->Append(edge);
+            if (!edge.IsNull()) {
+                input.edges.emplace_back(cv.id, edge);
+                continue;
+            }
         } catch (const Standard_Failure&) {
             if (!skipInvalid) throw;
         }
+        if (++invalid == 1) firstInvalid = cv.id;
     }
-    return edges;
+    if (invalid) input.warning = "Warning: skipped " + std::to_string(invalid) +
+        " invalid non-construction curve(s), first curve ID " + std::to_string(firstInvalid) + ". ";
+    return input;
 }
 
-} // namespace
-
-Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sketch, bool requireClosedFace) {
+Result<BrepBody> buildProfile(const Sketch& sketch, bool requireClosedFace, const ProfileInput* existing = nullptr) {
     try {
+        // The splitter fallback reuses the original edges to retain source identities.
+        const auto generated = existing ? ProfileInput{} : profileEdges(sketch);
+        const auto& input = existing ? *existing : generated;
         const gp_Pln sketchPln = sketchPlane(sketch.plane());
         const gp_Pnt origin = sketchPln.Location();
-        auto edgeSeq = profileEdges(sketch);
-
-        if (edgeSeq->IsEmpty()) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sketch has no non-construction profile curves");
+        std::string warning = input.warning;
+        if (input.edges.empty()) {
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, warning + "Sketch has no non-construction profile curves");
         }
+        occ::handle<NCollection_HSequence<TopoDS_Shape>> edgeSeq = new NCollection_HSequence<TopoDS_Shape>();
+        for (const auto& [id, edge] : input.edges) edgeSeq->Append(edge);
 
         occ::handle<NCollection_HSequence<TopoDS_Shape>> wireSeq =
             ShapeAnalysis_FreeBounds::ConnectEdgesToWires(edgeSeq, 1e-3, false);
@@ -5070,10 +5627,12 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
 
         std::vector<TopoDS_Wire> closedWires;
         std::vector<TopoDS_Wire> allWires;
+        std::size_t connectedEdges = 0;
         for (int i = 1; i <= wireSeq->Length(); ++i) {
             const TopoDS_Wire w = TopoDS::Wire(wireSeq->Value(i));
             if (w.IsNull()) continue;
             allWires.push_back(w);
+            for (TopExp_Explorer e(w, TopAbs_EDGE); e.More(); e.Next()) ++connectedEdges;
 
             bool isClosed = BRep_Tool::IsClosed(w);
             if (!isClosed) {
@@ -5089,12 +5648,14 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
             }
         }
 
+        if (connectedEdges < input.edges.size())
+            warning += "Warning: some non-construction edges could not be connected into wires. ";
         if (!requireClosedFace) {
             if (allWires.empty()) {
                 return Result<BrepBody>::failure(ErrorCode::InvalidOutput, "No valid wires constructed");
             }
             if (allWires.size() == 1) {
-                return Result<BrepBody>::success(BrepBody(allWires.front()));
+                return Result<BrepBody>::success(BrepBody(allWires.front()), warning);
             }
             TopoDS_Compound comp;
             BRep_Builder builder;
@@ -5102,12 +5663,15 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
             for (const TopoDS_Wire& w : allWires) {
                 builder.Add(comp, w);
             }
-            return Result<BrepBody>::success(BrepBody(comp));
+            return Result<BrepBody>::success(BrepBody(comp), warning);
         }
 
         if (closedWires.empty()) {
-            return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Sketch contains no closed profile loop");
+            return Result<BrepBody>::failure(ErrorCode::InvalidInput, warning + "Sketch contains no closed profile loop");
         }
+        if (closedWires.size() != allWires.size())
+            warning += "Warning: omitted " + std::to_string(allWires.size() - closedWires.size()) +
+                       " open non-construction contour(s) from the face. Check for missing inner cutouts. ";
 
         struct LoopRecord {
             TopoDS_Wire positiveWire;
@@ -5129,7 +5693,7 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
             GProp_GProps props;
             BRepGProp::SurfaceProperties(fixedSingle, props);
             const double area = std::abs(props.Mass());
-            if (area <= 1e-7) continue;
+            if (!std::isfinite(area) || area <= 1e-7) continue;
 
             gp_Pnt samplePt = origin;
             TopExp_Explorer expE(fixedSingle, TopAbs_EDGE);
@@ -5146,6 +5710,8 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
         if (loops.empty()) {
             return Result<BrepBody>::failure(ErrorCode::DegenerateGeometry, "Closed sketch wires have zero planar area");
         }
+        if (loops.size() != closedWires.size())
+            warning += "Warning: omitted degenerate or invalid closed sketch contour(s). ";
 
         // Sort closed loops largest-area first for outer / hole / island containment hierarchy
         std::sort(loops.begin(), loops.end(),
@@ -5166,6 +5732,7 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
         }
 
         std::vector<TopoDS_Face> builtFaces;
+        std::size_t builtWires = 0;
         for (std::size_t i = 0; i < nLoops; ++i) {
             if (depth[i] % 2 != 0) {
                 continue; // Odd depth = interior hole loop
@@ -5186,6 +5753,7 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
                 fixer.FixOrientationMode() = 1;
                 fixer.Perform();
                 const TopoDS_Shape fixedShape = fixer.Result();
+                for (TopExp_Explorer wire(fixedShape, TopAbs_WIRE); wire.More(); wire.Next()) ++builtWires;
                 for (TopExp_Explorer expF(fixedShape, TopAbs_FACE); expF.More(); expF.Next()) {
                     builtFaces.push_back(TopoDS::Face(expF.Current()));
                 }
@@ -5195,8 +5763,10 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
         if (builtFaces.empty()) {
             return Result<BrepBody>::failure(ErrorCode::InvalidOutput, "Failed to build planar profile face");
         }
+        if (builtWires < loops.size())
+            warning += "Warning: face construction dropped sketch contours. Check for missing inner cutouts. ";
         if (builtFaces.size() == 1) {
-            return Result<BrepBody>::success(BrepBody(builtFaces.front()));
+            return Result<BrepBody>::success(BrepBody(builtFaces.front()), warning);
         }
 
         TopoDS_Compound comp;
@@ -5205,15 +5775,13 @@ Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sket
         for (const TopoDS_Face& f : builtFaces) {
             builder.Add(comp, f);
         }
-        return Result<BrepBody>::success(BrepBody(comp));
+        return Result<BrepBody>::success(BrepBody(comp), warning);
     } catch (const Standard_Failure& ex) {
         return Result<BrepBody>::failure(
             ErrorCode::InvalidOutput,
             std::string("OCCT profile construction exception: ") + (ex.GetMessageString() ? ex.GetMessageString() : ""));
     }
 }
-
-namespace {
 
 std::vector<Vec2> sampleWireUV(const CoordinateSystem& frame, const TopoDS_Face& face,
                                const TopoDS_Wire& wire) {
@@ -5229,6 +5797,7 @@ std::vector<Vec2> sampleWireUV(const CoordinateSystem& frame, const TopoDS_Face&
         if (edge.Orientation() == TopAbs_REVERSED) std::swap(start, end);
         for (int i = 0; i < steps; ++i) {
             const Vec2 uv = frame.projectToUV(fromGpPnt(curve.Value(start + (end - start) * i / steps)));
+            if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return {};
             if (polygon.empty() || (uv - polygon.back()).lengthSq() > 1e-16) polygon.push_back(uv);
         }
     }
@@ -5268,10 +5837,11 @@ std::optional<SketchClosedRegion> describeRegion(const CoordinateSystem& plane, 
     BRepGProp::SurfaceProperties(face, props);
     SketchClosedRegion region;
     region.areaMm2 = std::abs(props.Mass());
-    if (region.areaMm2 <= Precision::SquareConfusion()) return {};
+    if (!std::isfinite(region.areaMm2) || region.areaMm2 <= Precision::SquareConfusion()) return {};
     const auto interior = regionInterior(face, props.CentreOfMass(), plane, region.areaMm2);
     if (!interior) return {};
     region.interiorPointUV = plane.projectToUV(fromGpPnt(*interior));
+    if (!std::isfinite(region.interiorPointUV.x) || !std::isfinite(region.interiorPointUV.y)) return {};
     const TopoDS_Wire outer = BRepTools::OuterWire(face);
     if (outer.IsNull()) return {};
     region.outerPolygonUV = sampleWireUV(plane, face, outer);
@@ -5280,13 +5850,106 @@ std::optional<SketchClosedRegion> describeRegion(const CoordinateSystem& plane, 
         const auto hole = TopoDS::Wire(it.Current());
         if (hole.IsSame(outer) || hole.Orientation() == TopAbs_INTERNAL) continue;
         auto polygon = sampleWireUV(plane, face, hole);
-        if (polygon.size() >= 3) region.holePolygonsUV.push_back(std::move(polygon));
+        if (polygon.size() < 3) return {};
+        region.holePolygonsUV.push_back(std::move(polygon));
     }
     region.planarFace = BrepBody(face);
     return region;
 }
 
+// A sketch edge can be split between several bounded regions. Track the pieces,
+// ignoring edge traversal for lookup but retaining it in the region key (e.g.
+// two half-discs use the same circle and diameter in different directions).
+class RegionSources {
+    struct Fragment {
+        int curveId;
+        bool used = false;
+    };
+    std::unordered_map<TopoDS_Shape, Fragment> fragments;
+    std::unordered_map<const Geom_Curve*, int> curveIds;
+    std::set<int> usedByGeometry;
+    bool unidentified = false;
+
+    static const Geom_Curve* geometry(const TopoDS_Edge& edge) {
+        TopLoc_Location location;
+        double first, last;
+        return BRep_Tool::Curve(edge, location, first, last).get();
+    }
+
+    SketchRegionDetails::Boundary boundary(const TopoDS_Wire& wire) {
+        SketchRegionDetails::Boundary result;
+        for (TopExp_Explorer it(wire, TopAbs_EDGE); it.More(); it.Next()) {
+            const auto edge = TopoDS::Edge(it.Current());
+            if (edge.Orientation() == TopAbs_INTERNAL || edge.Orientation() == TopAbs_EXTERNAL) continue;
+            int id = 0;
+            if (auto f = fragments.find(edge.Oriented(TopAbs_FORWARD)); f != fragments.end()) {
+                f->second.used = true;
+                id = f->second.curveId;
+            } else if (auto c = curveIds.find(geometry(edge)); c != curveIds.end()) {
+                // FreeBounds can rebuild vertices and copy the edge while
+                // preserving the original supporting curve.
+                id = c->second;
+                usedByGeometry.insert(id);
+            } else {
+                unidentified = true;
+            }
+            result.emplace_back(id, edge.Orientation() == TopAbs_REVERSED);
+        }
+        std::sort(result.begin(), result.end());
+        // Moving a circular seam across a split point can change how many
+        // fragments represent the same directed source arc.
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    }
+
+public:
+    RegionSources(const ProfileInput& input, BRepAlgoAPI_Splitter* splitter) {
+        for (const auto& [id, edge] : input.edges) {
+            if (const auto* curve = geometry(edge)) curveIds.emplace(curve, id);
+            bool split = false;
+            if (splitter) {
+                for (const auto& piece : splitter->Modified(edge)) {
+                    if (piece.ShapeType() != TopAbs_EDGE) continue;
+                    fragments.emplace(piece.Oriented(TopAbs_FORWARD), Fragment{id});
+                    split = true;
+                }
+            }
+            if (!split) fragments.emplace(edge.Oriented(TopAbs_FORWARD), Fragment{id});
+        }
+    }
+
+    void identify(SketchRegionDetails& details) {
+        const auto face = TopoDS::Face(details.region.planarFace.shape());
+        const auto outer = BRepTools::OuterWire(face);
+        auto& key = details.topologyKey;
+        key.push_back(boundary(outer));
+        for (TopExp_Explorer it(face, TopAbs_WIRE); it.More(); it.Next()) {
+            const auto hole = TopoDS::Wire(it.Current());
+            if (!hole.IsSame(outer) && hole.Orientation() != TopAbs_INTERNAL) key.push_back(boundary(hole));
+        }
+        std::sort(key.begin() + 1, key.end());
+    }
+
+    std::string warning(bool checkUnused) const {
+        int firstUnused = 0;
+        if (checkUnused) {
+            for (const auto& [piece, fragment] : fragments)
+                if (!fragment.used && !usedByGeometry.contains(fragment.curveId) &&
+                    (!firstUnused || fragment.curveId < firstUnused)) firstUnused = fragment.curveId;
+        }
+        std::string message;
+        if (firstUnused) message = "Warning: open or unused non-construction geometry (curve ID " +
+            std::to_string(firstUnused) + ") excluded from closed regions. Check for missing inner cutouts. ";
+        if (unidentified) message += "Warning: some region edges have no source curve ID. ";
+        return message;
+    }
+};
+
 } // namespace
+
+Result<BrepBody> SketchSolverAndTools::buildProfileFaceOrWire(const Sketch& sketch, bool requireClosedFace) {
+    return buildProfile(sketch, requireClosedFace);
+}
 
 std::vector<int> SketchSolverAndTools::intersect3DBodyWithSketchPlane(Sketch& sketch, const BrepBody& body) {
     if (body.isNull()) return {};
@@ -5312,34 +5975,47 @@ std::vector<int> SketchSolverAndTools::intersect3DBodyWithSketchPlane(Sketch& sk
     return ids;
 }
 
-std::vector<SketchClosedRegion> SketchSolverAndTools::extractClosedRegions(const Sketch& sketch) {
-    std::vector<SketchClosedRegion> regions;
-    auto collect = [&](const TopoDS_Shape& shape, const std::vector<gp_Pnt>& corners) {
+Result<std::vector<SketchRegionDetails>> SketchSolverAndTools::analyzeClosedRegions(const Sketch& sketch) {
+    using Analysis = Result<std::vector<SketchRegionDetails>>;
+    std::vector<SketchRegionDetails> regions;
+    ProfileInput input;
+    std::string warning;
+    auto collect = [&](const TopoDS_Shape& shape, const std::vector<gp_Pnt>& corners,
+                       BRepAlgoAPI_Splitter* splitter) {
+        RegionSources sources(input, splitter);
+        bool invalid = false;
         for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
             const auto face = TopoDS::Face(it.Current());
             const bool exterior = std::any_of(corners.begin(), corners.end(), [&](const gp_Pnt& p) {
                 const auto state = BRepClass_FaceClassifier(face, p, 1e-6).State();
                 return state == TopAbs_IN || state == TopAbs_ON;
             });
-            if (!exterior) {
-                if (auto region = describeRegion(sketch.plane(), face)) regions.push_back(std::move(*region));
+            if (exterior) continue;
+            if (auto region = describeRegion(sketch.plane(), face)) {
+                regions.push_back({std::move(*region), {}});
+                sources.identify(regions.back());
+            } else {
+                invalid = true;
             }
         }
+        if (invalid) warning += "Warning: some bounded faces could not be represented as sketch regions. ";
+        warning += sources.warning(splitter != nullptr);
     };
     try {
-        const auto edges = profileEdges(sketch, true);
-        if (edges->IsEmpty()) return {};
+        input = profileEdges(sketch, true);
+        if (input.edges.empty())
+            return Analysis::failure(ErrorCode::InvalidInput, input.warning + "No valid non-construction profile curves");
+        warning = input.warning;
         const gp_Pln plane = sketchPlane(sketch.plane());
         gp_Trsf toUV;
         toUV.SetTransformation(plane.Position());
         Bnd_Box bounds;
         NCollection_List<TopoDS_Shape> tools;
-        for (int i = 1; i <= edges->Length(); ++i) {
-            const auto& edge = edges->Value(i);
+        for (const auto& [id, edge] : input.edges) {
             tools.Append(edge);
             BRepBndLib::AddOptimal(edge.Moved(TopLoc_Location(toUV)), bounds, false, false);
         }
-        if (bounds.IsVoid()) return {};
+        if (bounds.IsVoid()) return Analysis::failure(ErrorCode::InvalidInput, "Empty profile bounds");
         double u0, v0, z0, u1, v1, z1;
         bounds.Get(u0, v0, z0, u1, v1, z1);
         const double margin = std::max(25.0, 0.35 * std::hypot(u1 - u0, v1 - v0));
@@ -5353,6 +6029,8 @@ std::vector<SketchClosedRegion> SketchSolverAndTools::extractClosedRegions(const
         splitter.SetArguments(arguments);
         splitter.SetTools(tools);
         splitter.SetRunParallel(false);
+        splitter.SetNonDestructive(true);
+        splitter.SetToFillHistory(true);
         splitter.SetFuzzyValue(1e-4);
         splitter.Build();
         if (splitter.IsDone() && !splitter.Shape().IsNull()) {
@@ -5360,37 +6038,62 @@ std::vector<SketchClosedRegion> SketchSolverAndTools::extractClosedRegions(const
             for (double u : {u0 + 1e-3, u1 - 1e-3})
                 for (double v : {v0 + 1e-3, v1 - 1e-3})
                     corners.push_back(toGpPnt(sketch.plane().toWorld({u, v})));
-            collect(splitter.Shape(), corners);
+            collect(splitter.Shape(), corners, &splitter);
         }
     } catch (const Standard_Failure&) { regions.clear(); }
     if (regions.empty()) {
-        const auto profile = buildProfileFaceOrWire(sketch, true);
-        if (profile.ok()) {
-            try { collect(profile.value->shape(), {}); }
-            catch (const Standard_Failure&) { return {}; }
+        try {
+            const auto profile = buildProfile(sketch, true, &input);
+            if (!profile.ok()) return Analysis::failure(profile.code, profile.message);
+            warning = profile.message;
+            collect(profile.value->shape(), {}, nullptr);
+        } catch (const Standard_Failure& ex) {
+            return Analysis::failure(ErrorCode::InvalidOutput,
+                ex.GetMessageString() ? ex.GetMessageString() : "Failed to extract closed sketch regions");
         }
     }
-    auto key = [](const SketchClosedRegion& r) {
+    if (regions.empty()) return Analysis::failure(ErrorCode::InvalidOutput, warning + "No usable closed sketch region");
+    // Keep dense one-based ordinals for existing feature and viewport callers.
+    // New independent contours have higher source IDs regardless of position.
+    auto tieBreak = [](const SketchClosedRegion& r) {
         return std::tuple(std::round(r.interiorPointUV.x * 1e7), std::round(r.interiorPointUV.y * 1e7),
                           r.areaMm2, r.interiorPointUV.x, r.interiorPointUV.y);
     };
-    std::sort(regions.begin(), regions.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
-    for (size_t i = 0; i < regions.size(); ++i) regions[i].regionId = static_cast<int>(i + 1);
+    std::sort(regions.begin(), regions.end(), [&](const auto& a, const auto& b) {
+        if (a.topologyKey != b.topologyKey) return a.topologyKey < b.topologyKey;
+        return tieBreak(a.region) < tieBreak(b.region);
+    });
+    for (size_t i = 0; i < regions.size(); ++i) regions[i].region.regionId = static_cast<int>(i + 1);
+    return Analysis::success(std::move(regions), warning);
+}
+
+std::vector<SketchClosedRegion> SketchSolverAndTools::extractClosedRegions(const Sketch& sketch) {
+    auto analysis = analyzeClosedRegions(sketch);
+    if (!analysis.ok()) return {};
+    // This legacy vector-only API has no Result.message channel. Preserve
+    // the warning even for callers that only request the selectable regions.
+    if (!analysis.message.empty()) Message::SendWarning(analysis.message.c_str());
+    std::vector<SketchClosedRegion> regions;
+    regions.reserve(analysis.value->size());
+    for (auto& details : *analysis.value) regions.push_back(std::move(details.region));
     return regions;
 }
 
 Result<BrepBody> SketchSolverAndTools::buildRegionProfileFace(const Sketch& sketch,
                                                              const std::vector<int>& oneBasedRegionIds) {
     if (oneBasedRegionIds.empty()) return buildProfileFaceOrWire(sketch, true);
-    const auto regions = extractClosedRegions(sketch);
+    const auto analysis = analyzeClosedRegions(sketch);
+    if (!analysis.ok()) return Result<BrepBody>::failure(analysis.code, analysis.message);
+    const auto& regions = *analysis.value;
     const std::set<int> ids(oneBasedRegionIds.begin(), oneBasedRegionIds.end());
     if (*ids.begin() < 1 || *ids.rbegin() > static_cast<int>(regions.size()))
         return Result<BrepBody>::failure(ErrorCode::InvalidInput, "Selected sketch region no longer exists");
-    if (ids.size() == 1) return Result<BrepBody>::success(regions[*ids.begin() - 1].planarFace);
+    if (ids.size() == 1)
+        return Result<BrepBody>::success(regions[*ids.begin() - 1].region.planarFace, analysis.message);
     try {
         NCollection_List<TopoDS_Shape> arguments, tools;
         for (int id : ids)
-            (arguments.IsEmpty() ? arguments : tools).Append(regions[id - 1].planarFace.shape());
+            (arguments.IsEmpty() ? arguments : tools).Append(regions[id - 1].region.planarFace.shape());
         BRepAlgoAPI_Fuse fuse;
         fuse.SetArguments(arguments);
         fuse.SetTools(tools);
@@ -5405,7 +6108,7 @@ Result<BrepBody> SketchSolverAndTools::buildRegionProfileFace(const Sketch& sket
         if (!faces.More()) return Result<BrepBody>::failure(ErrorCode::InvalidOutput, "Empty region union");
         const auto first = faces.Current();
         faces.Next();
-        return Result<BrepBody>::success(BrepBody(faces.More() ? shape : first));
+        return Result<BrepBody>::success(BrepBody(faces.More() ? shape : first), analysis.message);
     } catch (const Standard_Failure& ex) {
         return Result<BrepBody>::failure(ErrorCode::InvalidOutput,
             ex.GetMessageString() ? ex.GetMessageString() : "Failed to construct region union");

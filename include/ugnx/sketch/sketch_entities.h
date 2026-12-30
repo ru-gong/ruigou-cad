@@ -167,6 +167,8 @@ public:
     void clear();
 
 private:
+    // Offset chains allocate curves directly so adjacent spans share endpoint IDs.
+    friend class SketchSolverAndTools;
     int allocateEntityId();
     SketchPlaneAttachment attachment_;
     int nextId_ = 1;
