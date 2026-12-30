@@ -13,14 +13,14 @@ struct MetricThreadSpec {
     double pitchMm = 1.25;
     bool isCoarse = true;
     bool isPipeThread = false;
-    double tapDrillDiaMm = 6.8;       // Exact tap drill diameter (D1)
-    double minorDiaMm = 6.647;
+    double tapDrillDiaMm = 6.8;       // Recommended cutting-tap pilot drill
+    double minorDiaMm = 6.647;        // Basic internal thread minor diameter D1
     double pitchDiaMm = 7.188;
-    double clearanceCloseMm = 8.4;    // GB/T 5277 fine clearance hole
-    double clearanceMediumMm = 9.0;   // GB/T 5277 medium clearance hole
-    double cboreDiaSocketMm = 14.5;   // GB/T 70.1 socket cap counterbore diameter
-    double cboreDepthSocketMm = 8.4;  // GB/T 70.1 socket cap counterbore depth
-    double csinkDia90Mm = 16.5;       // GB/T 70.3 90-deg countersink diameter
+    double clearanceCloseMm = 8.4;    // GB/T 5277 fine clearance hole, H12
+    double clearanceMediumMm = 9.0;   // GB/T 5277 medium clearance hole, H13
+    double cboreDiaSocketMm = 14.5;   // Suggested socket cap counterbore diameter
+    double cboreDepthSocketMm = 8.4;  // Suggested socket cap counterbore depth
+    double csinkDia90Mm = 16.5;       // Suggested 90-degree countersink diameter
     double hexAcrossFlatsMm = 13.0;   // GB/T 5783 / GB/T 6170 wrench size s
     double hexHeadHeightMm = 5.3;     // GB/T 5783 bolt head height k
     double nutThicknessMm = 6.8;      // GB/T 6170 nut thickness m
@@ -28,6 +28,13 @@ struct MetricThreadSpec {
     double socketKeyAcrossFlatsMm = 6.0; // GB/T 70.1 hex key size s
     double washerOuterDiaMm = 16.0;   // GB/T 97.1 flat washer OD
     double washerThicknessMm = 1.6;   // GB/T 97.1 flat washer thickness
+    // Head dimensions (dk, k) in mm. Zero denotes unavailable data.
+    // For sizes below each GB/T range, see the miniature series in allThreads().
+    double socketHeadHeightMm = 0.0;  // GB/T 70.1 from M1.6
+    double countersunkHeadDiaMm = 0.0; // GB/T 70.3 from M2, actual maximum
+    double countersunkHeadHeightMm = 0.0; // Reference maximum
+    double panHeadDiaMm = 0.0;        // GB/T 818 from M1.6
+    double panHeadHeightMm = 0.0;
 };
 
 // ISO 286 / GB/T 1800 Limits & Fits Result (0..3150 mm, IT01..IT18, Holes A..ZC, Shafts a..zc)
@@ -97,6 +104,19 @@ public:
     static const std::vector<MetricThreadSpec>& allThreads();
     static MetricThreadSpec findThread(const std::string& designation);
     static MetricThreadSpec findClosestMetricCoarse(double nominalDiaMm);
+    // Basic internal diameter D1, before selecting a stock tap drill.
+    static constexpr double metricMinorDiameterMm(double nominalDiaMm, double pitchMm) noexcept {
+        return nominalDiaMm - 1.08253175 * pitchMm;
+    }
+    // Parse a positive decimal diameter and optional pitch, without snapping to a
+    // catalog size. An omitted pitch yields 0. Outputs are unchanged on failure.
+    static bool parseMetricThread(const std::string& designation, double& diameterMm, double& pitchMm);
+    // Exact lookup returns an empty designation on a miss. findThread retains
+    // the legacy nearest-coarse / M8 fallback for existing callers.
+    static MetricThreadSpec lookupThreadSpec(const std::string& designation);
+    static MetricThreadSpec findNearestThread(double nominalDiaMm) {
+        return findClosestMetricCoarse(nominalDiaMm);
+    }
 
     // ISO 286 / GB/T 1800 Fundamental Deviations & IT Grades Calculator
     static IsoFitResult computeIsoFit(double nominalMm, const std::string& fitCode);

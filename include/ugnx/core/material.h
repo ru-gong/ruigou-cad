@@ -11,11 +11,13 @@ struct EngineeringMaterial {
     std::string id;
     std::string nameZh;
     std::string nameEn;
-    std::string category;          // "碳素结构钢", "不锈钢", "铝合金", "钛合金", "铜合金", "铸铁", "工程塑料"
+    std::string category;          // Chinese material family used for grouping and section hatching
     double densityKgPerM3 = 7850.0; // kg/m^3 (7850 kg/m^3 = 7.85e-6 kg/mm^3)
+    // Nominal values for one representative grade/temper. Reinforced materials
+    // use a single direction, so design checks require the supplier's data.
     double youngsModulusGPa = 206.0;
     double poissonRatio = 0.30;
-    double yieldStrengthMPa = 355.0;
+    double yieldStrengthMPa = 355.0; // 0 means no yield value specified or applicable
     ColorRgba baseColor{0.70f, 0.73f, 0.77f, 1.0f};
     float metallic = 0.82f;
     float roughness = 0.32f;
@@ -34,6 +36,7 @@ struct MassProperties {
 class MaterialLibrary {
 public:
     static const std::vector<EngineeringMaterial>& builtinMaterials();
+    // Unknown IDs retain the historical steel_45 fallback.
     static const EngineeringMaterial& findById(const std::string& id);
     static const EngineeringMaterial& defaultMaterial(); // 45# Steel
 };

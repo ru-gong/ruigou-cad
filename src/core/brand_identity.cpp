@@ -27,9 +27,16 @@ constexpr std::uint64_t signatureFor(std::string_view author, std::string_view s
 }
 constexpr auto signature = signatureFor(kAuthorZh, kStudioEn, kCopyrightLine, kProductZh);
 
-std::string readBytes(const volatile char* data) {
+template<std::size_t N>
+std::string readBytes(const volatile char (&data)[N]) {
     std::string text;
-    while (const char byte = *data++) text += byte;
+    text.reserve(N);
+    // A damaged terminator must fail the signature check without reading past the array.
+    for (std::size_t i = 0; i < N; ++i) {
+        const char byte = data[i];
+        if (!byte) break;
+        text += byte;
+    }
     return text;
 }
 }
@@ -46,7 +53,8 @@ const char* writeTag(Fmt format, bool legacy) {
     return nullptr;
 }
 bool acceptsTag(Fmt format, std::string_view tag) {
-    return tag == writeTag(format, false) || tag == writeTag(format, true);
+    const char* native = writeTag(format, false);
+    return native && (tag == native || tag == writeTag(format, true));
 }
 const char* version() { return RG_VERSION; }
 const char* buildId() { return RG_BUILD_ID; }

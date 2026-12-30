@@ -3,9 +3,21 @@
 #include "ugnx/core/types.h"
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ugnx {
+
+// A successful batch has no value payload. Never instantiate std::optional<void>.
+template <>
+struct Result<void> {
+    ErrorCode code = ErrorCode::Ok;
+    std::string message;
+
+    [[nodiscard]] bool ok() const noexcept { return code == ErrorCode::Ok; }
+    static Result success() { return {}; }
+    static Result failure(ErrorCode code, std::string message) { return {code, std::move(message)}; }
+};
 
 enum class ExpressionUnit {
     Unitless,
@@ -40,6 +52,10 @@ public:
         ExpressionUnit unit = ExpressionUnit::LengthMm,
         const std::string& comment = "",
         bool systemGenerated = false);
+
+    // Replace the entire table only after validating and evaluating the dependency graph.
+    Result<void> loadExpressionsBatch(const std::vector<std::pair<std::string, std::string>>& nameFormulas);
+    Result<void> loadExpressionEntriesBatch(const std::vector<ExpressionEntry>& entries);
 
     bool removeExpression(const std::string& name);
     bool renameExpression(const std::string& oldName, const std::string& newName);

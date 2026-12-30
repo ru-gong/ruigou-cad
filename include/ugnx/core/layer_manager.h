@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ugnx/core/types.h"
+#include <array>
 #include <map>
 #include <set>
 #include <string>
@@ -67,6 +68,8 @@ public:
     void removeObject(SafeTag tag);
     void setFaceColor(SafeTag bodyOrOwnerTag, int oneBasedFaceIndex, const ColorRgba& color);
     void clearFaceColors(SafeTag bodyOrOwnerTag);
+    // Returns true only when an existing, one-based face override was removed.
+    bool clearSingleFaceColor(SafeTag objectTag, int faceIndex);
     [[nodiscard]] std::string serializeToJsonString() const;
     bool deserializeFromJsonString(const std::string& jsonText);
 
@@ -82,6 +85,8 @@ public:
     [[nodiscard]] const std::map<SafeTag, ObjectDisplayProps>& allObjectProps() const noexcept { return objectProps_; }
 
 private:
+    ObjectDisplayProps& ensureObjectProps(SafeTag tag);
+
     int workLayer_ = kLayerSolids;
     std::array<LayerStatus, kMaxLayer + 1> statuses_{};
     std::vector<LayerCategory> categories_;

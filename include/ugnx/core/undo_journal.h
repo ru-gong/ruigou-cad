@@ -41,12 +41,18 @@ public:
     [[nodiscard]] std::string nextRedoName() const;
     [[nodiscard]] std::vector<std::string> undoHistoryNames(std::size_t limit = 20) const;
 
+    // Inspect a snapshot before advancing history. Valid until the next stack mutation.
+    [[nodiscard]] const std::string* peekUndo() const noexcept;
+    [[nodiscard]] const std::string* peekRedo() const noexcept;
+
     // Restores to the previous user-visible mark, pushing currentSerializedState onto Redo stack
     std::optional<std::string> undo(const std::string& currentSerializedState);
     std::optional<std::string> redo(const std::string& currentSerializedState);
 
     // Rolls back to a specific markId (e.g. Block UI Cancel rolling back SIMPL preview)
     std::optional<std::string> rollbackToMark(int markId);
+    // Retire a preview without rolling back the edit or invalidating redo.
+    bool discardMark(std::uint64_t markId);
 
     void clear();
 
