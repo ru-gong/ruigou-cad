@@ -228,6 +228,8 @@ public:
     [[nodiscard]] EdgeChainIntent edgeChainIntent() const noexcept { return edgeChainIntent_; }
     void setWheelZoomInverted(bool inverted) noexcept { invertWheelZoom_ = inverted; }
     [[nodiscard]] bool isWheelZoomInverted() const noexcept { return invertWheelZoom_; }
+    void setTrackpadNavigationMode(bool enabled);
+    [[nodiscard]] bool isTrackpadNavigationMode() const noexcept { return trackpadNavigationMode_; }
     void setRotateAboutCursor(bool enabled) noexcept { rotateAboutCursor_ = enabled; }
     [[nodiscard]] bool rotateAboutCursor() const noexcept { return rotateAboutCursor_; }
     void setOrthographicProjection(bool ortho) { orthographic_ = ortho; update(); }
@@ -301,6 +303,7 @@ public:
 
     // Multi-Slot Selection Access (Slot 1 Amber #D97706 vs Slot 2 Bamboo #2F855A) + Assembly 6-DOF Move
     [[nodiscard]] const std::vector<TopoRef>& currentSelection() const noexcept { return selectedRefs_; }
+    [[nodiscard]] bool isDispatchingBoxPicks() const noexcept { return dispatchingBoxPicks_; }
     void setCurrentSelection(const std::vector<TopoRef>& refs);
     void setDualSlotHighlights(const std::vector<TopoRef>& slot1Orange, const std::vector<TopoRef>& slot2);
     void clearSelection();
@@ -348,6 +351,7 @@ signals:
     void importErrorDetailsRequested(const QString& detailError);
     void nurbsPoleMoved(int uIndex, int vIndex, const Vec3& newWorldPos, const NurbsControlGrid& updatedGrid);
     void middleButtonClicked();
+    void trackpadNavigationModeChanged(bool enabled);
     void contextMenuRequestedAt(const QPoint& globalPos, const std::optional<PickHit>& topHit);
     void radialCommandTriggered(const QString& commandId);
     void wcsFrameChanged(const CoordinateSystem& newWcs);
@@ -489,6 +493,11 @@ private:
     bool orthographic_ = false;
     bool invertWheelZoom_ = false;
     bool rotateAboutCursor_ = true;
+#ifdef Q_OS_MACOS
+    bool trackpadNavigationMode_ = true;
+#else
+    bool trackpadNavigationMode_ = false;
+#endif
     Vec3 orbitPivotWorld_;
     bool orbitScreenRollMode_ = false;
     bool orbitLinearRollMode_ = false;
@@ -508,6 +517,7 @@ private:
     bool panning_ = false;
     bool zoomDragging_ = false;
     QPoint mb2PressPos_, rightPressPos_;
+    bool rightDragPans_ = false, rightPanning_ = false;
     bool rightPressPending_ = false, radialMenuActive_ = false;
     int radialHoverSector_ = -1;
     QTimer* quickPickHoldTimer_ = nullptr;
@@ -515,6 +525,7 @@ private:
     bool draggingManipulator_ = false;
     double manipDragStartVal_ = 0.0;
     bool boxSelecting_ = false;
+    bool dispatchingBoxPicks_ = false;
     QPoint boxCurrentPos_;
 
     // Dynamic Sectioning + Solid Section Cap Meshes

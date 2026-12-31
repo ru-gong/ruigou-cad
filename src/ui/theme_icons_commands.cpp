@@ -2311,6 +2311,14 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "",
             CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
             {"import", "step", "stp", "iges", "igs", "导入"}, {W::Gateway, W::Modeling, W::Assemblies}));
+        v.push_back(makeCmd("UG_FILE_OPEN_CREO_FOLDER", "打开 Creo 文件夹", "Open Creo Folder",
+            "扫描 Creo 工程文件夹 (.asm.* / .prt.* / .pvz)，自动选取最高版本，默认在本机离线打开", "",
+            CadIconId::UiDocAssembly, false, "文件", "File", "数据交换", "Exchange",
+            {"creo", "folder", "asm", "prt", "pvz", "ptc"}, {W::Gateway, W::Modeling, W::Assemblies}));
+        v.push_back(makeCmd("UG_FILE_CREO_BRIDGE_SETTINGS", "Creo 导入设置", "Creo Import Settings",
+            "配置本机离线 Creo 直读引擎 (默认) 或远程 Windows Creo 桥接", "",
+            CadIconId::Preferences, false, "文件", "File", "数据交换", "Exchange",
+            {"creo", "cadmpeg", "bridge", "settings", "ptc", "桥接"}, {W::Gateway, W::Modeling, W::Assemblies}));
         v.push_back(makeCmd("UG_FILE_EXPORT_STEP", "导出 STEP", "Export STEP", "导出精确 AP214/AP242 STEP 实体交换文件 (.step)", "",
             CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
             {"export", "step", "stp", "导出"}, {W::Gateway, W::Modeling, W::SheetMetal, W::Assemblies}));

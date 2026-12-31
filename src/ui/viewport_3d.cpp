@@ -1,5 +1,6 @@
 #include "ugnx/ui/brand_art.h"
 #include "ugnx/ui/viewport_3d.h"
+#include "../scene_bounds.h"
 
 #include "ugnx/ui/block_ui_panel.h"
 #include "ugnx/ui/command_registry.h"
@@ -86,6 +87,8 @@ QFont badgeFont() {
 #endif
 }
 
+constexpr int kRightPanThreshold = 5;
+constexpr int kRadialThreshold = 14;
 struct RadialItem { const char* label; const char* command; const char* registryId = nullptr; };
 constexpr std::array<RadialItem, 8> sketchRadial{{
     {"轮廓线", "UG_SKETCH_PROFILE"}, {"直线", "UG_SKETCH_LINE"}, {"圆", "UG_SKETCH_CIRCLE"},
@@ -333,31 +336,25 @@ void visitContextPeerBodies(const AssemblyDocument* context, const AssemblyCompo
     }
 }
 
-void expandPlacedBounds(BoundingBox3D& scene, const BoundingBox3D& bounds, const RigidTransform& xf) {
-    if (!bounds.valid()) return;
-    const auto& mn = bounds.minPt;
-    const auto& mx = bounds.maxPt;
-    for (double x : {mn.x, mx.x})
-        for (double y : {mn.y, mx.y})
-            for (double z : {mn.z, mx.z}) scene.expand(xf.applyPoint({x, y, z}));
-}
-
-BoundingBox3D visibleSceneBounds(const PartDocument* part, const AssemblyDocument* assembly,
-                                 SafeTag movingBody, const RigidTransform& moveXf) {
-    BoundingBox3D scene;
+detail::FramingBounds visibleSceneBounds(const PartDocument* part, const AssemblyDocument* assembly,
+                                         SafeTag movingBody, const RigidTransform& moveXf) {
+    detail::FramingBounds scene;
     if (assembly) {
+        scene.reserve(assembly->components().size());
         for (const auto& comp : assembly->components()) {
             if (!componentVisible(*assembly, comp)) continue;
             const auto xf = assembly->displayWorldTransform(comp);
             for (const auto& body : comp.part->activeBodies()) {
                 if (bodyVisible(*comp.part, body))
-                    expandPlacedBounds(scene, body.mesh.bounds, xf);
+                    scene.expand(detail::placedBounds(body.mesh.bounds, xf));
             }
         }
     } else if (part) {
+        scene.reserve(part->activeBodies().size());
         for (const auto& body : part->activeBodies()) {
             if (bodyVisible(*part, body))
-                expandPlacedBounds(scene, body.mesh.bounds, body.bodyTag == movingBody ? moveXf : RigidTransform{});
+                scene.expand(body.bodyTag == movingBody ? detail::placedBounds(body.mesh.bounds, moveXf)
+                                                        : body.mesh.bounds);
         }
     }
     return scene;
@@ -2121,11 +2118,9 @@ void Viewport3D::fitViewToScene() {
         return;
     }
 
-    auto sceneBox = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
-
-    if (hasPreview_ && previewMesh_.bounds.valid()) {
-        sceneBox.expand(previewMesh_.bounds);
-    }
+    auto scene = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
+    if (hasPreview_) scene.expand(previewMesh_.bounds);
+    const auto sceneBox = scene.bounds();
 
     if (sceneBox.valid()) {
         camTarget_ = sceneBox.center();
@@ -3080,12 +3075,13 @@ void Viewport3D::paintGL() {
 
     // The studio floor uses the scene projection and sits behind the model and all HUD passes.
     if (renderStyle_ == RenderStyleMode::ShadedOnly && !activeSketch_ && !transparentCapture_) {
-        auto bounds = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
+        auto scene = visibleSceneBounds(partDoc_, assyDoc_, partMoveBodyTag_, partMoveDeltaXf_);
         visitContextPeerBodies(contextAssyDoc_, work, [&](const AssemblyComponent&, const SceneBodyObject& body,
                                                            const RigidTransform& xf) {
-            expandPlacedBounds(bounds, body.mesh.bounds, xf);
+            scene.expand(detail::placedBounds(body.mesh.bounds, xf));
         });
-        if (hasPreview_) bounds.expand(previewMesh_.bounds);
+        if (hasPreview_) scene.expand(previewMesh_.bounds);
+        const auto bounds = scene.bounds();
         if (bounds.valid()) {
             const Vec3 center = bounds.center(), size = bounds.size();
             const double span = std::max({size.x, size.y, size.z * .25, 1.0});
@@ -3568,7 +3564,7 @@ void Viewport3D::paintGL() {
     const bool heavy = totalSceneTriangles > 250000;
     const auto* assembly = assyDoc_ ? assyDoc_ : contextAssyDoc_;
     const bool cullSmall = heavy || (assembly && assembly->components().size() > 24);
-    const bool moving = orbiting_ || panning_ || zoomDragging_;
+    const bool moving = orbiting_ || panning_ || rightPanning_ || zoomDragging_;
     auto protectedBody = [&](const VisibleBody& item) {
         if (item.isContextPeer) return false;
         const auto tag = item.component ? item.component->instanceTag : kNullTag;
@@ -6937,8 +6933,14 @@ void Viewport3D::beginOrbit(const QPoint& pos, bool forceLinearRoll) {
     update();
 }
 
+void Viewport3D::setTrackpadNavigationMode(bool enabled) {
+    if (trackpadNavigationMode_ == enabled) return;
+    trackpadNavigationMode_ = enabled;
+    emit trackpadNavigationModeChanged(enabled);
+}
+
 void Viewport3D::resetCameraDrag() {
-    orbiting_ = panning_ = zoomDragging_ = false;
+    orbiting_ = panning_ = rightPanning_ = zoomDragging_ = false;
     orbitScreenRollMode_ = orbitLinearRollMode_ = false;
 }
 
@@ -7124,7 +7126,11 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
     }
 
     if (event->button() == Qt::RightButton) {
-        if (isInSketchTask() && (!strokePointsUV_.empty() || pendingSketchCurveId_)) {
+        // Some platforms deliver a two-finger press as an ordinary mouse click.
+        // Keep the press-time device and modifier choice for the entire drag.
+        const bool touchpad = event->device() && event->device()->type() == QInputDevice::DeviceType::TouchPad;
+        rightDragPans_ = (trackpadNavigationMode_ || touchpad) && !(mods & (Qt::ControlModifier | Qt::MetaModifier));
+        if (!rightDragPans_ && isInSketchTask() && (!strokePointsUV_.empty() || pendingSketchCurveId_)) {
             finishSketchStroke();
             return;
         }
@@ -7775,9 +7781,23 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
     }
 
     if ((pos - pressMousePos_).manhattanLength() > 5) quickPickHoldTimer_->stop();
+    if (rightPanning_ && (event->buttons() & Qt::RightButton)) {
+        applyPanScreenXY(delta.x(), delta.y());
+        return;
+    }
     if (rightPressPending_ && (event->buttons() & Qt::RightButton)) {
         const QPoint offset = pos - rightPressPos_;
-        if (offset.manhattanLength() >= 14) radialMenuActive_ = true;
+        if (rightDragPans_) {
+            if (offset.manhattanLength() < kRightPanThreshold) return;
+            rightPanning_ = true;
+            rightPressPending_ = radialMenuActive_ = false;
+            radialHoverSector_ = -1;
+            clearHover();
+            setCursor(Qt::SizeAllCursor);
+            applyPanScreenXY(offset.x(), offset.y());
+            return;
+        }
+        if (offset.manhattanLength() >= kRadialThreshold) radialMenuActive_ = true;
         radialHoverSector_ = radialSector(offset);
         update();
         return;
@@ -7978,11 +7998,23 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::RightButton) {
         const bool pending = rightPressPending_, radial = radialMenuActive_;
         rightPressPending_ = radialMenuActive_ = false;
+        if (rightPanning_) {
+            rightPanning_ = false;
+            unsetCursor();
+            update();
+            return;
+        }
         radialHoverSector_ = radialSector(pos - rightPressPos_);
         if (radial && radialHoverSector_ >= 0) {
             const auto& items = isInSketchTask() ? sketchRadial : modelRadial;
             emit radialCommandTriggered(QString::fromLatin1(items[radialHoverSector_].command));
-        } else if (pending && !radial && (pos - rightPressPos_).manhattanLength() < 14) {
+        } else if (pending && !radial && (pos - rightPressPos_).manhattanLength() <
+                   (rightDragPans_ ? kRightPanThreshold : kRadialThreshold)) {
+            // A right drag can pan an unfinished sketch without ending the stroke.
+            if (isInSketchTask() && (!strokePointsUV_.empty() || pendingSketchCurveId_)) {
+                finishSketchStroke();
+                return;
+            }
             const int dimId = sketchDimensionAt(pos);
             if (dimId) {
                 QMenu menu(this);
@@ -8343,6 +8375,8 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
         syncSelectionChip();
         emit boxSelectionCompleted(boxedRefs, ctrlOrShiftHeld);
         if (selectionChanged) {
+            // Batch consumers have already handled these picks, including navigation.
+            QScopedValueRollback<bool> dispatch(dispatchingBoxPicks_, true);
             for (std::size_t i = 0; i < boxedRefs.size(); ++i) {
                 emit entityPicked(boxedRefs[i], ctrlOrShiftHeld || i > 0);
             }
@@ -8754,7 +8788,7 @@ void Viewport3D::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_Escape && (orbiting_ || panning_ || zoomDragging_)) {
+    if (event->key() == Qt::Key_Escape && (orbiting_ || panning_ || rightPanning_ || zoomDragging_)) {
         cancelledButtons_ |= QGuiApplication::mouseButtons();
         resetCameraDrag();
         unsetCursor();
@@ -9032,7 +9066,7 @@ bool Viewport3D::canShowCursorBadge() const {
     return cursorBadgeEnabled_ && !capturingImage_ && !isInSketchTask() && underMouse() &&
            rect().contains(lastMousePos_) && !childAt(lastMousePos_) &&
            QGuiApplication::mouseButtons() == Qt::NoButton && !orbiting_ && !panning_ &&
-           !zoomDragging_ && !boxSelecting_ && !draggingManipulator_ && !quickPickOpen_ &&
+           !rightPanning_ && !zoomDragging_ && !boxSelecting_ && !draggingManipulator_ && !quickPickOpen_ &&
            !rightPressPending_ && !cubeHoverPos_;
 }
 

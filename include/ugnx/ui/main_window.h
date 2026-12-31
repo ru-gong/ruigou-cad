@@ -25,6 +25,10 @@
 
 class QScrollArea;
 class QProgressBar;
+class QDragEnterEvent;
+class QDropEvent;
+
+namespace ugnx { struct CreoFolderScanResult; }
 
 namespace ugnx::ui {
 
@@ -50,6 +54,7 @@ public:
     [[nodiscard]] DraftingCanvas* draftingCanvas() const noexcept { return draftingCanvas_; }
     [[nodiscard]] BlockUiDialogPanel* blockUiPanel() const noexcept { return blockUiPanel_; }
 
+    [[nodiscard]] static bool canOpenDocumentPath(const QString& path);
     void openDocumentPath(const QString& path, bool importIntoPart = false);
     void openDocumentPathAsync(const QString& path, bool importIntoPart = false);
     void cancelPendingImport();
@@ -108,6 +113,8 @@ private:
     void setupClassicMenuBar();
     void updateMenuBarForWidth();
     void closeEvent(QCloseEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void showEvent(QShowEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -132,6 +139,7 @@ private:
     void finishWorkPart();
     void openComponentOrSubAssemblyInNewPartTab(SafeTag instTag);
     SafeTag selectedComponentTag() const;
+    bool syncAssemblyNavigatorToComponent(SafeTag componentInstanceTag, bool revealNavigatorTab = true);
     void syncMoveComponentFields(SafeTag instanceTag);
     void scheduleMoveInterferenceCheck();
     void commitAssemblyTransforms(const std::string& label);
@@ -148,6 +156,8 @@ private:
     void deleteSelection();
     void showObjectReport(bool historyOnly);
     void editPreferences(bool visualization);
+    void openCreoBridgeSettingsDialog();
+    bool chooseCreoRoot(CreoFolderScanResult& scan);
     void showTextReport(const QString& title, const QString& text);
     void updateDrawingSheetsForPart();
     [[nodiscard]] bool drawingUsesAssembly() const;
@@ -209,6 +219,7 @@ private:
     std::optional<FlatPatternResult> latestFlatPattern_;
 
     // UI Chrome
+    QAction* trackpadModeAction_ = nullptr;
     QWidget* topChromeWidget_ = nullptr;
     RibbonBar* ribbonTabs_ = nullptr;
     QLineEdit* commandFinderEdit_ = nullptr;
@@ -252,6 +263,7 @@ private:
     bool measurePanelWarmed_ = false;
     std::unique_ptr<MeasureController> measureController_;
     std::shared_ptr<CadImportJob> pendingImport_;
+    std::set<std::string> unsavedCreoTabs_;
     std::vector<std::shared_ptr<CadImportJob>> retiredImports_;
     QWidget* importPage_ = nullptr;
     QLabel* importTitle_ = nullptr;

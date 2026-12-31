@@ -15,6 +15,7 @@
 #include "ugnx/core/standards_db.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
+#include "ugnx/kernel/creo_bridge.h"
 #include "ugnx/kernel/curve_surface_ops.h"
 #include "ugnx/kernel/modeling_ops.h"
 #include "ugnx/kernel/sheet_metal_ops.h"
@@ -37,6 +38,7 @@
 #include <BRep_Builder.hxx>
 #include <TopoDS_Compound.hxx>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCloseEvent>
 #include <QColorDialog>
 #include <QClipboard>
@@ -45,7 +47,10 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QDoubleSpinBox>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -56,6 +61,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
@@ -77,6 +83,7 @@
 #include <QVariantAnimation>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <nlohmann/json.hpp>
@@ -85,6 +92,7 @@
 #include <cmath>
 #include <map>
 #include <numbers>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -103,6 +111,21 @@ namespace ugnx::ui {
 
 struct CadImportJob {
     QString path;
+    std::optional<CreoFolderScanResult> folderScan;
+    std::vector<std::string> creoWarnings;
+    bool creo = false;
+    std::mutex stageMutex;
+    std::string customStage;
+
+    void setCustomStage(const std::string& text) {
+        std::lock_guard lock(stageMutex);
+        customStage = text;
+    }
+
+    QString format() const {
+        return creo ? QStringLiteral("CREO")
+                    : QString::fromStdString(effectiveCadExtensionLower(path.toStdString())).toUpper();
+    }
     bool importIntoPart = false;
     bool hadPriorBodies = false;
     UnitSystem units{};
@@ -121,6 +144,7 @@ struct CadImportJob {
         if (worker.joinable()) worker.join();
     }
 
+    bool scanProject();
     void prepare();
 };
 
@@ -160,7 +184,7 @@ bool editsDocument(const QString& id) {
     if (id.startsWith("UG_SMD_") || id.startsWith("UG_DRAFT_EXPORT_") || id == "UG_ASSY_INTERFERENCE" ||
         id == "UG_ASSY_NEW_SUBASSEMBLY" || id == "UG_ASSY_SHOW_DOF") return false;
     for (auto prefix : {"UG_FILE_EXPORT_", "UG_VIEW_", "UG_INFO_", "UG_HELP_", "UG_ANALYZE_", "UG_UI_",
-                        "UG_FILE_SAVE", "UG_FILE_OPEN", "UG_DEMO_", "UG_PREFERENCES_"})
+                        "UG_FILE_SAVE", "UG_FILE_OPEN", "UG_FILE_CREO_", "UG_DEMO_", "UG_PREFERENCES_"})
         if (id.startsWith(prefix)) return false;
     return id != "UG_WCS_DISPLAY" && id != "UG_TOOLS_MATERIAL" && id != "UG_EDIT_OBJECT_DISPLAY" && id != "UG_EDIT_UNDO" &&
            id != "UG_EDIT_REDO" && !id.startsWith("UG_REUSE_");
@@ -466,9 +490,29 @@ bool sameRefIdentity(const TopoRef& a, const TopoRef& b) {
            a.transientIndex == b.transientIndex;
 }
 
-// Per-window transient state for non-modal Assembly/PMI/Section/BoxSelect/DatumCsys interactions
+bool selectNavigatorRow(QTreeWidget* tree, SafeTag tag, QTabWidget* revealIn = nullptr) {
+    if (!tree || tag == kNullTag) return false;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        auto* item = *it;
+        if (item->data(0, Qt::UserRole).toULongLong() != tag) continue;
+        for (auto* parent = item->parent(); parent; parent = parent->parent())
+            parent->setExpanded(true);
+        if (revealIn && revealIn->currentWidget() != tree->parentWidget())
+            revealIn->setCurrentWidget(tree->parentWidget());
+
+        // Keep the precise viewport pick while highlighting its owner in the tree.
+        const QSignalBlocker blocker(tree);
+        tree->clearSelection();
+        tree->setCurrentItem(item);
+        item->setSelected(true);
+        tree->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+        return true;
+    }
+    return false;
+}
+
+// Per-window transient state for non-modal Assembly/PMI/Section/DatumCsys interactions
 struct WindowTransientState {
-    bool boxSelectSyncGuard = false;
     std::map<SafeTag, RigidTransform> savedAssyTransforms;
     SafeTag moveTarget = kNullTag;
     RigidTransform dragStartLocal;
@@ -1145,15 +1189,15 @@ ErrorCode exportDisplayedIges(const std::string& path, const std::vector<Importe
 }
 
 Result<std::vector<ImportedStepItem>> importCadItems(const QString& path) {
-    const auto ext = QFileInfo(path).suffix().toLower();
     const auto name = path.toStdString();
-    if (ext == "step" || ext == "stp") return CadExchange::importStep(name);
-    if (ext == "iges" || ext == "igs") return CadExchange::importIges(name);
+    const auto ext = effectiveCadExtensionLower(name);
+    if (ext == "step") return CadExchange::importStep(name);
+    if (ext == "iges") return CadExchange::importIges(name);
     if (ext == "stl") return CadExchange::importStl(name);
     if (ext == "obj") return CadExchange::importObj(name);
     if (ext == "brep") {
         auto body = CadExchange::importBrep(name);
-        if (body.ok()) return Result<std::vector<ImportedStepItem>>::success({{QFileInfo(path).completeBaseName().toStdString(), *body.value}});
+        if (body.ok()) return Result<std::vector<ImportedStepItem>>::success({{parseCreoFilename(name).displayStem, *body.value}});
         return Result<std::vector<ImportedStepItem>>::failure(body.code, body.message);
     }
     return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::InvalidInput, "不支持的文件格式");
@@ -1531,6 +1575,7 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
       partDoc_(std::make_shared<PartDocument>("gearbox_housing", UnitSystem::MillimeterGramSecond)),
       assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")),
       recentRegistryPath_(std::move(recentRegistryPath)) {
+    setAcceptDrops(true);
     setWindowTitle(QStringLiteral("睿构三维 CAD %1 — 本地三维设计制造一体化平台").arg(brand::version()));
     menuBar()->setNativeMenuBar(false);
     resize(1600, 960);
@@ -1589,6 +1634,17 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
     viewport3D_->setCursorBadgeEnabled(prefs.value("ui/cursorBadge", true).toBool());
     viewport3D_->setRotateAboutCursor(prefs.value("mouse/rotateAboutCursor", true).toBool());
     viewport3D_->setWheelZoomInverted(prefs.value("mouse/invertWheelZoom", false).toBool());
+    viewport3D_->setTrackpadNavigationMode(prefs.value("mouse/trackpadMode", viewport3D_->isTrackpadNavigationMode()).toBool());
+    trackpadModeAction_->setChecked(viewport3D_->isTrackpadNavigationMode());
+    connect(viewport3D_, &Viewport3D::trackpadNavigationModeChanged, trackpadModeAction_, &QAction::setChecked);
+    connect(trackpadModeAction_, &QAction::toggled, this, [this](bool enabled) {
+        if (viewport3D_->isTrackpadNavigationMode() == enabled) return;
+        viewport3D_->setTrackpadNavigationMode(enabled);
+        if (!suppressPromptsForTests_) {
+            QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4");
+            settings.setValue("mouse/trackpadMode", enabled);
+        }
+    });
     viewport3D_->setOrthographicProjection(prefs.value("view/orthographic", false).toBool());
     sectionCheck_->setChecked(defaultSection_);
 
@@ -1656,10 +1712,11 @@ void MainWindow::setupClassicMenuBar() {
     file->addAction("新建装配总成", this, [this] { createNewAssemblyTab(); });
     file->addAction("新建国标工程图", this, [this] { createNewDrawingTab(); });
     commands(file, {
-        "UG_FILE_OPEN", "UG_FILE_SAVE", "UG_FILE_SAVE_AS",
+        "UG_FILE_OPEN", "UG_FILE_OPEN_CREO_FOLDER", "UG_FILE_SAVE", "UG_FILE_SAVE_AS",
     });
     commands(file->addMenu("导入"), {
         "UG_FILE_IMPORT_STEP", "UG_FILE_IMPORT_STL",
+        "UG_FILE_OPEN_CREO_FOLDER", "UG_FILE_CREO_BRIDGE_SETTINGS",
     });
     commands(file->addMenu("导出"), {
         "UG_FILE_EXPORT_STEP", "UG_FILE_EXPORT_STL", "UG_FILE_EXPORT_DXF", "UG_FILE_EXPORT_PDF",
@@ -1702,6 +1759,9 @@ void MainWindow::setupClassicMenuBar() {
     commands(view, {
         "UG_VIEW_SECTION_TOGGLE", "UG_VIEW_PROJECTION", "UG_VIEW_HIGH_QUALITY_IMAGE", "UG_UI_THEME_TOGGLE",
     });
+    trackpadModeAction_ = view->addAction(QStringLiteral("触摸板导航模式（右键拖动平移）"));
+    trackpadModeAction_->setObjectName(QStringLiteral("TrackpadNavigationMode"));
+    trackpadModeAction_->setCheckable(true);
 
     auto* insert = menuBar()->addMenu("插入(&S)");
     commands(insert->addMenu("草图任务(&K)"), {
@@ -1789,7 +1849,7 @@ void MainWindow::setupClassicMenuBar() {
 
     auto* preferences = menuBar()->addMenu("首选项(&P)");
     commands(preferences, {
-        "UG_PREFERENCES_USER_INTERFACE", "UG_PREFERENCES_VISUALIZATION",
+        "UG_PREFERENCES_USER_INTERFACE", "UG_PREFERENCES_VISUALIZATION", "UG_FILE_CREO_BRIDGE_SETTINGS",
     });
 
     auto* modules = menuBar()->addMenu("应用模块(&M)");
@@ -1884,6 +1944,7 @@ void MainWindow::setupDocumentTabBar() {
 
 QString MainWindow::documentPath(int index) const {
     const auto& tab = docTabs_[index];
+    if (unsavedCreoTabs_.contains(tab.tabId)) return {};
     if (tab.kind == WorkspaceTabKind::Part && !openParts_[tab.partIndex]->filePath().empty())
         return QString::fromStdString(openParts_[tab.partIndex]->filePath());
     return QString::fromStdString(currentWorkspacePath_);
@@ -1938,6 +1999,39 @@ void MainWindow::clearOwnedRecovery() {
     ownsRecoverySnapshot_ = false;
     if (WorkspaceArchive::hasPendingWorkspaceRecovery())
         setStatusPrompt("⚠ 未能删除工作区恢复快照。");
+}
+
+bool MainWindow::canOpenDocumentPath(const QString& path) {
+    if (path.isEmpty()) return false;
+    const auto name = path.toStdString();
+    if (QFileInfo(path).isDir() || brand::isNativeProjectPath(name)) return true;
+    const auto kind = parseCreoFilename(name).kind;
+    return kind != CreoFileKind::Other && kind != CreoFileKind::Drawing;
+}
+
+namespace {
+QString droppedCadPath(const QMimeData* mime) {
+    for (const auto& url : mime->urls()) {
+        if (url.isLocalFile() && MainWindow::canOpenDocumentPath(url.toLocalFile()))
+            return url.toLocalFile();
+    }
+    return {};
+}
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (event->possibleActions().testFlag(Qt::CopyAction) && !droppedCadPath(event->mimeData()).isEmpty()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+    }
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    const auto path = droppedCadPath(event->mimeData());
+    if (path.isEmpty() || !event->possibleActions().testFlag(Qt::CopyAction)) return;
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    openDocumentPath(path);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -1995,6 +2089,12 @@ SafeTag MainWindow::selectedComponentTag() const {
     for (const auto& comp : assyDoc_->components())
         if (comp.part && !comp.isSubAssemblyNode && !assyDoc_->isEffectivelySuppressed(comp)) return comp.instanceTag;
     return kNullTag;
+}
+
+bool MainWindow::syncAssemblyNavigatorToComponent(SafeTag tag, bool revealNavigatorTab) {
+    if (!assyNavTree_ || !assyDoc_ || tag == kNullTag || !assyDoc_->findComponent(tag)) return false;
+    const bool reveal = revealNavigatorTab && currentWorkbench_ == AppWorkbench::Assemblies;
+    return selectNavigatorRow(assyNavTree_, tag, reveal ? resourceTabs_ : nullptr);
 }
 
 SafeTag MainWindow::resolveEditableLeafComponent(SafeTag tagOrSubAssy) const {
@@ -2332,6 +2432,7 @@ void MainWindow::closeDocumentTab(int i) {
               (docTabs_[i].kind == WorkspaceTabKind::Assembly && openAssemblies_[docTabs_[i].assemblyIndex] == assyDoc_)))
         onBlockUiCancel();
     const QSignalBlocker guard(docTabBar_);
+    unsavedCreoTabs_.erase(docTabs_[i].tabId);
     docTabs_.erase(docTabs_.begin() + i);
     tabDirty_.erase(tabDirty_.begin() + i);
     if (!hasDirtyTabs()) clearOwnedRecovery();
@@ -2429,6 +2530,7 @@ bool MainWindow::collectCommittedWorkspace(WorkspaceBundle& bundle, std::string*
 bool MainWindow::saveWorkspaceToFile(const std::string& path, std::string* error) {
     WorkspaceBundle bundle;
     if (!collectCommittedWorkspace(bundle, error) || !WorkspaceArchive::saveBundleToFile(path, bundle, error)) return false;
+    unsavedCreoTabs_.clear();
     currentWorkspacePath_ = path;
     WorkspaceArchive::recordRecentFile(path, QFileInfo(QString::fromStdString(path)).suffix().toUpper().toStdString(), recentRegistryPath_);
     std::fill(tabDirty_.begin(), tabDirty_.end(), false);
@@ -2467,6 +2569,7 @@ bool MainWindow::restoreWorkspace(WorkspaceBundle bundle, std::string* error) {
         if (tab.assemblyIndex >= 0) drafting_detail::bindSource(sheet, *openAssemblies_[tab.assemblyIndex]);
         else if (tab.partIndex >= 0) drafting_detail::bindSource(sheet, *openParts_[tab.partIndex]);
     }
+    unsavedCreoTabs_.clear();
     tabDirty_.assign(docTabs_.size(), false);
     partDoc_ = !openParts_.empty() && openParts_[0] ? openParts_[0] : std::make_shared<PartDocument>();
     assyDoc_ = !openAssemblies_.empty() && openAssemblies_[0] ? openAssemblies_[0] : std::make_shared<AssemblyDocument>();
@@ -2538,14 +2641,16 @@ void MainWindow::refreshGatewayFiles() {
         if (!seenPaths.insert((canonical.isEmpty() ? file.absoluteFilePath() : canonical).toLower()).second) continue;
         const auto suffix = file.suffix().toLower();
         const auto kind = QString::fromStdString(entry.kindLabel).toLower();
-        const auto glyph = suffix == "dxf" || suffix == "pdf" || kind.contains("drawing") ||
+        const auto glyph = kind == "creo" ? CadIconId::UiDocAssembly :
+                           suffix == "dxf" || suffix == "pdf" || kind.contains("drawing") ||
                            kind.contains(QStringLiteral("图纸")) ? CadIconId::UiDocDrawing :
                            kind.contains("assy") || kind.contains("assembly") || kind.contains(QStringLiteral("装配"))
                                ? CadIconId::UiDocAssembly : CadIconId::UiDocPart;
         const auto name = QString::fromStdString(entry.displayName);
         auto* action = allFiles->addAction(VectorIcons::icon(glyph, pal.dark), name, this,
                                            [this, path] { openDocumentPath(path); });
-        const QString displayKind = kind == "rgcad" ? QStringLiteral("睿构工程") :
+        const QString displayKind = kind == "creo" ? QStringLiteral("Creo 工程") :
+                                    kind == "rgcad" ? QStringLiteral("睿构工程") :
                                     kind == "ugnx" ? QStringLiteral("旧版工程") : kind.toUpper();
         action->setToolTip(displayKind + "\n" + path);
         if (recentFiles_->count() == 4) continue;
@@ -3258,37 +3363,26 @@ void MainWindow::setupCentralWorkspace() {
     connect(blockUiPanel_, &BlockUiDialogPanel::collectorSlotsUpdated,
             viewport3D_, &Viewport3D::setDualSlotHighlights);
 
-    // Single-Entity 3D Pick -> Active Collector (with Box-Selection sync guard so box-selected items never double-toggle)
-    connect(viewport3D_, &Viewport3D::entityPicked, this, [this](const TopoRef& ref, bool multi) {
-        if (!blockUiPanel_->isCommandActive()) {
-            const int priority = filterCombo_->currentData().toInt();
-            if (priority == kFeaturePriority || priority == kComponentPriority) {
-                auto* tree = priority == kFeaturePriority ? partNavTree_ : assyNavTree_;
-                const auto tag = priority == kFeaturePriority ? ref.bodyFeatureTag : ref.componentInstanceTag;
-                if (tag != kNullTag) {
-                    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
-                        if ((*it)->data(0, Qt::UserRole).toULongLong() == tag) {
-                            tree->setCurrentItem(*it);
-                            break;
-                        }
-                    }
-                }
-            }
+    const auto syncPickOwner = [this](const TopoRef& ref) {
+        if (ref.componentInstanceTag == kNullTag) {
+            if (currentWorkbench_ == AppWorkbench::Modeling)
+                selectNavigatorRow(partNavTree_, ref.bodyFeatureTag);
             return;
         }
-        if (winState(this).boxSelectSyncGuard) return;
-
-        if (blockUiPanel_->activeCommandId() == QStringLiteral("UG_ASSY_MOVE_COMPONENT") &&
-            ref.componentInstanceTag != kNullTag) {
-            for (int i = 0; i < static_cast<int>(assyDoc_->components().size()); ++i) {
-                if (assyDoc_->components()[static_cast<std::size_t>(i)].instanceTag == ref.componentInstanceTag) {
-                    blockUiPanel_->setEnumIndex(QStringLiteral("compIdx"), i);
-                    break;
-                }
-            }
-            return;
+        syncAssemblyNavigatorToComponent(ref.componentInstanceTag);
+        if (blockUiPanel_->activeCommandId() == QStringLiteral("UG_ASSY_MOVE_COMPONENT")) {
+            auto* combo = blockUiPanel_->findChild<QComboBox*>("compIdx");
+            if (!combo) return;
+            const int index = combo->findData(QVariant::fromValue<qulonglong>(ref.componentInstanceTag));
+            if (index >= 0) combo->setCurrentIndex(index);
         }
+    };
 
+    // A box sends both the complete selection and per-entity notifications.
+    connect(viewport3D_, &Viewport3D::entityPicked, this, [this, syncPickOwner](const TopoRef& ref, bool multi) {
+        if (viewport3D_->isDispatchingBoxPicks()) return;
+        syncPickOwner(ref);
+        if (!blockUiPanel_->isCommandActive()) return;
         if (auto* col = blockUiPanel_->activeCollector()) {
             if (blockUiPanel_==measurePanel_ && col->allowMultiple() && !multi) {
                 auto selected=col->selectedRefs();
@@ -3301,10 +3395,15 @@ void MainWindow::setupCentralWorkspace() {
 
     // Rubber-Band Box Selection -> Multi-Collectors!
     connect(viewport3D_, &Viewport3D::boxSelectionCompleted,
-            this, [this](const std::vector<TopoRef>& refs, bool additive) {
+            this, [this, syncPickOwner](const std::vector<TopoRef>& refs, bool additive) {
+        if (refs.empty()) return;
+        const auto picked = std::find_if(refs.rbegin(), refs.rend(), [](const TopoRef& ref) {
+            return ref.componentInstanceTag != kNullTag;
+        });
+        syncPickOwner(picked != refs.rend() ? *picked : refs.back());
         if (!blockUiPanel_->isCommandActive()) return;
         auto* col = blockUiPanel_->activeCollector();
-        if (!col || refs.empty()) return;
+        if (!col) return;
 
         std::vector<TopoRef> matching;
         for (const auto& r : refs) {
@@ -3322,13 +3421,9 @@ void MainWindow::setupCentralWorkspace() {
                 });
                 if (!exists) merged.push_back(r);
             }
-            winState(this).boxSelectSyncGuard = true;
             col->setSelectedRefs(merged);
-            QTimer::singleShot(0, this, [this]() { winState(this).boxSelectSyncGuard = false; });
         } else {
-            winState(this).boxSelectSyncGuard = true;
             col->addOrToggleRef(chosen.front());
-            QTimer::singleShot(0, this, [this]() { winState(this).boxSelectSyncGuard = false; });
         }
     });
 
@@ -3457,7 +3552,7 @@ void MainWindow::setupGatewayWelcomePage() {
     title->setObjectName("GatewayHero");
     title->setFont(ds::uiFont(18, QFont::DemiBold));
     headline->addWidget(title);
-    auto* sub = new QLabel(QStringLiteral("参数化三维建模、钣金、装配与国标工程图一体化的机械设计平台。从一张草图开始，或打开已有项目继续工作。"), heroCard);
+    auto* sub = new ElidedLabel(QStringLiteral("参数化三维建模、钣金、装配与国标工程图一体化的机械设计平台。从一张草图开始，或打开已有项目继续工作。"), heroCard);
     sub->setObjectName("GatewayCaption");
     sub->setFont(ds::uiFont(8.5));
     headline->addWidget(sub);
@@ -3469,6 +3564,9 @@ void MainWindow::setupGatewayWelcomePage() {
     auto* import = new QPushButton(QStringLiteral("导入 STEP"), heroCard);
     connect(import, &QPushButton::clicked, this, [this] { executeCommand("UG_FILE_IMPORT_STEP"); });
     hero->addWidget(import);
+    auto* creo = new QPushButton(QStringLiteral("Creo 文件夹"), heroCard);
+    connect(creo, &QPushButton::clicked, this, [this] { executeCommand("UG_FILE_OPEN_CREO_FOLDER"); });
+    hero->addWidget(creo);
     layout->addWidget(heroCard);
 
     recoveryBanner_ = new QFrame(page);
@@ -5158,7 +5256,7 @@ void MainWindow::updateMeasurePanelAndOverlay() {
 std::shared_ptr<PartDocument> MainWindow::chooseComponentFile() {
     if (suppressPromptsForTests_) return {};
     const auto path = QFileDialog::getOpenFileName(this, "选择组件零件", {},
-        "CAD 零件 (*.rgcad *.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj)");
+        "CAD 零件 (*.rgcad *.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj *.step.* *.stp.* *.iges.* *.igs.* *.brep.* *.stl.* *.obj.*)");
     if (path.isEmpty()) return {};
     std::string error;
     if (brand::isNativeProjectPath(path.toStdString())) {
@@ -5179,7 +5277,7 @@ std::shared_ptr<PartDocument> MainWindow::chooseComponentFile() {
     } else {
         auto items = importCadItems(path);
         if (items.ok()) {
-            auto part = std::make_shared<PartDocument>(QFileInfo(path).completeBaseName().toStdString());
+            auto part = std::make_shared<PartDocument>(parseCreoFilename(path.toStdString()).displayStem);
             if (appendImportedItems(*part, *items.value, error)) return part;
         } else error = items.message;
     }
@@ -11414,6 +11512,8 @@ void MainWindow::editPreferences(bool visualization) {
     style.setCurrentIndex(style.findData(static_cast<int>(viewport3D_->renderStyle())));
     form.addRow("视觉样式", &style);
     QCheckBox rotate("绕光标旋转"), invert("反转滚轮缩放方向"), ortho("平行正交投影"), section("默认启用动态截面");
+    QCheckBox trackpad(QStringLiteral("触摸板模式（双指按压/右键拖动平移视图）"));
+    trackpad.setChecked(viewport3D_->isTrackpadNavigationMode());
     QCheckBox cursorBadge(QStringLiteral("显示光标旁的选择提示"));
     cursorBadge.setChecked(QSettings(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4").value("ui/cursorBadge", true).toBool());
     rotate.setChecked(viewport3D_->rotateAboutCursor());
@@ -11432,6 +11532,7 @@ void MainWindow::editPreferences(bool visualization) {
         form.addRow(&cursorBadge);
         form.addRow(&rotate);
         form.addRow(&invert);
+        form.addRow(&trackpad);
         form.addRow("新建零件单位", &units);
     }
     form.addRow(&ortho);
@@ -11445,6 +11546,7 @@ void MainWindow::editPreferences(bool visualization) {
     if (theme.currentIndex() != static_cast<int>(themeMode_ == ThemeMode::HorizonDark)) executeCommand("UG_UI_THEME_TOGGLE");
     viewport3D_->setCursorBadgeEnabled(cursorBadge.isChecked());
     viewport3D_->setWheelZoomInverted(invert.isChecked());
+    viewport3D_->setTrackpadNavigationMode(trackpad.isChecked());
     viewport3D_->setRotateAboutCursor(rotate.isChecked());
     viewport3D_->setOrthographicProjection(ortho.isChecked());
     setDisplayStyle(static_cast<RenderStyleMode>(style.currentData().toInt()));
@@ -11459,6 +11561,7 @@ void MainWindow::editPreferences(bool visualization) {
         prefs.setValue("ui/cursorBadge", cursorBadge.isChecked());
         prefs.setValue("mouse/rotateAboutCursor", rotate.isChecked());
         prefs.setValue("mouse/invertWheelZoom", invert.isChecked());
+        prefs.setValue("mouse/trackpadMode", trackpad.isChecked());
         prefs.setValue("view/orthographic", ortho.isChecked());
         prefs.setValue("view/defaultSection", defaultSection_);
         prefs.setValue("model/inchUnits", defaultUnits_ == UnitSystem::InchPoundSecond);
@@ -11574,6 +11677,26 @@ void MainWindow::requestExactMass(const BrepBody& body, SafeTag tag, const Engin
     watcher->setFuture(QtConcurrent::run([body, material] { return AnalysisOps::computeMassProperties(body,material); }));
 }
 
+bool CadImportJob::scanProject() {
+    setCustomStage("扫描 Creo 工程与装配引用…");
+    auto result = scanCreoPath(path.toStdString(), &cancelFlag);
+    if (!result.ok()) {
+        error = result.message;
+        return false;
+    }
+    if (!result.value->rankedRootLogicalNames.empty()) {
+        folderScan = std::move(result.value);
+        return true;
+    }
+    if (!result.value->neutralStepCandidates.empty()) {
+        path = QString::fromStdString(result.value->neutralStepCandidates.front());
+        setCustomStage({});
+        return true;
+    }
+    error = "文件夹中没有可打开的 Creo 模型、Creo View 包或 STEP 文件。";
+    return false;
+}
+
 void CadImportJob::prepare() {
     auto finished = qScopeGuard([this] { done.store(true,std::memory_order_release); });
     auto warmBodies = [this](const PartDocument& document) {
@@ -11590,48 +11713,89 @@ void CadImportJob::prepare() {
         }
     };
     try {
-        const auto suffix=QFileInfo(path).suffix().toLower();
-        const bool hierarchy=!importIntoPart && (suffix=="stp" || suffix=="step");
-        std::vector<ImportedStepItem> items;
-        {
-            // XCAF uses a process-wide application and STEP translation settings.
-            static std::mutex readerMutex;
-            std::lock_guard lock(readerMutex);
-            if (cancelFlag) return;
-            stage=1;
-            if (hierarchy) {
-                auto r=CadExchange::importStepHierarchy(path.toStdString());
-                if (!r.ok()) { error=r.message; return; }
-                if (cancelFlag) return;
-                stage=2;
-                if (r.value->isAssemblyStructure && r.value->assembly) {
-                    for (const auto& p:r.value->uniqueParts) {
-                        const auto& bodies=p->activeBodies();
-                        if (std::any_of(bodies.begin(),bodies.end(),[](const auto& b){return b.mesh.empty();}) &&
-                            p->regenerateAll(&error)!=ErrorCode::Ok) return;
-                        warmBodies(*p);
-                        p->recenterDefaultDatumCsysToGeometry(false);
-                        if (cancelFlag) return;
-                    }
-                    assembly=std::move(r.value->assembly);
-                    assembly->recenterReferenceCsysToGeometry();
-                    for (const auto& c:assembly->components()) if (c.part && !c.isSubAssemblyNode)
-                        for (const auto& b:c.part->activeBodies()) { ++bodyCount; faces+=b.brep.faceCount(); }
-                    stage=4;
-                    return;
-                }
-                items=std::move(r.value->flatItems);
+        if (!folderScan && (QFileInfo(path).isDir() || isCreoNativeModelPath(path.toStdString()))) {
+            if (!scanProject() || cancelFlag) return;
+        }
+        QString source = path;
+        QString temporaryStep;
+        auto cleanup = qScopeGuard([&] {
+            if (!temporaryStep.isEmpty()) QFile::remove(temporaryStep);
+        });
+        auto displayName = parseCreoFilename(path.toStdString()).displayStem;
+        std::optional<StepHierarchyImportResult> hierarchy;
+        if (folderScan) {
+            creo = true;
+            const auto cfg = loadCreoBridgeConfigFromSettings();
+            const auto& root = folderScan->pinnedLogicalName.empty()
+                ? folderScan->rankedRootLogicalNames.front() : folderScan->pinnedLogicalName;
+            setCustomStage("检查 Creo 本地缓存…");
+            const auto progress = [this](const std::string& text) { setCustomStage(text); };
+            if (cfg.mode == CreoTranslateMode::RemoteBridgeOnly) {
+                auto translated = translateCreoToCachedStep(*folderScan, root, cfg, &cancelFlag, progress);
+                if (!translated.ok()) { error = translated.message; return; }
+                source = QString::fromStdString(translated.value->stepFilePath);
+                if (!cfg.useLocalCache) temporaryStep = source;
+                displayName = translated.value->modelDisplayName;
+                creoWarnings = std::move(translated.value->warnings);
             } else {
-                auto r=importCadItems(path);
-                if (!r.ok()) { error=r.message; return; }
-                items=std::move(*r.value);
+                auto direct = importCreoDirectly(*folderScan, root, cfg, &cancelFlag, progress);
+                if (!direct.ok()) { error = direct.message; return; }
+                hierarchy = std::move(direct.value->hierarchy);
+                displayName = std::move(direct.value->modelDisplayName);
+                creoWarnings = std::move(direct.value->warnings);
             }
+            setCustomStage({});
+        }
+        if (cancelFlag) return;
+        stage = 1;
+        if (!hierarchy && !importIntoPart && effectiveCadExtensionLower(source.toStdString()) == "step") {
+            auto result = CadExchange::importStepHierarchy(source.toStdString());
+            if (!result.ok()) { error = result.message; return; }
+            hierarchy = std::move(result.value);
+        }
+        std::vector<ImportedStepItem> items;
+        if (!hierarchy) {
+            auto result = importCadItems(source);
+            if (!result.ok()) { error = result.message; return; }
+            items = std::move(*result.value);
+        } else if (!hierarchy->isAssemblyStructure || !hierarchy->assembly) {
+            items = std::move(hierarchy->flatItems);
+        } else if (importIntoPart) {
+            // Import into an existing part uses world-space bodies. Opening
+            // the same source as a document keeps the shared prototypes.
+            for (const auto& component : hierarchy->assembly->components()) {
+                if (cancelFlag) return;
+                if (!component.part || component.isSubAssemblyNode) continue;
+                const auto pose = hierarchy->assembly->designWorldTransform(component);
+                for (const auto& body : component.part->activeBodies()) {
+                    const auto props = component.part->layers().objectProps(body.bodyTag);
+                    items.push_back({body.name, body.brep, props.color, props.hasCustomColor, pose, props.faceColors});
+                }
+            }
+        } else {
+            stage = 2;
+            for (const auto& p : hierarchy->uniqueParts) {
+                if (cancelFlag) return;
+                const auto& bodies = p->activeBodies();
+                if ((bodies.empty() || std::any_of(bodies.begin(), bodies.end(), [](const auto& b) { return b.mesh.empty(); }))
+                    && p->regenerateAll(&error) != ErrorCode::Ok) return;
+                warmBodies(*p);
+                p->recenterDefaultDatumCsysToGeometry(false);
+            }
+            if (cancelFlag) return;
+            assembly = std::move(hierarchy->assembly);
+            if (creo) assembly->setName(displayName);
+            assembly->recenterReferenceCsysToGeometry();
+            for (const auto& c : assembly->components()) if (c.part && !c.isSubAssemblyNode)
+                for (const auto& b : c.part->activeBodies()) { ++bodyCount; faces += b.brep.faceCount(); }
+            stage = 4;
+            return;
         }
         if (cancelFlag) return;
         stage=2;
         bodyCount=int(items.size());
         for (const auto& item:items) faces+=item.body.faceCount();
-        part=std::make_shared<PartDocument>(QFileInfo(path).completeBaseName().toStdString(),units);
+        part=std::make_shared<PartDocument>(displayName,units);
         if (!baseline.empty() && !part->deserializeFromJsonString(baseline,&error)) return;
         hadPriorBodies=!baseline.empty() && !part->activeBodies().empty();
         if (cancelFlag) return;
@@ -11696,8 +11860,7 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
         } else {
             if (doc==partDoc_ && blockUiPanel_->isCommandActive()) onBlockUiCancel();
             if (doc==partDoc_ && viewport3D_->isInSketchTask()) switchWorkbench(AppWorkbench::Modeling);
-            const auto suffix=QFileInfo(job->path).suffix().toUpper();
-            const auto label=QString("导入 %1（%2 个实体）").arg(suffix=="STP"?"STEP":suffix).arg(job->bodyCount);
+            const auto label=QString("导入 %1（%2 个实体）").arg(job->format()).arg(job->bodyCount);
             job->part->setFilePath(doc->filePath());
             job->part->undoManager()=std::move(doc->undoManager());
             job->part->undoManager().setMark(UndoVisibility::VisibleToUser,label.toStdString(),job->baseline);
@@ -11716,7 +11879,7 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
         viewport3D_->update();
     } else if (job->error.empty() && job->part) {
         const int i=int(openParts_.size());
-        job->part->setFilePath(job->path.toStdString());
+        job->part->setFilePath(job->creo ? std::string{} : job->path.toStdString());
         openParts_.push_back(job->part);
         appendTab({{},job->part->partName(),WorkspaceTabKind::Part,i});
         viewport3D_->setWcsFrame(job->part->wcs());
@@ -11733,7 +11896,11 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
         state.stageText=state.detailError=QString::fromStdString(job->error);
         setStatusPrompt(state.stageText);
     } else {
-        auto recordRecent = [path=job->path.toStdString(), kind=QFileInfo(job->path).suffix().toUpper().toStdString(),
+        if (job->creo && !merge) {
+            unsavedCreoTabs_.insert(docTabs_.back().tabId);
+            refreshDocTabDecorations();
+        }
+        auto recordRecent = [path=job->path.toStdString(), kind=job->format().toStdString(),
                              registry=recentRegistryPath_] {
             WorkspaceArchive::recordRecentFile(path, kind, registry);
         };
@@ -11745,7 +11912,15 @@ void MainWindow::finishImport(const std::shared_ptr<CadImportJob>& job, bool sho
             .arg(QLocale(QLocale::English).toString(job->faces.load()))
             .arg(job->elapsed.elapsed()/1000.,0,'f',1);
         state.stageText=job->assembly?"已按装配打开":"完成";
-        setStatusPrompt(job->importIntoPart && !merge ? QStringLiteral("当前没有活动零件，已作为新零件打开") : state.titleText);
+        if (!job->creoWarnings.empty()) {
+            QStringList warnings;
+            for (const auto& warning : job->creoWarnings) warnings << QString::fromStdString(warning);
+            state.stageText = QStringLiteral("Creo 直读提示 %1 项 · %2").arg(warnings.size()).arg(warnings.first());
+            setStatusPrompt(QStringLiteral("⚠ ") + state.stageText);
+            promptStatusLabel_->setToolTip(warnings.join('\n'));
+        } else {
+            setStatusPrompt(job->importIntoPart && !merge ? QStringLiteral("当前没有活动零件，已作为新零件打开") : state.titleText);
+        }
     }
     if (showProgress) viewport3D_->setImportProgressState(state);
 }
@@ -11795,7 +11970,7 @@ void updateImportProgressBar(QProgressBar* bar, int value) {
 
 void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart) {
     if (path.isEmpty()) return;
-    if (brand::isNativeProjectPath(path.toStdString())) {
+    if (!QFileInfo(path).isDir() && brand::isNativeProjectPath(path.toStdString())) {
         openDocumentPath(path,importIntoPart);
         return;
     }
@@ -11871,7 +12046,10 @@ void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart)
                 removeImportPlaceholder();
                 finishImport(current,true);
                 importStatus_->hide();
-                if (paint) QTimer::singleShot(0,viewport3D_,[view=viewport3D_] { view->setUpdatesEnabled(true); });
+                if (paint) QTimer::singleShot(0, viewport3D_, [view = viewport3D_] {
+                    view->setUpdatesEnabled(true);
+                    view->update();
+                });
                 return;
             }
             static const QStringList stages{"读取文件","解析文件实体","构建拓扑与装配树","网格细化","准备显示"};
@@ -11881,7 +12059,13 @@ void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart)
             const int total=current->faces.load(),completed=current->meshedFaces.load();
             const QLocale digits(QLocale::English);
             const int pct=progress[i]+(i==3 && total ? 35*completed/total : 0);
-            const QString stage=stages[i]+(i==3?QString(" · %1 / %2 面").arg(digits.toString(completed),digits.toString(total)):"");
+            QString stage;
+            {
+                std::lock_guard lock(current->stageMutex);
+                stage = QString::fromStdString(current->customStage);
+            }
+            if (stage.isEmpty())
+                stage=stages[i]+(i==3?QString(" · %1 / %2 面").arg(digits.toString(completed),digits.toString(total)):"");
             if (hud.stageText!=stage) {
                 hud.stageText=stage;
                 hud.percent=pct;
@@ -11901,14 +12085,42 @@ void MainWindow::openDocumentPathAsync(const QString& path, bool importIntoPart)
             }
         });
     }
-    if (job->worker.joinable()) job->worker.join();
-    job->worker=std::thread([ptr=job.get()] {
+    auto startWorker = [job] {
+        job->worker = std::thread([ptr=job.get()] {
 #ifdef _WIN32
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
-        ptr->prepare();
-    });
+            ptr->prepare();
+        });
+    };
     importTimer_->start();
+    if (!suppressPromptsForTests_ && QFileInfo(path).isDir()) {
+        // Scan once off the UI thread. Keep the full directory as the search
+        // root even when the selected assembly lives in a subdirectory.
+        auto* watcher = new QFutureWatcher<bool>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, job, startWorker] {
+            watcher->deleteLater();
+            if (job->cancelFlag || !watcher->result()) {
+                job->done = true;
+                return;
+            }
+            if (job->folderScan && !chooseCreoRoot(*job->folderScan)) {
+                if (pendingImport_ == job) cancelPendingImport();
+            }
+            if (job->cancelFlag) job->done = true;
+            else startWorker();
+        });
+        watcher->setFuture(QtConcurrent::run([job] {
+            try {
+                return job->scanProject();
+            } catch (const std::exception& exception) {
+                job->error = exception.what();
+                return false;
+            }
+        }));
+    } else {
+        startWorker();
+    }
 }
 
 void MainWindow::cancelPendingImport() {
@@ -11943,13 +12155,12 @@ bool MainWindow::waitForPendingImport(int timeoutMs) {
 void MainWindow::openDocumentPath(const QString& path, bool importIntoPart) {
     if (path.isEmpty()) return;
     cancelPendingImport();
-    if (brand::isNativeProjectPath(path.toStdString())) {
+    if (!QFileInfo(path).isDir() && brand::isNativeProjectPath(path.toStdString())) {
         std::string error;
         if (!loadWorkspaceFromFile(path.toStdString(),&error)) setStatusPrompt(QString::fromStdString(error));
     } else if (!suppressPromptsForTests_) {
         openDocumentPathAsync(path,importIntoPart);
     } else {
-        cancelPendingImport();
         auto job=createImportJob(path,importIntoPart);
         job->prepare();
         finishImport(job,false);
@@ -12218,22 +12429,39 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         createNewPartTab();
         return true;
     }
+    if (commandId == "UG_FILE_OPEN_CREO_FOLDER") {
+        if (!suppressPromptsForTests_)
+            openDocumentPath(QFileDialog::getExistingDirectory(this, QStringLiteral("选择 Creo 原始工程文件夹"), {}), false);
+        return true;
+    }
+    if (commandId == "UG_FILE_CREO_BRIDGE_SETTINGS") {
+        if (!suppressPromptsForTests_) openCreoBridgeSettingsDialog();
+        return true;
+    }
     if (commandId == "UG_FILE_OPEN" || commandId == "UG_FILE_IMPORT_STEP" || commandId == "UG_FILE_IMPORT_STL") {
         if (!suppressPromptsForTests_) {
             const QString filter = commandId == "UG_FILE_OPEN" ?
-                                   "工程与模型 (*.rgcad *.ugnx *.step *.stp *.iges *.igs *.brep *.stl *.obj);;睿构三维工程 (*.rgcad);;旧版工程 (*.ugnx)" :
-                                   commandId == "UG_FILE_IMPORT_STEP" ? "CAD 模型 (*.step *.stp *.iges *.igs *.brep)" :
-                                   "三角网格 (*.stl *.obj)";
+                "工程与模型 (*.rgcad *.ugnx *.prt *.prt.* *.asm *.asm.* *.pvz *.pvz.* *.stp *.step *.stp.* *.step.* "
+                "*.iges *.igs *.brep *.stl *.obj *.iges.* *.igs.* *.brep.* *.stl.* *.obj.*);;"
+                "Creo 模型 (*.asm *.asm.* *.prt *.prt.*);;Creo View (*.pvz *.pvz.*);;"
+                "睿构三维工程 (*.rgcad);;旧版工程 (*.ugnx);;所有文件 (*)" :
+                commandId == "UG_FILE_IMPORT_STEP" ?
+                "CAD 模型 (*.step *.stp *.iges *.igs *.brep *.step.* *.stp.* *.iges.* *.igs.* *.brep.* "
+                "*.asm *.asm.* *.prt *.prt.* *.pvz *.pvz.*);;Creo View (*.pvz *.pvz.*)" :
+                "三角网格 (*.stl *.obj *.stl.* *.obj.*)";
             openDocumentPath(QFileDialog::getOpenFileName(this, "打开工程或模型", {}, filter), commandId != "UG_FILE_OPEN");
         }
         return true;
     }
     if (commandId == "UG_FILE_SAVE" || commandId == "UG_FILE_SAVE_AS") {
         QString path = QString::fromStdString(currentWorkspacePath_);
+        const auto* active = activeDocTabIndex_ >= 0 ? &docTabs_[activeDocTabIndex_] : nullptr;
+        if (active && unsavedCreoTabs_.contains(active->tabId)) path.clear();
         if (path.isEmpty() || commandId == "UG_FILE_SAVE_AS") {
+            const auto& name = active ? active->title : partDoc_->partName();
             path = suppressPromptsForTests_ ? QDir::temp().filePath("ugnx_autotest_save.ugnx") :
                 QFileDialog::getSaveFileName(this, "保存工作区", path.isEmpty() ?
-                    QString::fromStdString(partDoc_->partName() + ".rgcad") : path, "睿构三维工程 (*.rgcad);;旧版工程 (*.ugnx)");
+                    QString::fromStdString(name + ".rgcad") : path, "睿构三维工程 (*.rgcad);;旧版工程 (*.ugnx)");
         }
         if (!path.isEmpty()) {
             std::string err;
