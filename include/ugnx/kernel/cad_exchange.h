@@ -124,6 +124,7 @@ public:
     static ErrorCode exportBrep(const std::string& filePath, const BrepBody& body, std::string* errorOut = nullptr);
 
     static Result<std::vector<ImportedStepItem>> importStl(const std::string& filePath);
+    static Result<std::vector<ImportedStepItem>> importStl(const std::string& filePath, int maxPlanarTriangles);
     static Result<std::vector<ImportedStepItem>> importObj(const std::string& filePath);
     static Result<std::vector<ImportedCurve2D>> importDxfCurves2D(const std::string& filePath);
 

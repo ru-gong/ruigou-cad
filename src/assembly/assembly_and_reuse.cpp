@@ -1,4 +1,5 @@
 #include "ugnx/assembly/assembly_doc.h"
+#include "../scene_bounds.h"
 
 #include "ugnx/core/material.h"
 #include "ugnx/core/standards_db.h"
@@ -115,17 +116,6 @@ struct ComponentPath {
         return xf;
     }
 };
-
-BoundingBox3D worldBounds(const BoundingBox3D& local, const RigidTransform& pose) {
-    BoundingBox3D world;
-    if (!local.valid()) return world;
-    for (int mask = 0; mask < 8; ++mask) {
-        world.expand(pose.applyPoint({mask & 1 ? local.maxPt.x : local.minPt.x,
-                                     mask & 2 ? local.maxPt.y : local.minPt.y,
-                                     mask & 4 ? local.maxPt.z : local.minPt.z}));
-    }
-    return world;
-}
 
 bool canAddChild(const AssemblyDocument& doc, SafeTag parentTag) {
     if (!parentTag) return true;
@@ -1426,30 +1416,44 @@ RigidTransform AssemblyDocument::effectiveTransform(const AssemblyComponent& com
     return displayWorldTransform(comp);
 }
 
-BoundingBox3D AssemblyDocument::computeWorldBoundingBox() const {
-    auto accumulate = [this](bool solidsOnly) {
-        BoundingBox3D box;
-        for (const auto& comp : components_) {
-            if (!comp.part || comp.isSubAssemblyNode) continue;
-            const ComponentPath path(*this, comp);
-            if (!path.valid || path.suppressed || !path.visible) continue;
-            const RigidTransform xf = designWorldTransform(comp);
-            for (const auto& b : comp.part->activeBodies()) {
-                if (b.brep.isNull()) continue;
-                if (solidsOnly && (b.isSheet || b.isCurve)) continue;
-                const BoundingBox3D lb = b.mesh.bounds.valid() ? b.mesh.bounds : b.brep.boundingBox();
-                if (lb.valid()) box.expand(worldBounds(lb, xf));
+namespace {
+// Keep reference geometry in design coordinates even when the view is exploded.
+BoundingBox3D designGeometryBounds(const AssemblyDocument& doc, bool forFraming) {
+    BoundingBox3D all, solids;
+    detail::FramingBounds framing;
+    if (forFraming) framing.reserve(doc.components().size());
+    for (const auto& comp : doc.components()) {
+        if (!comp.part || comp.isSubAssemblyNode) continue;
+        const ComponentPath path(doc, comp);
+        if (!path.valid || path.suppressed || !path.visible) continue;
+        const RigidTransform xf = path.world(false);
+        for (const auto& b : comp.part->activeBodies()) {
+            if (b.brep.isNull()) continue;
+            if (forFraming) {
+                const auto& layers = comp.part->layers();
+                const auto tag = layers.allObjectProps().contains(b.bodyTag) ? b.bodyTag : b.ownerFeatureTag;
+                if (!layers.isObjectVisible(tag)) continue;
             }
+            const auto local = b.mesh.bounds.valid() ? b.mesh.bounds : b.brep.boundingBox();
+            const auto placed = detail::placedBounds(local, xf);
+            if (forFraming && !framing.expand(placed)) continue;
+            if (!b.isSheet && !b.isCurve) solids.expand(placed);
+            if (!forFraming) all.expand(placed);
         }
-        return box;
-    };
-    BoundingBox3D box = accumulate(true);
-    if (!box.valid()) box = accumulate(false);
-    return box;
+    }
+    // Preserve the usual solids-first origin unless the visible geometry
+    // establishes a separate core, which may itself include open sheets.
+    if (forFraming) return framing.bounds(solids);
+    return solids.valid() ? solids : all;
+}
+} // namespace
+
+BoundingBox3D AssemblyDocument::computeWorldBoundingBox() const {
+    return designGeometryBounds(*this, false);
 }
 
 bool AssemblyDocument::recenterReferenceCsysToGeometry() {
-    const BoundingBox3D box = computeWorldBoundingBox();
+    const BoundingBox3D box = designGeometryBounds(*this, true);
     if (!box.valid()) return false;
     referenceCsys_.origin = box.center();
     return true;
@@ -2108,7 +2112,7 @@ std::vector<InterferencePair> AssemblyDocument::runInterferenceCheckWithClearanc
         const auto pose = designWorldTransform(comp);
         for (const auto& body : comp.part->activeBodies()) {
             if (body.brep.isNull() || body.brep.solidCount() == 0) continue;
-            const auto box = worldBounds(body.brep.boundingBox(), pose);
+            const auto box = detail::placedBounds(body.brep.boundingBox(), pose);
             if (!box.valid() || !finiteVector(box.minPt) || !finiteVector(box.maxPt))
                 throw std::runtime_error("无法获取组件包围盒 " + comp.instanceName);
             entries.push_back({comp, body.brep, pose, box, {}});

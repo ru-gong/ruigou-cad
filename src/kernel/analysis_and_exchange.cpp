@@ -3,6 +3,7 @@
 #include <IGESData_IGESModel.hxx>
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
+#include "ugnx/kernel/creo_bridge.h"
 #include "ugnx/assembly/assembly_doc.h"
 
 #include <BOPAlgo_ArgumentAnalyzer.hxx>
@@ -176,6 +177,15 @@ std::filesystem::path toFsPath(const std::string& utf8Path) {
     return std::filesystem::path(
         reinterpret_cast<const char8_t*>(utf8Path.data()),
         reinterpret_cast<const char8_t*>(utf8Path.data() + utf8Path.size()));
+}
+
+// The format-specific readers accept the original path (including a Creo
+// revision). Only the default CAD display name needs the extra suffix removed.
+std::string exchangeStem(const std::string& filePath) {
+    const auto parsed = parseCreoFilename(filePath);
+    if (parsed.hasVersionSuffix) return parsed.displayStem;
+    const auto stem = toFsPath(filePath).stem().u8string();
+    return {stem.begin(), stem.end()};
 }
 
 bool ensureParentDirectory(const std::string& filePath, std::string* errorOut) {
@@ -3813,6 +3823,11 @@ private:
     std::filesystem::path temporary;
 };
 
+// The local Creo decoder also reads and exports STEP on worker threads.
+// Serialize XCAF's shared application and exchange settings at the API
+// boundary so no caller holds this lock during a subprocess or HTTP request.
+std::mutex exchangeMutex;
+
 struct XcafExchangeDocument {
     occ::handle<XCAFApp_Application> app = XCAFApp_Application::GetApplication();
     occ::handle<TDocStd_Document> doc;
@@ -4300,6 +4315,7 @@ StepResult readPlainStep(const std::string& filePath, StepImportReport& report) 
 }
 
 StepResult readStepFile(const std::string& filePath, bool preserveHierarchy, StepImportReport& report) {
+    std::lock_guard lock(exchangeMutex);
     report = {};
     report.detectedLengthUnit.clear();
     report.unitScaleToMm = 0.0;
@@ -4353,8 +4369,7 @@ StepResult readStepFile(const std::string& filePath, bool preserveHierarchy, Ste
             if (products == 1 && !hasOccurrence) result.isAssemblyStructure = false;
         }
         if (result.isAssemblyStructure) {
-            const auto stem = path.stem().u8string();
-            result.assembly = std::make_shared<AssemblyDocument>(std::string(stem.begin(), stem.end()));
+            result.assembly = std::make_shared<AssemblyDocument>(exchangeStem(filePath));
             HierarchyReader hierarchy{result, report, colors, {}};
             for (const auto& root : roots) hierarchy.visit(root, kNullTag, {}, roots.Length() == 1, {});
             if (report.importedOccurrences > 0) result.assembly->recenterReferenceCsysToGeometry();
@@ -4533,6 +4548,7 @@ ErrorCode CadExchange::exportStep(
     const std::vector<ImportedStepItem>& items,
     StepSchemaVersion schema,
     std::string* errorOut) {
+    std::lock_guard lock(exchangeMutex);
     if (filePath.empty() || items.empty()) {
         if (errorOut) *errorOut = "Empty STEP output path or item list";
         return ErrorCode::InvalidInput;
@@ -4608,6 +4624,7 @@ ErrorCode CadExchange::exportStepHierarchy(
     const std::vector<StepExportPrototype>& prototypes,
     const std::vector<StepExportOccurrence>& occurrences,
     StepSchemaVersion schema, std::string* errorOut) {
+    std::lock_guard lock(exchangeMutex);
     auto fail = [&](ErrorCode code, const std::string& message) {
         if (errorOut) *errorOut = message;
         return code;
@@ -4689,6 +4706,7 @@ ErrorCode CadExchange::exportStepHierarchy(
 }
 
 Result<std::vector<ImportedStepItem>> CadExchange::importIges(const std::string& filePath) {
+    std::lock_guard lock(exchangeMutex);
     try {
         if (filePath.empty() || !std::filesystem::exists(toFsPath(filePath)))
             return Result<std::vector<ImportedStepItem>>::failure(ErrorCode::IoError, "IGES file does not exist: " + filePath);
@@ -4762,6 +4780,7 @@ ErrorCode CadExchange::exportIges(
     const std::string& filePath,
     const std::vector<ImportedStepItem>& items,
     std::string* errorOut) {
+    std::lock_guard lock(exchangeMutex);
     if (filePath.empty() || items.empty()) {
         if (errorOut) *errorOut = "Empty IGES output path or item list";
         return ErrorCode::InvalidInput;
@@ -5147,9 +5166,10 @@ TopoDS_Shape sewMeshFaces(const Poly_Triangulation& mesh) {
     return promoteClosedShells(sewn);
 }
 
-BrepBody meshBody(const std::vector<gp_Pnt>& vertices, const std::vector<TriangleIndices>& triangles) {
+BrepBody meshBody(const std::vector<gp_Pnt>& vertices, const std::vector<TriangleIndices>& triangles,
+                  int maxPlanarTriangles = kMaxPlanarMeshTriangles) {
     auto mesh = weldMesh(vertices, triangles);
-    if (mesh->NbTriangles() <= kMaxPlanarMeshTriangles) {
+    if (mesh->NbTriangles() <= maxPlanarTriangles) {
         try {
             const auto sewn = sewMeshFaces(*mesh);
             if (!sewn.IsNull()) return BrepBody(sewn);
@@ -5177,11 +5197,6 @@ Number parseNumber(std::string_view text) {
         throw std::runtime_error("Invalid number: " + std::string(text));
     }
     return value;
-}
-
-std::string pathStem(const std::filesystem::path& path) {
-    const auto bytes = path.stem().u8string();
-    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
 }
 
 std::string restOfLine(std::istream& input) {
@@ -5304,6 +5319,11 @@ void triangulateObjFace(const std::vector<gp_Pnt>& vertices, std::vector<int>& f
 } // namespace
 
 MeshImportResult CadExchange::importStl(const std::string& filePath) {
+    return importStl(filePath, kMaxPlanarMeshTriangles);
+}
+
+MeshImportResult CadExchange::importStl(const std::string& filePath, int maxPlanarTriangles) {
+    std::lock_guard lock(exchangeMutex);
     try {
         const auto path = toFsPath(filePath);
         std::ifstream input(path, std::ios::binary);
@@ -5323,7 +5343,7 @@ MeshImportResult CadExchange::importStl(const std::string& filePath) {
             triangles.push_back({a - 1, b - 1, c - 1});
         }
         std::vector<ImportedStepItem> items;
-        items.push_back({pathStem(path), meshBody(vertices, triangles)});
+        items.push_back({exchangeStem(filePath), meshBody(vertices, triangles, maxPlanarTriangles)});
         return MeshImportResult::success(std::move(items));
     } catch (const std::exception& ex) {
         return MeshImportResult::failure(ErrorCode::InvalidInput, ex.what());
@@ -5337,7 +5357,7 @@ MeshImportResult CadExchange::importObj(const std::string& filePath) {
         if (!input) return MeshImportResult::failure(ErrorCode::IoError, "Cannot open OBJ: " + filePath);
         using GroupKey = std::array<std::string, 3>; // object, group, material
         struct Group { GroupKey key; std::vector<TriangleIndices> triangles; };
-        GroupKey key{pathStem(path), {}, {}};
+        GroupKey key{exchangeStem(filePath), {}, {}};
         std::map<GroupKey, std::size_t> groupIndices;
         std::vector<Group> groups;
         std::vector<gp_Pnt> vertices;
