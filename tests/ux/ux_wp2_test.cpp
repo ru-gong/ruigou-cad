@@ -1,14 +1,22 @@
+#include "ugnx/ui/main_window.h"
 #include "ugnx/ui/viewport_3d.h"
 #include "ugnx/ui/viewport_hud.h"
 #include "ugnx/ui/ui_design_tokens.h"
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
+#include <QDialog>
 #include <QMenu>
+#include <QPointingDevice>
 #include <QPushButton>
+#include <QScopeGuard>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QTest>
 #include <QToolButton>
+#include <QWindow>
+#include <QtTest/qtestspontaneevent.h>
 #include <gtest/gtest.h>
 #include <array>
 #include <cmath>
@@ -34,6 +42,22 @@ protected:
     Vec3 cameraUp() const { return viewport.camUp_; }
     Vec3 cameraForward() const { return viewport.camForward_; }
     bool badgeReady() const { return viewport.cursorBadgeReady_; }
+    bool waitForBadge() {
+        // Cocoa may report the physical pointer leaving while the synthetic
+        // pointer dwells. Stop native leaves before Qt forwards them to the
+        // widget, and preserve underMouse() on direct widget delivery.
+        struct DwellFilter final : QObject {
+            bool eventFilter(QObject* target, QEvent* event) override {
+                if (event->type() != QEvent::Leave || !event->spontaneous()) return false;
+                if (auto* widget = qobject_cast<QWidget*>(target))
+                    widget->setAttribute(Qt::WA_UnderMouse, true);
+                return true;
+            }
+        } filter;
+        if (auto* window = viewport.windowHandle()) window->installEventFilter(&filter);
+        viewport.installEventFilter(&filter);
+        return QTest::qWaitFor([&] { return badgeReady(); }, 1500);
+    }
     int badgeTimerId() const { return viewport.cursorBadgeTimer_.timerId(); }
     int badgeDelay() const { return viewport.cursorBadgeTimer_.interval(); }
     bool badgeAllowed() const { return viewport.canShowCursorBadge(); }
@@ -42,6 +66,17 @@ protected:
         QMouseEvent move(QEvent::MouseMove, pos, viewport.mapToGlobal(pos), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(&viewport, &move);
     }
+    void rightMouse(QEvent::Type type, QPoint offset = {}, Qt::KeyboardModifiers mods = Qt::NoModifier,
+                    const QPointingDevice* device = QPointingDevice::primaryPointingDevice()) {
+        const QPoint pos = viewport.rect().center() + offset;
+        QMouseEvent event(type, pos, viewport.mapToGlobal(pos),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::RightButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::RightButton, mods, device);
+        QApplication::sendEvent(&viewport, &event);
+    }
+    QPointF projected(Vec3 point) const { return viewport.worldToScreen(point); }
+    bool radialVisible() const { return viewport.radialMenuActive_; }
+    bool strokePending() const { return !viewport.strokePointsUV_.empty(); }
 
     void renderSketch() {
         QImage image(viewport.size(), QImage::Format_ARGB32_Premultiplied);
@@ -171,6 +206,142 @@ TEST_F(UX_WP2, EscapeConsumesTransientBeforeEmittingIdle) {
     QTest::keyClick(&viewport, Qt::Key_Escape);
     EXPECT_EQ(idle.size(), 1);
     EXPECT_TRUE(viewport.currentSelection().empty());
+}
+
+TEST_F(UX_WP2, RightDragPansFromPressAndKeepsShortClicksAndEscapeDistinct) {
+#ifdef Q_OS_MACOS
+    EXPECT_TRUE(viewport.isTrackpadNavigationMode());
+#else
+    EXPECT_FALSE(viewport.isTrackpadNavigationMode());
+#endif
+    viewport.setTrackpadNavigationMode(true);
+    QSignalSpy commands(&viewport, &Viewport3D::radialCommandTriggered);
+    QSignalSpy menus(&viewport, &Viewport3D::contextMenuRequestedAt);
+    QSignalSpy idle(&viewport, &Viewport3D::escapeIdle);
+    const auto target = viewport.cameraTarget();
+    const QPointF start = projected(target);
+    rightMouse(QEvent::MouseButtonPress);
+    rightMouse(QEvent::MouseMove, {2, 2});
+    EXPECT_LT((target - viewport.cameraTarget()).length(), 1e-9);
+    rightMouse(QEvent::MouseMove, {3, 2}, Qt::ControlModifier);
+    EXPECT_EQ(viewport.cursor().shape(), Qt::SizeAllCursor);
+    EXPECT_EQ((projected(target) - start).toPoint(), QPoint(3, 2));
+    rightMouse(QEvent::MouseMove, {36, -8});
+    rightMouse(QEvent::MouseButtonRelease, {36, -8});
+    EXPECT_EQ((projected(target) - start).toPoint(), QPoint(36, -8));
+    EXPECT_NE(viewport.cursor().shape(), Qt::SizeAllCursor);
+    EXPECT_TRUE(menus.isEmpty());
+    rightMouse(QEvent::MouseButtonPress);
+    rightMouse(QEvent::MouseMove, {2, 2});
+    rightMouse(QEvent::MouseButtonRelease, {2, 2});
+    EXPECT_EQ(menus.size(), 1);
+    rightMouse(QEvent::MouseButtonPress);
+    rightMouse(QEvent::MouseMove, {13, 0});
+    QTest::keyClick(&viewport, Qt::Key_Escape);
+    rightMouse(QEvent::MouseMove, {44, 0});
+    rightMouse(QEvent::MouseButtonRelease, {44, 0});
+    EXPECT_EQ((projected(target) - start).toPoint(), QPoint(49, -8));
+    EXPECT_NE(viewport.cursor().shape(), Qt::SizeAllCursor);
+    EXPECT_TRUE(idle.isEmpty());
+    EXPECT_TRUE(commands.isEmpty());
+    EXPECT_EQ(menus.size(), 1);
+}
+
+TEST_F(UX_WP2, RightDragLatchesDeviceAndRadialModifiersAtPress) {
+    QPointingDevice mouse("mouse", 501, QInputDevice::DeviceType::Mouse, QPointingDevice::PointerType::Generic,
+                          QInputDevice::Capability::Position, 1, 3);
+    QPointingDevice pad("touchpad", 502, QInputDevice::DeviceType::TouchPad, QPointingDevice::PointerType::Finger,
+                        QInputDevice::Capability::Position, 5, 1);
+    QSignalSpy commands(&viewport, &Viewport3D::radialCommandTriggered);
+    const auto target = viewport.cameraTarget();
+    for (auto mods : {Qt::NoModifier, Qt::ControlModifier, Qt::MetaModifier}) {
+        viewport.setTrackpadNavigationMode(mods != Qt::NoModifier);
+        rightMouse(QEvent::MouseButtonPress, {}, mods, mods == Qt::NoModifier ? &mouse : &pad);
+        rightMouse(QEvent::MouseMove, {0, -13});
+        EXPECT_FALSE(radialVisible());
+        rightMouse(QEvent::MouseMove, {0, -14});
+        EXPECT_TRUE(radialVisible());
+        rightMouse(QEvent::MouseMove, {0, -40});
+        rightMouse(QEvent::MouseButtonRelease, {0, -40});
+        ASSERT_EQ(commands.size(), 1);
+        EXPECT_EQ(commands.takeFirst().front().toString(), "UG_VIEW_FIT");
+        EXPECT_LT((target - viewport.cameraTarget()).length(), 1e-9);
+    }
+    viewport.setTrackpadNavigationMode(false);
+    rightMouse(QEvent::MouseButtonPress, {}, Qt::NoModifier, &pad);
+    rightMouse(QEvent::MouseMove, {0, -40});
+    rightMouse(QEvent::MouseButtonRelease, {0, -40});
+    EXPECT_GT((target - viewport.cameraTarget()).length(), 1e-6);
+    EXPECT_TRUE(commands.isEmpty());
+}
+
+TEST_F(UX_WP2, RightPanPreservesUnfinishedSketchUntilClick) {
+    viewport.setTrackpadNavigationMode(true);
+    viewport.setOrthographicProjection(true);
+    viewport.enterSketchTask(&sketch, 1);
+    viewport.setSketchTool(SketchInteractiveTool::StudioSpline);
+    QTest::mouseClick(&viewport, Qt::LeftButton, {}, viewport.rect().center());
+    ASSERT_TRUE(strokePending());
+    const auto target = viewport.cameraTarget();
+    const auto start = projected(target);
+    rightMouse(QEvent::MouseButtonPress);
+    rightMouse(QEvent::MouseMove, {-35, 24});
+    rightMouse(QEvent::MouseButtonRelease, {-35, 24});
+    EXPECT_TRUE(strokePending());
+    EXPECT_EQ((projected(target) - start).toPoint(), QPoint(-35, 24));
+    rightMouse(QEvent::MouseButtonPress);
+    rightMouse(QEvent::MouseButtonRelease);
+    EXPECT_FALSE(strokePending());
+}
+
+TEST_F(UX_WP2, TrackpadPreferenceAndViewActionStayInSync) {
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4");
+    const auto key = QStringLiteral("mouse/trackpadMode");
+    QVariantMap saved;
+    for (const auto& name : settings.allKeys()) saved.insert(name, settings.value(name));
+    const auto restore = qScopeGuard([&] {
+        for (const auto& name : settings.allKeys()) {
+            if (saved.contains(name)) settings.setValue(name, saved.value(name));
+            else settings.remove(name);
+        }
+    });
+    const bool initial = !viewport.isTrackpadNavigationMode();
+    settings.setValue(key, initial);
+    MainWindow window;
+    auto* action = window.findChild<QAction*>("TrackpadNavigationMode");
+    ASSERT_TRUE(action && action->isCheckable());
+    EXPECT_EQ(action->isChecked(), initial);
+    EXPECT_EQ(window.viewport3D()->isTrackpadNavigationMode(), initial);
+    window.setInteractivePromptsSuppressed(true);
+    action->trigger();
+    EXPECT_EQ(window.viewport3D()->isTrackpadNavigationMode(), !initial);
+    EXPECT_EQ(settings.value(key).toBool(), initial);
+    window.viewport3D()->setTrackpadNavigationMode(initial);
+    EXPECT_EQ(action->isChecked(), initial);
+    window.setInteractivePromptsSuppressed(false);
+    action->trigger();
+    EXPECT_EQ(settings.value(key).toBool(), !initial);
+
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        timer.stop();
+        for (auto* box : dialog->findChildren<QCheckBox*>()) {
+            if (!box->text().startsWith("触摸板模式")) continue;
+            EXPECT_EQ(box->isChecked(), !initial);
+            box->click();
+            dialog->accept();
+            return;
+        }
+        ADD_FAILURE() << "Missing trackpad preference";
+        dialog->reject();
+    });
+    timer.start(10);
+    window.executeCommand("UG_PREFERENCES_USER_INTERFACE");
+    EXPECT_EQ(action->isChecked(), initial);
+    EXPECT_EQ(window.viewport3D()->isTrackpadNavigationMode(), initial);
+    EXPECT_EQ(settings.value(key).toBool(), initial);
 }
 
 TEST_F(UX_WP2, ContextBannerKeepsReturnAccessibleAtNarrowWidths) {
@@ -312,7 +483,7 @@ TEST_F(UX_WP2, CursorPromptWaitsForDwellAndSuppressesTransientStates) {
     viewport.setCursorPrompt(QStringLiteral("选择目标平面 (1/2)"));
     EXPECT_EQ(badgeDelay(), 300);
     EXPECT_FALSE(badgeReady());
-    ASSERT_TRUE(QTest::qWaitFor([&] { return badgeReady(); }, 1500));
+    ASSERT_TRUE(waitForBadge());
     EXPECT_TRUE(badgeAllowed());
     moveMouse({viewport.width() - 76, 76});
     EXPECT_FALSE(badgeReady());
@@ -348,7 +519,15 @@ TEST_F(UX_WP2, MovingWithinOneFaceKeepsTheOriginalDwellTimer) {
     ASSERT_NE(timer, -1);
     moveMouse(center + QPoint(8,4));
     EXPECT_EQ(timer, badgeTimerId());
-    ASSERT_TRUE(QTest::qWaitFor([&] { return badgeReady(); }, 1500));
+    // Reproduce a tracking-area exit even on hosts with a stationary pointer.
+    QTimer::singleShot(0, &viewport, [this, timer] {
+        QEvent leave(QEvent::Leave);
+        QSpontaneKeyEvent::setSpontaneous(&leave);
+        qApp->notify(&viewport, &leave);
+        EXPECT_TRUE(viewport.underMouse());
+        EXPECT_EQ(badgeTimerId(), timer);
+    });
+    ASSERT_TRUE(waitForBadge());
     moveMouse({viewport.width() - 10, viewport.height() - 10});
     EXPECT_TRUE(viewport.hoverSummaryText().isEmpty());
     EXPECT_FALSE(badgeReady());
@@ -410,7 +589,7 @@ TEST_F(UX_WP2, HighResolutionCaptureExcludesHudChildrenAndCursorPrompt) {
     viewport.setAttribute(Qt::WA_UnderMouse, true);
     moveMouse({400,240});
     viewport.setCursorPrompt(QStringLiteral("选择目标"));
-    ASSERT_TRUE(QTest::qWaitFor([&] { return badgeReady(); }, 1500));
+    ASSERT_TRUE(waitForBadge());
     ASSERT_TRUE(viewport.findChild<HeadsUpViewToolbar*>()->isVisible());
     ASSERT_TRUE(viewport.findChild<SelectionChip*>()->isVisible());
     ASSERT_TRUE(viewport.findChild<InContextBanner*>()->isVisible());

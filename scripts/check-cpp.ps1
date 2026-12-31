@@ -34,6 +34,7 @@ $incArgs = @(
     "/I$qtInc\QtOpenGLWidgets",
     "/I$qtInc\QtPrintSupport",
     "/I$qtInc\QtConcurrent",
+    "/I$qtInc\QtNetwork",
     "/I$qtInc\QtTest"
 )
 

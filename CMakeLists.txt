@@ -72,7 +72,7 @@ if(WIN32)
     set(UGNX_QT_ROOT "C:/Users/rea/Documents/rea/cad/tools/Qt/6.10.3/msvc2022_64" CACHE PATH "Qt 6.10.3 MSVC root")
 
     find_package(Qt6 6.10.3 EXACT CONFIG REQUIRED
-        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Test
+        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Network Test
         PATHS "${UGNX_QT_ROOT}"
         NO_DEFAULT_PATH
     )
@@ -105,7 +105,7 @@ else()
     endif()
 
     find_package(Qt6 CONFIG REQUIRED
-        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Test
+        COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets PrintSupport Concurrent Network Test
     )
     find_package(OpenCASCADE CONFIG REQUIRED)
     list(APPEND EXTRA_HEADER_DIRS "${OpenCASCADE_INCLUDE_DIR}")
@@ -143,6 +143,16 @@ add_library(ugnx_engine STATIC
     src/kernel/sync_ops_ext.cpp
     src/kernel/sheet_metal_ops.cpp
     src/kernel/analysis_and_exchange.cpp
+    src/kernel/creo_bridge.cpp
+    src/kernel/creo_cache.cpp
+    src/kernel/creo_cgf.cpp
+    src/kernel/creo_cgf_patch.cpp
+    src/kernel/creo_cgf_polygon.cpp
+    src/kernel/creo_cgf_graph.cpp
+    src/kernel/creo_cgf_surface.cpp
+    src/kernel/creo_local.cpp
+    src/kernel/creo_psb.cpp
+    src/kernel/creo_tessellation.cpp
     src/sketch/sketch_entities_and_solver.cpp
     src/feature/part_document.cpp
     src/assembly/assembly_and_reuse.cpp
@@ -162,6 +172,7 @@ target_link_libraries(ugnx_engine PUBLIC
     Qt6::Gui
     Qt6::PrintSupport
     Qt6::Concurrent
+    Qt6::Network
     Threads::Threads
 )
 if(TARGET Eigen3::Eigen)
@@ -196,6 +207,7 @@ add_library(ugnx_ui STATIC
     src/ui/viewport_3d.cpp
     src/ui/drafting_canvas.cpp
     src/ui/main_window.cpp
+    src/ui/creo_dialogs.cpp
     src/ui/ui_widgets.cpp
     src/ui/viewport_hud.cpp
     src/ui/ribbon_bar.cpp
@@ -233,6 +245,22 @@ if(APPLE AND RG_MACOS_BUNDLE)
     )
 endif()
 target_link_libraries(ug_nx_studio PRIVATE ugnx_ui)
+
+# Keep the deployable Windows service available from the bridge settings dialog.
+set(RG_BRIDGE_FILES
+    tools/creo-bridge/ruigou_creo_bridge.py
+    tools/creo-bridge/start_creo_bridge.bat
+    tools/creo-bridge/README.md
+)
+if(APPLE AND RG_MACOS_BUNDLE)
+    target_sources(ug_nx_studio PRIVATE ${RG_BRIDGE_FILES})
+    set_source_files_properties(${RG_BRIDGE_FILES} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/tools/creo-bridge")
+else()
+    foreach(bridge_file IN LISTS RG_BRIDGE_FILES)
+        configure_file("${bridge_file}" "${CMAKE_CURRENT_BINARY_DIR}/${bridge_file}" COPYONLY)
+    endforeach()
+endif()
 
 # Headless CLI & Journal Runner
 add_executable(ug_nx_cli

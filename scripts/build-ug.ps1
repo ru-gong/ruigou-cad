@@ -68,10 +68,10 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
 function Stage-RuntimeDlls {
     param([string]$TargetDir)
-    # 1. MSVC 14.44 CRT + Explicit Qt6 PrintSupport/Concurrent DLLs
+    # 1. MSVC 14.44 CRT + Explicit Qt6 PrintSupport/Concurrent/Network DLLs
     Copy-Item (Join-Path $msvcRedistDir 'Microsoft.VC143.CRT\*.dll') -Destination $TargetDir -Force
     Copy-Item -LiteralPath (Join-Path $msvcRedistDir 'Microsoft.VC143.OpenMP\vcomp140.dll') -Destination $TargetDir -Force
-    foreach ($qtDll in @('Qt6PrintSupport.dll','Qt6Concurrent.dll')) {
+    foreach ($qtDll in @('Qt6PrintSupport.dll','Qt6Concurrent.dll','Qt6Network.dll')) {
         $qSrc = Join-Path $ToolchainRoot "tools\Qt\6.10.3\msvc2022_64\bin\$qtDll"
         if (Test-Path $qSrc) { Copy-Item $qSrc -Destination $TargetDir -Force }
     }
@@ -162,6 +162,9 @@ if ($PackageRelease) {
             Copy-Item -LiteralPath (Join-Path $buildDir $exe) -Destination $pkgDir -Force
         }
     }
+    $bridgeDir = Join-Path $pkgDir 'tools\creo-bridge'
+    New-Item -ItemType Directory -Force -Path $bridgeDir | Out-Null
+    Copy-Item -Path (Join-Path $buildDir 'tools\creo-bridge\*') -Destination $bridgeDir -Force
     Stage-RuntimeDlls $pkgDir
     Deploy-QtRuntime $pkgDir
     if (!(Test-Path -LiteralPath (Join-Path $pkgDir 'vcomp140.dll'))) {

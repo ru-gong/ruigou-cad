@@ -41,6 +41,12 @@ if ! command -v brew >/dev/null 2>&1; then
 fi
 
 BREW_PREFIX="$(brew --prefix)"
+if CADMPEG_BIN="$(command -v cadmpeg)"; then
+    echo "Offline Creo reader: ${CADMPEG_BIN}"
+else
+    echo "Tip: brew install cadmpeg/tap/cadmpeg enables offline native Creo folder opening"
+fi
+
 MISSING_PKGS=()
 for formula in cmake ninja qt opencascade eigen nlohmann-json googletest; do
     if [[ ! -d "${BREW_PREFIX}/opt/${formula}" ]]; then

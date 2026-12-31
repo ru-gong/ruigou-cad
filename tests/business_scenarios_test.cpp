@@ -6,6 +6,7 @@
 #include "ugnx/drafting/drawing_sheet.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
+#include "ugnx/kernel/creo_bridge.h"
 #include "ugnx/kernel/curve_surface_ops.h"
 #include "ugnx/kernel/modeling_ops.h"
 #include "ugnx/kernel/sheet_metal_ops.h"
@@ -15,18 +16,33 @@
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/measure_controller.h"
 #include "ugnx/ui/viewport_hud.h"
+#include "../src/kernel/creo_cache.h"
+#include "../src/kernel/creo_cgf.h"
+#include "../src/kernel/creo_local.h"
+#include "../src/kernel/creo_psb.h"
 
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepGProp.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <GProp_GProps.hxx>
+#include <Poly_Triangulation.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
+#include <gp_Cylinder.hxx>
+#include <gp_Pln.hxx>
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFrame>
+#include <QHostAddress>
 #include <QImage>
 #include <QInputDevice>
 #include <QKeyEvent>
@@ -38,18 +54,34 @@
 #include <QPushButton>
 #include <QRectF>
 #include <QSettings>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QSurfaceFormat>
+#include <QTabBar>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
+#include <QTimer>
+#include <QVariant>
 #include <QWheelEvent>
+#include <QtEndian>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <future>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <numbers>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1445,6 +1477,2380 @@ TEST(BusinessScenarios, HierarchicalXcafStepExport_PreservesSharedPrototypesSubA
     expectRgb(faceColors.at(face), faceColor, 0.01);
 }
 
+using CreoFiles = std::map<std::string, QByteArray>;
+
+// main() already redirects QSettings into the process's temporary directory.
+// Do not let a developer's bridge URL, token or mode influence either engine.
+class ScopedCreoSettings {
+public:
+    ScopedCreoSettings() {
+        settings_.beginGroup("creoBridge");
+        for (const auto& key : settings_.allKeys()) original_[key] = settings_.value(key);
+        settings_.remove("");
+        for (const auto* key : {"RUIGOU_CREO_BRIDGE_URL", "RUIGOU_CREO_BRIDGE_TOKEN", "RUIGOU_CREO_MODE",
+                                "RUIGOU_CADMPEG_EXE", "RUIGOU_CREO_SKIP_ECAD_PASSIVES", "RGCAD_TEST_CADMPEG_ROOT"}) {
+            environment_[key] = qgetenv(key);
+            qunsetenv(key);
+        }
+    }
+    ~ScopedCreoSettings() {
+        settings_.remove("");
+        for (const auto& [key, value] : original_) settings_.setValue(key, value);
+        for (const auto& [key, value] : environment_) {
+            if (value.isNull()) qunsetenv(key.constData());
+            else qputenv(key.constData(), value);
+        }
+    }
+private:
+    QSettings settings_{QSettings::defaultFormat(), QSettings::UserScope, "UGNXStudio", "Studio4"};
+    std::map<QString, QVariant> original_;
+    std::map<QByteArray, QByteArray> environment_;
+};
+
+void writeCreoFiles(const QDir& project, const CreoFiles& files) {
+    for (const auto& [relative, bytes] : files) {
+        SCOPED_TRACE(relative);
+        QFile file(project.filePath(QString::fromStdString(relative)));
+        ASSERT_TRUE(QDir().mkpath(QFileInfo(file).absolutePath()));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly)) << file.errorString().toStdString();
+        ASSERT_EQ(file.write(bytes), bytes.size());
+    }
+}
+
+// Read exact entry names, not substrings: ".asm.1" is also a prefix of ".asm.12".
+void expectCreoZip(const QByteArray& zip, const CreoFiles& expected) {
+    auto u16 = [&](qsizetype i) { return qFromLittleEndian<quint16>(zip.constData() + i); };
+    auto u32 = [&](qsizetype i) { return qFromLittleEndian<quint32>(zip.constData() + i); };
+    ASSERT_GE(zip.size(), 22);
+    const auto end = zip.size() - 22;
+    ASSERT_EQ(u32(end), 0x06054b50u);
+    ASSERT_EQ(u16(end + 8), expected.size());
+    ASSERT_EQ(u16(end + 10), expected.size());
+    qsizetype central = u32(end + 16);
+    ASSERT_EQ(central + u32(end + 12), end);
+    const auto dataEnd = central;
+    std::set<std::string> seen;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_LE(central + 46, end);
+        ASSERT_EQ(u32(central), 0x02014b50u);
+        const auto nameSize = u16(central + 28);
+        ASSERT_LE(central + 46 + nameSize, end);
+        const auto name = zip.mid(central + 46, nameSize).toStdString();
+        SCOPED_TRACE(name);
+        ASSERT_TRUE(seen.insert(name).second);
+        ASSERT_TRUE(expected.contains(name));
+        const auto& bytes = expected.at(name);
+        const qsizetype local = u32(central + 42);
+        ASSERT_LE(local + 30, dataEnd);
+        ASSERT_EQ(u32(local), 0x04034b50u);
+        EXPECT_EQ(u16(local + 6), u16(central + 8));
+        EXPECT_NE(u16(local + 6) & (1 << 11), 0);
+        EXPECT_EQ(u16(local + 8), 0);
+        EXPECT_EQ(u16(central + 10), 0);
+        EXPECT_EQ(u32(local + 18), bytes.size());
+        EXPECT_EQ(u32(local + 22), bytes.size());
+        EXPECT_EQ(u32(central + 20), bytes.size());
+        EXPECT_EQ(u32(central + 24), bytes.size());
+        ASSERT_EQ(u16(local + 26), nameSize);
+        const auto payload = local + 30 + nameSize + u16(local + 28);
+        ASSERT_LE(payload + bytes.size(), dataEnd);
+        EXPECT_EQ(zip.mid(local + 30, nameSize).toStdString(), name);
+        EXPECT_EQ(zip.mid(payload, bytes.size()), bytes);
+        quint32 crc = 0xffffffffu;
+        for (unsigned char ch : bytes) {
+            crc ^= ch;
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+        }
+        EXPECT_EQ(u32(local + 14), ~crc);
+        EXPECT_EQ(u32(central + 16), ~crc);
+        central += 46 + nameSize + u16(central + 30) + u16(central + 32);
+    }
+    EXPECT_EQ(central, end);
+}
+
+TEST(BusinessScenarios, CreoFolderScannerResolvesHighestVersionsRootAssemblyAndVersionedStep) {
+    const auto parsed = parseCreoFilename("02_YG2601_DOCK_ASSY.ASM.12");
+    EXPECT_EQ(parsed.kind, CreoFileKind::Assembly);
+    EXPECT_EQ(parsed.displayStem, "02_YG2601_DOCK_ASSY");
+    EXPECT_EQ(parsed.canonicalStem, "02_yg2601_dock_assy");
+    EXPECT_EQ(parsed.logicalName, "02_yg2601_dock_assy.asm");
+    EXPECT_EQ(parsed.version, 12);
+    EXPECT_TRUE(parsed.hasVersionSuffix);
+    EXPECT_EQ(parseCreoFilename("case.prt.0").kind, CreoFileKind::Other);
+    EXPECT_EQ(parseCreoFilename("case.prt.1000000").kind, CreoFileKind::Other);
+    EXPECT_EQ(parseCreoFilename("case.drw.999999").kind, CreoFileKind::Drawing);
+    EXPECT_EQ(effectiveCadExtensionLower("bracket.STP.4"), "step");
+    EXPECT_EQ(effectiveCadExtensionLower("sheet.igs.2"), "iges");
+    EXPECT_EQ(effectiveCadExtensionLower("mesh.StL.3"), "stl");
+    EXPECT_EQ(effectiveCadExtensionLower("mesh.OBJ.2"), "obj");
+    EXPECT_EQ(effectiveCadExtensionLower("block.BREP.1"), "brep");
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.path());
+    QByteArray sub("#UGC:2 ASSEMBLY\npcb.prt\n");
+    for (char ch : std::string(" CONNECTOR.PRT ")) {
+        sub.append(ch);
+        sub.append('\0');
+    }
+    const CreoFiles latest{
+        {"02_yg2601_dock_assy.asm.12", "#UGC:2 ASSEMBLY\nSUB_PCB_MODULE.asm YG2601_DOCK_MAIN_HOUSING.prt pcb_extra xconnector\n"},
+        {"sub_pcb_module.asm.3", sub},
+        {"yg2601_dock_main_housing.prt.27", "#UGC:2 PART\n"},
+        {"board/pcb.prt.4", "#UGC:2 PART\n"},
+        {"board/connector.prt.9", "no header"}
+    };
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, latest));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"02_yg2601_dock_assy.asm.1", "old"}, {"02_yg2601_dock_assy.asm.5", "old"},
+        {"sub_pcb_module.asm.1", "old"}, {"yg2601_dock_main_housing.prt.1", "old"},
+        {"trail.txt.1", "noise"}, {"model.log.2", "noise"}, {"part.crc", "noise"},
+        {"out/old.asm.2", "ignored"}, {".git/ignored.prt", "ignored"},
+        {"neutral/bracket.stp.1", "obsolete"}
+    }));
+    const auto bracket = ModelingOps::makeBlock({}, 12, 8, 3);
+    ASSERT_TRUE(bracket.ok()) << bracket.message;
+    const auto step = dir.filePath("neutral/bracket.stp.4");
+    ASSERT_EQ(CadExchange::exportStep(step.toStdString(), {{"Body", *bracket.value}}), ErrorCode::Ok);
+    EXPECT_TRUE(isCreoNativeModelPath(dir.path().toStdString()));
+    EXPECT_TRUE(isCreoNativeModelPath(dir.filePath("sub_pcb_module.asm.1").toStdString()));
+    EXPECT_FALSE(isCreoNativeModelPath(step.toStdString()));
+    const auto scanned = scanCreoPath(dir.path().toStdString());
+    ASSERT_TRUE(scanned.ok()) << scanned.message;
+    const auto& scan = *scanned.value;
+    EXPECT_EQ(scan.totalCreoFilesScanned, 9);
+    ASSERT_EQ(scan.latestModels.size(), 5u);
+    ASSERT_EQ(scan.rankedRootLogicalNames.size(), 5u);
+    EXPECT_EQ(scan.rankedRootLogicalNames[0], "02_yg2601_dock_assy.asm");
+    EXPECT_EQ(scan.rankedRootLogicalNames[1], "sub_pcb_module.asm");
+    ASSERT_EQ(scan.neutralStepCandidates.size(), 1u);
+    EXPECT_EQ(QFileInfo(QString::fromStdString(scan.neutralStepCandidates.front())), QFileInfo(step));
+    std::map<std::string, CreoModelEntry> models;
+    for (const auto& entry : scan.latestModels) models.emplace(entry.logicalName, entry);
+    const auto& root = models.at("02_yg2601_dock_assy.asm");
+    EXPECT_EQ(root.latestVersion, 12);
+    EXPECT_EQ(root.totalVersionsFound, 3);
+    EXPECT_TRUE(root.hasUgcHeader);
+    EXPECT_EQ(root.inDegree, 0);
+    EXPECT_EQ(root.transitiveRefCount, 4);
+    EXPECT_EQ(root.referencedLogicalNames.size(), 2u);
+    const auto& module = models.at("sub_pcb_module.asm");
+    EXPECT_EQ(module.latestVersion, 3);
+    EXPECT_EQ(module.totalVersionsFound, 2);
+    EXPECT_EQ(module.inDegree, 1);
+    EXPECT_EQ(module.transitiveRefCount, 2);
+    EXPECT_EQ(models.at("yg2601_dock_main_housing.prt").latestVersion, 27);
+    EXPECT_EQ(models.at("connector.prt").inDegree, 1);
+    EXPECT_FALSE(models.at("connector.prt").hasUgcHeader);
+    EXPECT_EQ(models.at("pcb.prt").inDegree, 1);
+    const auto pinned = scanCreoPath(dir.filePath("sub_pcb_module.asm.1").toStdString());
+    ASSERT_TRUE(pinned.ok()) << pinned.message;
+    ASSERT_FALSE(pinned.value->rankedRootLogicalNames.empty());
+    EXPECT_EQ(pinned.value->pinnedLogicalName, "sub_pcb_module.asm");
+    EXPECT_EQ(pinned.value->rankedRootLogicalNames.front(), "sub_pcb_module.asm");
+    const auto zip = buildCreoPayloadZip(scan);
+    ASSERT_TRUE(zip.ok()) << zip.message;
+    ASSERT_NO_FATAL_FAILURE(expectCreoZip(QByteArray(reinterpret_cast<const char*>(zip.value->data()),
+                                                    qsizetype(zip.value->size())), latest));
+
+    MainWindow window(nullptr, dir.filePath("recent.json").toStdString());
+    window.setInteractivePromptsSuppressed(true);
+    const int before = window.documentTabCount();
+    window.openDocumentPath(step);
+    ASSERT_EQ(window.documentTabCount(), before + 1);
+    EXPECT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+    EXPECT_EQ(window.partDoc().partName(), "bracket");
+    const auto* tabs = window.findChild<QTabBar*>("UgDocTabs");
+    ASSERT_NE(tabs, nullptr);
+    EXPECT_EQ(tabs->tabText(window.activeDocumentTabIndex()), QStringLiteral("bracket"));
+    const auto* solid = window.partDoc().primarySolidBody();
+    ASSERT_NE(solid, nullptr);
+    EXPECT_TRUE(solid->brep.isValidSolid());
+    EXPECT_NEAR(AnalysisOps::computeMassProperties(solid->brep).volumeMm3, 12 * 8 * 3, 1e-5);
+    window.closeDocumentTab(window.activeDocumentTabIndex());
+    window.openDocumentPath(dir.filePath("neutral"));
+    ASSERT_EQ(window.documentTabCount(), before + 1);
+    EXPECT_EQ(window.partDoc().partName(), "bracket");
+    EXPECT_EQ(QFileInfo(QString::fromStdString(window.partDoc().filePath())), QFileInfo(step));
+}
+
+TEST(BusinessScenarios, CreoFolderEndToEndHttpBridgeTranslationLocalCacheAndTabNaming) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.filePath("project"));
+    CreoFiles latest{
+        {"02_yg2601_dock_assy.asm.12", "#UGC:2 ASSEMBLY\nyg2601_dock_main_housing.prt pcb.prt\n"},
+        {"yg2601_dock_main_housing.prt.27", "#UGC:2 PART\nhousing"},
+        {"pcb.prt.4", "#UGC:2 PART\nboard"}
+    };
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, latest));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"02_yg2601_dock_assy.asm.1", "old"}, {"yg2601_dock_main_housing.prt.1", "old"}
+    }));
+
+    const auto housing = ModelingOps::makeBlock({}, 50, 20, 3);
+    const auto board = ModelingOps::makeBlock({}, 20, 10, 2);
+    ASSERT_TRUE(housing.ok() && board.ok());
+    const std::vector<StepExportPrototype> parts{
+        {"body", "Housing", {*housing.value}}, {"pcb", "Board", {*board.value}}
+    };
+    const std::vector<StepExportOccurrence> placements{
+        {"Housing_1", -1, false, "body"},
+        {"Board_1", -1, false, "pcb", RigidTransform::translation({5, 5, 4})}
+    };
+    QFile exported(dir.filePath("reply.step"));
+    std::string error;
+    ASSERT_EQ(CadExchange::exportStepHierarchy(exported.fileName().toStdString(), "ExportRoot",
+                                               parts, placements, StepSchemaVersion::AP242, &error),
+              ErrorCode::Ok) << error;
+    ASSERT_TRUE(exported.open(QIODevice::ReadOnly));
+    const QByteArray step = exported.readAll();
+    ASSERT_TRUE(step.contains("ISO-10303-21"));
+    exported.close();
+
+    int postCount = 0;
+    bool stallResponse = false;
+    std::atomic<bool> cancel{false};
+    QTcpServer server;
+    ASSERT_TRUE(server.listen(QHostAddress::LocalHost, 0)) << server.errorString().toStdString();
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (auto* socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, request = QByteArray{}]() mutable {
+                request += socket->readAll();
+                const auto split = request.indexOf("\r\n\r\n");
+                if (split < 0) return;
+                const auto lines = request.left(split).split('\n');
+                std::map<QByteArray, QByteArray> headers;
+                for (const auto& line : lines) {
+                    const auto colon = line.indexOf(':');
+                    if (colon > 0) headers[line.left(colon).toLower()] = line.mid(colon + 1).trimmed();
+                }
+                const auto length = headers["content-length"].toLongLong();
+                if (request.size() - split - 4 < length) return;
+                QByteArray payload;
+                QByteArray mime;
+                if (lines.first().startsWith("GET /api/v1/health ")) {
+                    mime = "application/json";
+                    payload = R"({"ok":true,"creoDetected":true,"creoExecutable":"C:\\Program Files\\PTC\\Creo 10.0\\Parametric\\bin\\parametric.exe","backend":"vb_api_headless"})";
+                } else {
+                    EXPECT_TRUE(lines.first().startsWith("POST /api/v1/convert-creo ")) << lines.first().toStdString();
+                    ++postCount;
+                    EXPECT_EQ(headers["content-type"], "application/zip");
+                    EXPECT_EQ(headers["x-root-model"], "02_yg2601_dock_assy.asm.12");
+                    EXPECT_EQ(headers["x-logical-name"], "02_yg2601_dock_assy.asm");
+                    EXPECT_EQ(headers["x-ruigou-token"], "test-token");
+                    expectCreoZip(request.mid(split + 4), latest);
+                    if (stallResponse) {
+                        // Cancel after the server has received the full request.
+                        // The client must abort without waiting for a response.
+                        cancel = true;
+                        return;
+                    }
+                    mime = "model/step";
+                    payload = step;
+                }
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: " + mime +
+                              "\r\nContent-Length: " + QByteArray::number(qint64(payload.size())) + "\r\n\r\n");
+                socket->write(payload);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+
+    ScopedCreoSettings restore;
+    CreoBridgeConfig cfg;
+    cfg.mode = CreoTranslateMode::RemoteBridgeOnly;
+    cfg.endpointUrl = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/";
+    cfg.authToken = "test-token";
+    cfg.timeoutSec = 5;
+    cfg.cacheDirectory = dir.filePath("cache").toStdString();
+    saveCreoBridgeConfigToSettings(cfg);
+    const auto loaded = loadCreoBridgeConfigFromSettings();
+    ASSERT_EQ(loaded.mode, CreoTranslateMode::RemoteBridgeOnly);
+    ASSERT_EQ(loaded.cacheDirectory, cfg.cacheDirectory);
+    ASSERT_EQ(loaded.timeoutSec, cfg.timeoutSec);
+    ASSERT_TRUE(loaded.useLocalCache);
+    const auto health = checkCreoBridgeHealth(loaded);
+    ASSERT_TRUE(health.ok) << health.message;
+    EXPECT_TRUE(health.creoDetected);
+    EXPECT_EQ(health.backend, "vb_api_headless");
+    EXPECT_EQ(health.creoExecutable, R"(C:\Program Files\PTC\Creo 10.0\Parametric\bin\parametric.exe)");
+
+    const auto registry = dir.filePath("recent.json").toStdString();
+    MainWindow window(nullptr, registry);
+    window.setInteractivePromptsSuppressed(true);
+    const auto* tabs = window.findChild<QTabBar*>("UgDocTabs");
+    ASSERT_NE(tabs, nullptr);
+    const int before = window.documentTabCount();
+    auto openAndCheck = [&](int expectedPosts, bool async = false) {
+        if (async) window.openDocumentPathAsync(project.path());
+        else window.openDocumentPath(project.path());
+        ASSERT_TRUE(window.waitForPendingImport(10000));
+        ASSERT_EQ(postCount, expectedPosts);
+        ASSERT_EQ(window.documentTabCount(), before + 1);
+        ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+        EXPECT_EQ(window.assyDoc().name(), "02_yg2601_dock_assy");
+        // The tab tooltip retains its full title when the visible text is elided.
+        auto title = tabs->tabToolTip(window.activeDocumentTabIndex());
+        if (title.startsWith(QStringLiteral("● "))) title.remove(0, 2);
+        EXPECT_EQ(title, QStringLiteral("02_yg2601_dock_assy"));
+        const auto& components = window.assyDoc().components();
+        ASSERT_EQ(components.size(), 2u);
+        std::vector<double> volumes;
+        for (const auto& component : components) {
+            ASSERT_NE(component.part, nullptr);
+            const auto* solid = component.part->primarySolidBody();
+            ASSERT_NE(solid, nullptr);
+            EXPECT_TRUE(solid->brep.isValidSolid());
+            volumes.push_back(AnalysisOps::computeMassProperties(solid->brep).volumeMm3);
+        }
+        std::sort(volumes.begin(), volumes.end());
+        EXPECT_NEAR(volumes[0], 20 * 10 * 2, 1e-5);
+        EXPECT_NEAR(volumes[1], 50 * 20 * 3, 1e-5);
+        const auto [count, bytes] = inspectCreoStepCache(cfg.cacheDirectory);
+        EXPECT_EQ(count, expectedPosts);
+        EXPECT_EQ(bytes, std::uint64_t(step.size()) * expectedPosts);
+        window.closeDocumentTab(window.activeDocumentTabIndex());
+        ASSERT_EQ(window.documentTabCount(), before);
+    };
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(1));
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(1));
+    latest.erase("yg2601_dock_main_housing.prt.27");
+    const CreoFiles revision{{"yg2601_dock_main_housing.prt.28", "#UGC:2 PART\nnew housing"}};
+    latest.insert(revision.begin(), revision.end());
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, revision));
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(2, true));
+    const auto recent = WorkspaceArchive::loadRecentFiles(registry);
+    ASSERT_EQ(recent.size(), 1u);
+    EXPECT_EQ(recent.front().kindLabel, "CREO");
+    EXPECT_EQ(QFileInfo(QString::fromStdString(recent.front().filePath)), QFileInfo(project.path()));
+    EXPECT_EQ(clearCreoStepCache(cfg.cacheDirectory), 2);
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 0);
+
+    const auto rescan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(rescan.ok()) << rescan.message;
+    stallResponse = true;
+    const auto cancelled = translateCreoToCachedStep(*rescan.value, "02_yg2601_dock_assy.asm", cfg, &cancel);
+    EXPECT_TRUE(cancel.load());
+    EXPECT_FALSE(cancelled.ok());
+    EXPECT_NE(cancelled.message.find("取消"), std::string::npos);
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 0);
+}
+
+// The binary section below is the verified NeuAsmSld members table. Keep
+// the embedded NULs in the BasBasData for native parsing.
+QByteArray creoHeader(const QByteArray& version, const QByteArray& name) {
+    return "#UGC:2 " + version + "\n#-END_OF_UGC_HEADER\n#UGC_TOC\ntoc entry line\n"
+           "#END_OF_TOC_HEADER\n#\n#BasBasData\n\xe0\nmodel_name" + '\0' + name + '\0';
+}
+
+QByteArray creoAssemblyFixture() {
+    return creoHeader("ASSEMBLY 2562 2120", "TOP_ASSY") + "#\n#NeuAsmSld\n" + QByteArray::fromHex(
+        "e000536c645f4e657574417373656d00e3e0006d656d6265727300f1f803f744"
+        "fbe3e0016964002ae001747970650001e00a6e616d650053554241534d00e00a"
+        "66616d696c795f6e616d650053554241534d00e0007468615f72656600e1e002"
+        "653100f8030f18e4e002653200f803180f18e002653300f80318e40fe0026f72"
+        "6967696e00f80318e5f1f744e38a0f02425241434b455400425241434b455400"
+        "e10f18e418e40f1810182d754000000000002f798018e38a1002425241434b45"
+        "5400425241434b455400e1180f181018e418e40f4876308f0000000000002f83"
+        "58f404");
+}
+
+struct NativeCreoRow {
+    const char* name;
+    int type = 2;
+    const char* familyName = "";
+};
+
+// A classless table with 3-byte IDs, explicit cm overriding a document unit of
+// inches, and both UTF-8 string prefixes. The first frame's columns are
+// (0.6,0.8,0), (-0.8,0.6,0), (0,0,1) followed by (12.5,-3.25,2.5) in cm.
+QByteArray nativeCreoTable(std::initializer_list<NativeCreoRow> rows) {
+    auto bytes = creoHeader("ASSEMBLY", "TEST") + "_principal_sys_units_id" + '\0' + char(54)
+        + "\n#NeuAsmSld\r\nPTC_UNITS_LENGTH" + QByteArray::fromHex("00e233f744e8") + "cm" + '\0'
+        + QByteArray::fromHex("e000") + "members" + '\0' + '\xf8' + char(rows.size());
+    int index = 0;
+    for (const auto& row : rows) {
+        bytes += '\xe3';
+        if (!index) bytes += QByteArray::fromHex("e001") + "id" + '\0';
+        bytes += QByteArray::fromHex(index ? "dfa1" : "c040") + char(index);
+        if (!index) bytes += QByteArray::fromHex("e001") + "type" + '\0';
+        bytes += char(row.type);
+        if (!index) bytes += QByteArray::fromHex("e00a") + "name" + '\0';
+        bytes += index ? '\xf1' : '\xe8';
+        bytes += QByteArray(row.name) + '\0';
+        if (!index) bytes += QByteArray::fromHex("e00a") + "family_name" + '\0';
+        bytes += QByteArray(row.familyName) + '\0';
+        if (!index) {
+            bytes += QByteArray::fromHex(
+                "e002653100f803 6e333333333333 7499999999999a 18"
+                "e002653200f803 bc99999999999a 6e333333333333 18"
+                "e002653300f803 18e40f"
+                "e0026f726967696e00f803 2f2900 480a00 2f0400");
+        } else {
+            bytes += QByteArray::fromHex("0f18e5 0f18e5 0f18e5");
+        }
+        ++index;
+    }
+    // Neither explicit filenames nor bare stems outside the table are links.
+    return bytes + "\n#Other_2\r\n99.prt robot.asm MAIN_PCB\n";
+}
+
+// Use this test executable as a portable subprocess fixture. The parent supplies
+// CADIR dumps and actual AP242 geometry. Absence of a fixture simulates a failed
+// conversion so the engine has to use its dump or skip a datum-only component.
+int cadmpegFixtureProcess(const QStringList& args, const QDir& fixtures) {
+    if (args.value(1) == "--version") {
+        std::puts("cadmpeg fixture");
+        return 0;
+    }
+    const auto input = args.indexOf("--from");
+    const auto output = args.indexOf("-o");
+    if (input < 0 || output < 0 || !args.contains("--force")) return 2;
+    const auto name = QFileInfo(args.value(input + 2)).fileName();
+    if (args.value(input + 1) != (name.contains(".pvz") ? "pvz" : "creo")) return 3;
+    const bool dump = args.value(1) == "dump";
+    if (!dump && (args.value(1) != "convert" || args.indexOf("--to") < 0 ||
+                  args.value(args.indexOf("--to") + 1) != "step:ap242-e3")) return 4;
+    QFile log(fixtures.filePath("calls.txt"));
+    if (!log.open(QIODevice::Append)) return 5;
+    log.write((args[1] + ' ' + name + '\n').toUtf8());
+    log.close();
+    if (name == "waiting.pvz.1") QThread::sleep(15);
+    const auto response = fixtures.filePath(name + (dump ? ".cadir.json" : ".step"));
+    return QFile::copy(response, args.value(output + 1)) ? 0 : 6;
+}
+
+QByteArray creoFixtureCalls(const QTemporaryDir& dir) {
+    QFile log(dir.filePath("calls.txt"));
+    return log.open(QIODevice::ReadOnly) ? log.readAll() : QByteArray{};
+}
+
+CreoBridgeConfig localCreoFixtureConfig(const QTemporaryDir& dir) {
+    EXPECT_TRUE(qputenv("RGCAD_TEST_CADMPEG_ROOT", dir.path().toUtf8().toBase64()));
+    CreoBridgeConfig cfg;
+    cfg.mode = CreoTranslateMode::LocalOnly;
+    cfg.endpointUrl.clear();
+    cfg.localCadmpegPath = QCoreApplication::applicationFilePath().toStdString();
+    cfg.cacheDirectory = dir.filePath("cache").toStdString();
+    return cfg;
+}
+
+TEST(BusinessScenarios, CliCreoBomSharesDirectAssemblyCache) {
+#ifdef Q_OS_WIN
+    GTEST_SKIP() << "A child process's native registry settings cannot be isolated with HOME.";
+#endif
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.filePath("Creo project"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"robot.asm.1", nativeCreoTable({{"BRACKET"}, {"BRACKET"}, {"MISSING"}})},
+        {"bracket.prt.1", "#UGC:2 PART\n"}
+    }));
+    const auto block = ModelingOps::makeBlock({}, 12, 8, 3);
+    ASSERT_TRUE(block.ok());
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("bracket.prt.1.step").toStdString(),
+                                      {{"Bracket", *block.value}}), ErrorCode::Ok);
+    auto cfg = localCreoFixtureConfig(dir);
+    auto env = QProcessEnvironment::systemEnvironment();
+    for (const auto* key : {"HOME", "CFFIXED_USER_HOME", "XDG_CONFIG_HOME"}) env.insert(key, dir.path());
+    env.insert("XDG_CACHE_HOME", dir.filePath("Library/Caches"));
+    env.insert("RUIGOU_CREO_MODE", "local_only");
+    env.insert("RUIGOU_CADMPEG_EXE", QCoreApplication::applicationFilePath());
+    QProcess cli;
+    cli.setProcessEnvironment(env);
+    cli.setWorkingDirectory(dir.path());
+    cli.start(QDir(QCoreApplication::applicationDirPath()).filePath("rgcad-cli"), {"--bom", project.path()});
+    ASSERT_TRUE(cli.waitForFinished(30000)) << cli.errorString().toStdString();
+    const auto output = cli.readAllStandardOutput().toStdString();
+    ASSERT_EQ(cli.exitStatus(), QProcess::NormalExit);
+    ASSERT_EQ(cli.exitCode(), 0) << output << cli.readAllStandardError().toStdString();
+    const auto report = json::parse(output);
+    EXPECT_EQ(report.at("detectedUnit"), "mm");
+    EXPECT_EQ(report.at("importStatus"), "partial_with_warnings");
+    EXPECT_FALSE(report.at("warnings").empty());
+    ASSERT_EQ(report.at("rows").size(), 1u);
+    EXPECT_EQ(report.at("rows").front().at("quantity"), 2);
+
+    const QDir cache(dir.filePath("Library/Caches/RuGong/RuGongCAD/creo_step_cache"));
+    ASSERT_EQ(cache.entryList({"*.manifest.json"}, QDir::Files).size(), 1);
+    EXPECT_TRUE(cache.entryList({"*.step"}, QDir::Files).isEmpty());
+    cfg.cacheDirectory = cache.path().toStdString();
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const auto direct = importCreoDirectly(*scan.value, "robot.asm", cfg);
+    ASSERT_TRUE(direct.ok()) << direct.message;
+    EXPECT_TRUE(direct.value->fromCache);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert bracket.prt.1\n");
+}
+
+TEST(BusinessScenarios, CreoWidePanelKeepsConnectedFacesAndStripsIsolatedCarrier) {
+    BRepPrimAPI_MakeBox box(700, 300, 5);
+    BRep_Builder builder;
+    TopoDS_Shell tray;
+    builder.MakeShell(tray);
+    for (const auto& face : {box.BottomFace(), box.BackFace(), box.FrontFace(), box.LeftFace(), box.RightFace()})
+        builder.Add(tray, face);
+    TopoDS_Compound panel;
+    builder.MakeCompound(panel);
+    builder.Add(panel, tray);
+    // Small details keep P90 low. Both the base and the disconnected 600 mm
+    // sheet exceed the span limit, but neither protrudes beyond the tray.
+    const gp_Pln plane(gp_Pnt(0, 0, 2), gp_Dir(0, 0, 1));
+    for (int x = 60; x <= 620; x += 80)
+        for (int y = 20; y <= 265; y += 35)
+            builder.Add(panel, BRepBuilderAPI_MakeFace(plane, x, x + 12, y, y + 12).Face());
+    const auto carrier = BRepBuilderAPI_MakeFace(plane, 50, 650, 148, 152).Face();
+    builder.Add(panel, carrier);
+    // A large imported edge tolerance must not turn a small detail into a spike.
+    BrepBody detail(BRepBuilderAPI_MakeFace(plane, 20, 32, 20, 32).Face());
+    builder.UpdateEdge(detail.edgeAt(1), 427.0);
+    // The flange is remote in local coordinates, but lies inside the tray
+    // after the quarter turn and translation in the STEP occurrence.
+    const gp_Pln remote(gp_Pnt(0, 0, 1000), gp_Dir(0, 0, 1));
+    BrepBody flange(BRepBuilderAPI_MakeFace(remote, 100, 500, 0, 5).Face());
+    const RigidTransform pose{{1, 0, 0, 0, 0, -1, 0, 1, 0}, {0, 1150, 0}};
+    std::vector<ImportedStepItem> items{{"Tray", BrepBody(panel)}, {"Detail", detail},
+                                        {"Flange", flange, {}, false, pose}};
+    std::vector<std::string> warnings;
+    creo_detail::sanitizeDecodedCreoItems(items, "tray.prt", warnings);
+    ASSERT_EQ(items.size(), 3u);
+    const auto& kept = items.front().body;
+    EXPECT_EQ(kept.faceCount(), 5 + 64);
+    bool hasPlate = false;
+    for (int i = 1; i <= kept.faceCount(); ++i) {
+        hasPlate |= kept.faceAt(i).IsSame(box.BottomFace());
+        EXPECT_FALSE(kept.faceAt(i).IsSame(carrier));
+    }
+    EXPECT_TRUE(hasPlate);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_EQ(warnings.front(), "tray.prt 已自动剔除 1 个越界未裁剪构造面。");
+}
+
+TEST(BusinessScenarios, CreoRunawayUntrimmedSurfaceFacesStrippedAndViewportFitsCoreAssembly) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.filePath("project"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"robot.asm.1", nativeCreoTable({{"CONNECTOR"}})}, {"connector.prt.1", "#UGC:2 PART\n"}
+    }));
+    const auto cfg = localCreoFixtureConfig(dir);
+    saveCreoBridgeConfigToSettings(cfg);
+    const auto block = ModelingOps::makeBlock({}, 25, 12, 4);
+    ASSERT_TRUE(block.ok());
+
+    // The marked face comes after the bad faces in the same open shell. Dropping
+    // the whole shell or copying unchanged face indices would lose the marking.
+    auto patch = [](double x, double y, double width) {
+        const gp_Pln plane(gp_Pnt(x, y, 4), gp_Dir(0, 0, 1));
+        return BRepBuilderAPI_MakeFace(plane, 0, width, 0, 1).Face();
+    };
+    BRep_Builder builder;
+    TopoDS_Shell sheet;
+    builder.MakeShell(sheet);
+    builder.Add(sheet, patch(0, 0, 1e8));      // Absolute span limit
+    builder.Add(sheet, patch(0, 2, 16000));    // Large relative to the connector
+    builder.Add(sheet, patch(90000, 4, 2));    // Small but detached far from the core
+    builder.Add(sheet, patch(1, 6, 5));
+    builder.Add(sheet, patch(3, 8, 7));
+    const auto marking = ColorRgba::fromRgb8(210, 95, 35);
+    ImportedStepItem contacts{"Contacts", BrepBody(sheet), ColorRgba::fromRgb8(130, 120, 98), true};
+    contacts.faceColors.emplace(5, marking);
+    const auto markedCenter = contacts.body.inspectFace(5).centroid;
+    const auto path = dir.filePath("connector.prt.1.step").toStdString();
+    ASSERT_EQ(CadExchange::exportStep(path, {{"Block", *block.value}, contacts,
+                                            {"Stray", BrepBody(patch(2e6, 10, 2))}}), ErrorCode::Ok);
+
+    MainWindow window(nullptr, dir.filePath("recent.json").toStdString());
+    window.setInteractivePromptsSuppressed(true);
+    window.switchWorkbench(AppWorkbench::Gateway);
+    auto* stack = window.centralWidget()->findChild<QStackedWidget*>(QString(), Qt::FindDirectChildrenOnly);
+    ASSERT_NE(stack, nullptr);
+    ASSERT_EQ(stack->currentIndex(), 0);
+    window.openDocumentPathAsync(project.path());
+    ASSERT_TRUE(window.waitForPendingImport(30000));
+    QApplication::processEvents(); // Run the deferred viewport update after the page switch.
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    ASSERT_EQ(stack->currentIndex(), 1);
+    auto* view = window.viewport3D();
+    EXPECT_TRUE(view->updatesEnabled());
+    EXPECT_TRUE(view->isVisibleTo(&window));
+    const auto& doc = window.assyDoc();
+    ASSERT_EQ(doc.components().size(), 1u);
+    const auto bounds = doc.computeWorldBoundingBox();
+    ASSERT_TRUE(bounds.valid());
+    EXPECT_LT(bounds.diagonal(), 200.0);
+    EXPECT_LT((view->cameraTarget() - bounds.center()).length(), 1e-4);
+    EXPECT_LT(view->cameraDistance(), 200.0);
+
+    auto checkPart = [&](const PartDocument& part) {
+        const auto* solid = part.primarySolidBody();
+        ASSERT_NE(solid, nullptr);
+        EXPECT_LT((solid->brep.boundingBox().size() - Vec3{25, 12, 4}).length(), 1e-4);
+        int faces = 0;
+        bool foundMark = false;
+        for (const auto& body : part.activeBodies()) {
+            EXPECT_FALSE(body.mesh.empty());
+            EXPECT_LT(body.brep.boundingBox().diagonal(), 30.0);
+            faces += body.brep.faceCount();
+            if (!body.brep.isSheetBody()) continue;
+            const int index = findFace(body.brep, [&](const auto& face) {
+                return (face.centroid - markedCenter).length() < 1e-5;
+            });
+            if (!index) continue;
+            const auto props = part.layers().objectProps(body.bodyTag);
+            ASSERT_TRUE(props.faceColors.contains(index));
+            expectRgb(props.faceColors.at(index), marking, 0.01);
+            foundMark = true;
+        }
+        EXPECT_EQ(faces, 8);
+        EXPECT_TRUE(foundMark);
+    };
+    const auto connector = doc.components().front().part;
+    ASSERT_NE(connector, nullptr);
+    ASSERT_NO_FATAL_FAILURE(checkPart(*connector));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const auto warm = importCreoDirectly(*scan.value, "robot.asm", cfg);
+    ASSERT_TRUE(warm.ok()) << warm.message;
+    EXPECT_TRUE(warm.value->fromCache);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert connector.prt.1\n");
+    const auto& warnings = warm.value->warnings;
+    EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "connector.prt 已自动剔除 4 个越界未裁剪构造面。"), 1);
+    ASSERT_EQ(warm.value->hierarchy.uniqueParts.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(checkPart(*warm.value->hierarchy.uniqueParts.front()));
+
+    // An old manifest must never restore unfiltered geometry, even if copied
+    // under the current key. The independently versioned part remains usable.
+    const QDir cache(QString::fromStdString(cfg.cacheDirectory));
+    const auto manifests = cache.entryList({"*.manifest.json"}, QDir::Files);
+    ASSERT_EQ(manifests.size(), 1);
+    QFile manifest(cache.filePath(manifests.front()));
+    ASSERT_TRUE(manifest.open(QIODevice::ReadOnly));
+    auto data = json::parse(manifest.readAll().toStdString());
+    manifest.close();
+    ASSERT_EQ(data.at("version"), 8);
+    data["version"] = 7;
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(cache, {{manifests.front().toStdString(), QByteArray::fromStdString(data.dump())}}));
+
+    // Seed the v3 part cache with an unfiltered 24-face sheet. Check it both
+    // while rebuilding the old manifest and on a subsequent v8 manifest hit.
+    const auto brep = data.at("parts").at("connector.prt").at("brep").get<std::string>();
+    creo_detail::LocalPart legacy;
+    legacy.cacheBase = cache.filePath(QString::fromStdString(brep)).chopped(5);
+    legacy.warnings = warnings;
+    const gp_Ax3 axis(gp_Pnt(0, 0, 0), gp_Dir(0, -1, 0), gp_Dir(1, 0, 0));
+    // The half-cylinder spans (2r, 550, r), with its entire length outside the panel.
+    const gp_Cylinder carrier(axis, std::sqrt((900.0 * 900.0 - 550.0 * 550.0) / 5.0));
+    for (const bool warmManifest : {false, true}) {
+        SCOPED_TRACE(warmManifest);
+        TopoDS_Shell panel;
+        builder.MakeShell(panel);
+        builder.Add(panel, BRepBuilderAPI_MakeFace(carrier, 0, std::numbers::pi, 0, 550).Face());
+        for (int i = 0; i < 23; ++i) {
+            // Tilt each 30 mm patch to span 20 mm in Y and 5 mm in Z. Widen
+            // three on the second pass so only the Y protrusion can reject the carrier.
+            const double width = warmManifest && i < 3 ? 120.0 : 30.0;
+            const gp_Ax3 frame(gp_Pnt(30 * i - 330, 0, 14 * i), gp_Dir(0, -5, 20), gp_Dir(1, 0, 0));
+            builder.Add(panel, BRepBuilderAPI_MakeFace(gp_Pln(frame), 0, width, 0, std::hypot(20, 5)).Face());
+        }
+        legacy.items = {{"Panel", BrepBody(panel)}};
+        ASSERT_EQ(legacy.items.front().body.faceCount(), 24);
+        ASSERT_TRUE(creo_detail::writePartCache(legacy));
+        const auto opened = importCreoDirectly(*scan.value, "robot.asm", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warmManifest);
+        EXPECT_EQ(opened.value->warnings, warnings);
+        ASSERT_EQ(opened.value->hierarchy.uniqueParts.size(), 1u);
+        const auto& bodies = opened.value->hierarchy.uniqueParts.front()->activeBodies();
+        ASSERT_EQ(bodies.size(), 1u);
+        EXPECT_EQ(bodies.front().brep.faceCount(), 23);
+        EXPECT_NEAR(bodies.front().brep.boundingBox().minPt.y, 0, 1e-4);
+        EXPECT_FALSE(bodies.front().mesh.empty());
+    }
+    EXPECT_EQ(creoFixtureCalls(dir), "convert connector.prt.1\n");
+
+    // A distant but valid occurrence must stay measurable without affecting framing.
+    AssemblyDocument scene("Line");
+    const auto part = boxPart("Part", {-5, -2, -1}, {10, 4, 2});
+    for (int i = 0; i < 10; ++i)
+        scene.addComponent(part, "P" + std::to_string(i), RigidTransform::translation({20.0 * i, 0, 0}));
+    Viewport3D viewport;
+    viewport.setAssemblyDocument(&scene);
+    viewport.fitViewToScene();
+    const auto distance = viewport.cameraDistance();
+    EXPECT_NEAR(viewport.cameraTarget().x, 90, 1e-5);
+    auto stray = std::make_shared<PartDocument>("Rogue");
+    FeatureRecord imported;
+    imported.kind = FeatureKind::ImportedBody;
+    imported.importedSourceBody = *block.value;
+    ASSERT_NE(commit(*stray, std::move(imported)), kNullTag);
+    const auto rogue = scene.addComponent(stray, "Rogue", RigidTransform::translation({5e7, 0, 0}));
+    EXPECT_GT(scene.computeWorldBoundingBox().diagonal(), 4.9e7);
+    ASSERT_TRUE(scene.recenterReferenceCsysToGeometry());
+    EXPECT_NEAR(scene.referenceCsys().origin.x, 90, 1e-5);
+    viewport.fitViewToScene();
+    EXPECT_NEAR(viewport.cameraTarget().x, 90, 1e-5);
+    EXPECT_NEAR(viewport.cameraDistance(), distance, 1e-5);
+
+    ASSERT_TRUE(scene.removeComponent(rogue));
+    for (const auto& c : scene.components())
+        ASSERT_TRUE(scene.setComponentExplosionOffset(c.instanceTag, {999 * c.transform.trans.x, 0, 0}));
+    scene.setExplodedViewActive(true);
+    viewport.fitViewToScene();
+    EXPECT_NEAR(viewport.cameraTarget().x, 90000, 1e-4);
+    EXPECT_GT(viewport.cameraDistance(), 1e5);
+    EXPECT_NEAR(scene.computeWorldBoundingBox().center().x, 90, 1e-5);
+}
+
+QByteArray boxStripDump() {
+    // Each 4-point strip encodes a face. A lone distant PMI arrow would spoil
+    // the bounds if it were included in the cm-to-mm conversion.
+    json strips = json::array();
+    for (const auto& face : {"0213", "4567", "0145", "2637", "0426", "1357"}) {
+        json strip = json::array();
+        for (int i = 0; i < 4; ++i) {
+            const int id = face[i] - '0';
+            strip.push_back({{"x", id & 1}, {"y", id & 2}, {"z", (id & 4) ? 3 : 0}});
+        }
+        strips.push_back(std::move(strip));
+    }
+    auto doc = json::parse(R"({
+        "units":{"length":"cm"},
+        "model":{"appearances":[{"color":{"r":0.2,"g":0.5,"b":0.7}}],
+                 "tessellations":[
+                     {"mesh":{"kind":"strips","strips":[[{"x":100,"y":0,"z":0},{"x":100,"y":0.01,"z":0},{"x":100,"y":0,"z":0.01}]]}},
+                     {"mesh":{"kind":"strips"}}]}})");
+    doc["model"]["tessellations"][1]["mesh"]["strips"] = std::move(strips);
+    return QByteArray::fromStdString(doc.dump());
+}
+
+TEST(BusinessScenarios, LocalOfflineCreoFolderDirectOpenViaCadmpegWithoutAnyServer) {
+    ScopedCreoSettings restore;
+    EXPECT_EQ(loadCreoBridgeConfigFromSettings().mode, CreoTranslateMode::LocalPreferred);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir fixtures(dir.path());
+    const QDir project(dir.filePath("Creo project"));
+    const auto assembly = creoAssemblyFixture();
+    ASSERT_EQ(assembly.size(), 365);
+    const auto bracket = creoHeader("P test", "BRACKET");
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"02_yg2601_dock_assy.asm.1", assembly}, {"02_yg2601_dock_assy.asm.3", assembly},
+        {"bracket.prt.1", bracket}, {"bracket.prt.5", bracket},
+        {"dock_skel.prt.2", creoHeader("P test", "DOCK_SKEL")},
+        {"subasm.asm.1", creoHeader("ASSEMBLY 2562 2120", "SUBASM")}
+    }));
+
+    // Root units must take precedence over document units. Use an asymmetric
+    // placement about the YZ plane to verify the geometry itself was reflected.
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(fixtures, {
+        {"subasm.asm.1.cadir.json", R"({
+            "units":{"length":"inch"},
+            "model":{"product_definitions":[
+                {"id":"b","kind":"part","storage":{"object":"BRACKET.PRT"}},
+                {"id":"sk","kind":"part","source_name":"DOCK_SKEL"},
+                {"id":"missing","kind":"part","source_name":"LOST_FASTENER"},
+                {"id":"creo:model:product_definition#root","kind":"assembly","units":{"length":"cm"},
+                 "occurrences":["skel","omitted","mirror","absent"]}],
+            "occurrences":[
+                {"id":"skel","prototype":"sk","name":"DATUM","transform":[[1,0,0,0],[0,1,0,0],[0,0,1,0]]},
+                {"id":"omitted","prototype":"b","suppressed":true,"transform":[[1,0,0,7],[0,1,0,0],[0,0,1,0]]},
+                {"id":"mirror","prototype":"b","name":"LEFT","transform":[[-1.0000001,0,0,1],[0,1,0,2],[0,0,1,3]]},
+                {"id":"absent","prototype":"missing","name":"MISSING","transform":[[1,0,0,0],[0,1,0,0],[0,0,1,0]]}
+            ]}})"},
+        {"dock_skel.prt.2.cadir.json", R"({"model":{"tessellations":[],"appearances":[]}})"},
+        {"box.prt.7.cadir.json", boxStripDump()}
+    }));
+    const auto solid = ModelingOps::makeBlock({2, 0, 0}, 12, 8, 3);
+    ASSERT_TRUE(solid.ok());
+    const auto step = dir.filePath("bracket.prt.5.step");
+    const auto finish = ColorRgba::fromRgb8(162, 119, 76);
+    const auto marking = ColorRgba::fromRgb8(204, 80, 24);
+    ImportedStepItem bracketItem{"Bracket", *solid.value, finish, true};
+    bracketItem.faceColors.emplace(1, marking);
+    ASSERT_EQ(CadExchange::exportStep(step.toStdString(), {bracketItem}), ErrorCode::Ok);
+    ASSERT_TRUE(QFile::copy(step, dir.filePath("bracket.prt.6.step")));
+    ASSERT_TRUE(QFile::copy(step, dir.filePath("package.pvz.2.step")));
+
+    const auto cfg = localCreoFixtureConfig(dir);
+    saveCreoBridgeConfigToSettings(cfg);
+    const auto loaded = loadCreoBridgeConfigFromSettings();
+    ASSERT_EQ(loaded.mode, CreoTranslateMode::LocalOnly);
+    EXPECT_EQ(loaded.localCadmpegPath, cfg.localCadmpegPath);
+    EXPECT_TRUE(loaded.endpointUrl.empty());
+    ASSERT_TRUE(qputenv("RUIGOU_CREO_MODE", "remote"));
+    ASSERT_TRUE(qputenv("RUIGOU_CADMPEG_EXE", "custom-cadmpeg"));
+    EXPECT_EQ(loadCreoBridgeConfigFromSettings().mode, CreoTranslateMode::RemoteBridgeOnly);
+    EXPECT_EQ(loadCreoBridgeConfigFromSettings().localCadmpegPath, "custom-cadmpeg");
+    ASSERT_TRUE(qunsetenv("RUIGOU_CREO_MODE"));
+    ASSERT_TRUE(qunsetenv("RUIGOU_CADMPEG_EXE"));
+
+    MainWindow window(nullptr, dir.filePath("recent.json").toStdString());
+    window.setInteractivePromptsSuppressed(true);
+    const int before = window.documentTabCount();
+    const auto calls = [&] { return creoFixtureCalls(dir); };
+    const auto openAndCheck = [&](int cachedModels, bool async = false) {
+        if (async) {
+            window.openDocumentPathAsync(project.path());
+            ASSERT_TRUE(window.waitForPendingImport(30000));
+        } else {
+            window.openDocumentPath(project.path());
+        }
+        ASSERT_EQ(window.documentTabCount(), before + 1) << calls().toStdString();
+        ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+        const auto& doc = window.assyDoc();
+        EXPECT_EQ(doc.name(), "02_yg2601_dock_assy");
+        const auto* tabs = window.findChild<QTabBar*>("UgDocTabs");
+        ASSERT_NE(tabs, nullptr);
+        EXPECT_EQ(tabs->tabToolTip(window.activeDocumentTabIndex()), QStringLiteral("02_yg2601_dock_assy"));
+        ASSERT_EQ(doc.components().size(), 4u);
+        const AssemblyComponent* group = nullptr;
+        const AssemblyComponent* mirror = nullptr;
+        std::vector<const AssemblyComponent*> direct;
+        for (const auto& c : doc.components()) {
+            if (c.isSubAssemblyNode) { group = &c; continue; }
+            ASSERT_NE(c.part, nullptr);
+            const auto* body = c.part->primarySolidBody();
+            ASSERT_NE(body, nullptr);
+            EXPECT_TRUE(body->brep.isValidSolid());
+            EXPECT_NEAR(AnalysisOps::computeMassProperties(body->brep).volumeMm3, 12 * 8 * 3, 1e-5);
+            if (c.parentComponentTag != kNullTag) mirror = &c;
+            else direct.push_back(&c);
+        }
+        ASSERT_NE(group, nullptr);
+        ASSERT_NE(mirror, nullptr);
+        EXPECT_EQ(mirror->parentComponentTag, group->instanceTag);
+        EXPECT_NEAR((mirror->transform.trans - Vec3{10,20,30}).length(), 0, 1e-5);
+        EXPECT_NEAR(mirror->part->primarySolidBody()->brep.boundingBox().center().x, -8, 1e-5);
+        ASSERT_EQ(direct.size(), 2u);
+        if (direct[0]->transform.trans.x < direct[1]->transform.trans.x) std::swap(direct[0], direct[1]);
+        EXPECT_EQ(direct[0]->part, direct[1]->part);
+        EXPECT_NE(direct[0]->part, mirror->part);
+        const auto* body = direct[0]->part->primarySolidBody();
+        const auto props = direct[0]->part->layers().objectProps(body->bodyTag);
+        EXPECT_TRUE(props.hasCustomColor);
+        expectRgb(props.color, finish, 0.01);
+        const auto center = solid.value->inspectFace(1).centroid;
+        const int face = findFace(body->brep, [&](const auto& f) { return (f.centroid - center).length() < 1e-5; });
+        ASSERT_TRUE(props.faceColors.contains(face));
+        expectRgb(props.faceColors.at(face), marking, 0.01);
+        EXPECT_NEAR((direct[0]->transform.trans - Vec3{340,408,0}).length(), 0, 1e-5);
+        EXPECT_NEAR((direct[1]->transform.trans - Vec3{-355,2.5,619}).length(), 0, 1e-5);
+        EXPECT_NEAR((direct[0]->transform.applyVector({1,2,3}) - Vec3{1,-3,2}).length(), 0, 1e-5);
+        EXPECT_NEAR((direct[1]->transform.applyVector({1,2,3}) - Vec3{-2,1,3}).length(), 0, 1e-5);
+        EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, cachedModels);
+        window.closeDocumentTab(window.activeDocumentTabIndex());
+    };
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(1));
+    const auto first = calls();
+    EXPECT_EQ(first.count("dump 02_yg2601_dock_assy.asm.3\n"), 0);
+    EXPECT_EQ(first.count("dump subasm.asm.1\n"), 1);
+    const QDir cache(QString::fromStdString(cfg.cacheDirectory));
+    EXPECT_EQ(cache.entryList({"*.manifest.json"}, QDir::Files).size(), 1);
+    EXPECT_TRUE(cache.entryList({"*.step"}, QDir::Files).isEmpty());
+    EXPECT_EQ(first.count("convert bracket.prt.5\n"), 1);
+    EXPECT_EQ(first.count("dump dock_skel.prt.2\n"), 1);
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    auto preferred = cfg;
+    preferred.mode = CreoTranslateMode::LocalPreferred;
+    const auto cached = translateCreoToCachedStep(*scan.value, "02_yg2601_dock_assy.asm", preferred);
+    ASSERT_TRUE(cached.ok()) << cached.message;
+    EXPECT_TRUE(cached.value->fromCache);
+    EXPECT_EQ(calls(), first);
+    const auto hierarchy = CadExchange::importStepHierarchy(cached.value->stepFilePath);
+    ASSERT_TRUE(hierarchy.ok()) << hierarchy.message;
+    ASSERT_NE(hierarchy.value->assembly, nullptr);
+    EXPECT_EQ(hierarchy.value->assembly->components().size(), 4u);
+    EXPECT_FALSE(cached.value->warnings.empty()); // Missing component diagnostics survive a cache hit.
+    auto remote = cfg;
+    remote.mode = CreoTranslateMode::RemoteBridgeOnly;
+    // Empty endpoint fails before any connection. A shared cache key would
+    // incorrectly return the previously decoded local STEP here.
+    EXPECT_FALSE(translateCreoToCachedStep(*scan.value, "02_yg2601_dock_assy.asm", remote).ok());
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(1));
+    EXPECT_EQ(calls(), first);
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {{"bracket.prt.6", bracket}}));
+    ASSERT_NO_FATAL_FAILURE(openAndCheck(2, true));
+    EXPECT_EQ(calls().count("convert bracket.prt.6\n"), 1);
+    EXPECT_EQ(calls().count("dump dock_skel.prt.2\n"), 1); // Empty prototypes are cached too.
+
+    window.openDocumentPath(project.filePath("bracket.prt.1"));
+    ASSERT_EQ(window.documentTabCount(), before + 1);
+    EXPECT_EQ(window.partDoc().partName(), "bracket");
+    ASSERT_NE(window.partDoc().primarySolidBody(), nullptr);
+    EXPECT_TRUE(window.partDoc().primarySolidBody()->brep.isValidSolid());
+    EXPECT_EQ(calls().count("convert bracket.prt.6\n"), 2);
+    EXPECT_FALSE(calls().contains("convert bracket.prt.1\n"));
+    window.closeDocumentTab(window.activeDocumentTabIndex());
+
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"package.pvz.1", "old"}, {"package.pvz.2", "new"},
+        {"box.prt.7", creoHeader("P test", "BOX")}
+    }));
+    EXPECT_EQ(parseCreoFilename("PACKAGE.PVZ.2").kind, CreoFileKind::CreoViewPvz);
+    const auto pvz = project.filePath("package.pvz.1");
+    EXPECT_TRUE(isCreoNativeModelPath(pvz.toStdString()));
+    window.openDocumentPath(pvz);
+    ASSERT_EQ(window.documentTabCount(), before + 1);
+    EXPECT_EQ(window.partDoc().partName(), "package");
+    EXPECT_TRUE(window.partDoc().filePath().empty());
+    EXPECT_EQ(calls().count("convert package.pvz.2\n"), 1);
+
+    const auto mesh = scanCreoPath(project.filePath("box.prt.7").toStdString());
+    ASSERT_TRUE(mesh.ok()) << mesh.message;
+    const auto translated = translateCreoToCachedStep(*mesh.value, "box.prt", cfg);
+    ASSERT_TRUE(translated.ok()) << translated.message;
+    EXPECT_FALSE(translated.value->warnings.empty());
+    EXPECT_EQ(calls().count("dump box.prt.7\n"), 1);
+    const auto bodies = CadExchange::importStep(translated.value->stepFilePath);
+    ASSERT_TRUE(bodies.ok()) << bodies.message;
+    BoundingBox3D bounds;
+    bool colored = false;
+    for (const auto& item : *bodies.value) {
+        bounds.expand(item.body.boundingBox());
+        if (item.hasColor) {
+            expectRgb(item.color, {0.2f, 0.5f, 0.7f}, 0.01);
+            colored = true;
+        }
+    }
+    EXPECT_TRUE(colored);
+    EXPECT_NEAR((bounds.size() - Vec3{10, 20, 30}).length(), 0, 1e-4);
+}
+
+TEST(BusinessScenarios, CreoNativeNeuAsmSld3ByteIdsChineseNamesSkeletonAndEcadPassiveFilter) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.filePath("project"));
+    auto cfg = localCreoFixtureConfig(dir);
+    EXPECT_TRUE(loadCreoBridgeConfigFromSettings().skipEcadPassives);
+    saveCreoBridgeConfigToSettings(cfg);
+    for (const auto* name : {"R31_R0603_4K7", "c12_c1206_100n", "d30_d0201_x", "FB4_L0805",
+                             "led0603-rd_x", "22_passive_components", "R0603_R0603_rfjz_k_"})
+        EXPECT_TRUE(isCreoEcadPassiveStem(name)) << name;
+    for (const auto* name : {"tp_spk_mesh", "99", "bracket", "dock_skel", "main_pcb", "前pcb", "3d_pcb1_mb",
+                             "主板", "conn-smd_20455", "fpc-smd_12", "xt30", "usb-c", "09_btb", "qfn32",
+                             "bga64", "tssop8"})
+        EXPECT_FALSE(isCreoEcadPassiveStem(name)) << name;
+
+    auto robot = nativeCreoTable({
+        {"前盖"}, {"前盖"}, {"MAIN_PCB"}, {"CONN-SMD_20455"}, {"TP_SPK_MESH"},
+        {"DOCK_SKEL"}, {"MFG_REF", 1}, {"R31_R0603_4K7", 1}, {"C12_C1206_100N", 1}, {"EMPTY", 1}
+    });
+    robot.insert(robot.indexOf("\n#NeuAsmSld"), QByteArray(16 * 1024 * 1024, '\0'));
+    CreoFiles files{
+        {"robot.asm.1", std::move(robot)},
+        {"dock_skel.prt.1", "#UGC:2 PART/SKEL_MODEL\n"},
+        {"mfg_ref.asm.1", "#UGC:2 mfg_assem\n"},
+        {"r31_r0603_4k7.asm.1", nativeCreoTable({{"variant", 2, "R_CHIP"}})},
+        {"c12_c1206_100n.asm.1", nativeCreoTable({{"C_CHIP"}})},
+        {"empty.asm.1", nativeCreoTable({})},
+        {"r0603_r0603_rfjz_k_.asm.1", nativeCreoTable({{"LOST_PIN"}})},
+        {"99.prt.1", "#UGC:2 PART\n"}
+    };
+    const auto solid = ModelingOps::makeBlock({}, 6, 3, 1);
+    ASSERT_TRUE(solid.ok());
+    const auto step = dir.filePath("fixture.step");
+    ASSERT_EQ(CadExchange::exportStep(step.toStdString(), {{"Chip", *solid.value}}), ErrorCode::Ok);
+    for (const auto* name : {"前盖", "main_pcb", "conn-smd_20455", "tp_spk_mesh", "r_chip", "c_chip"}) {
+        const auto file = std::string(name) + ".prt.1";
+        files.emplace(file, "#UGC:2 PART\n");
+        ASSERT_TRUE(QFile::copy(step, dir.filePath(QString::fromStdString(file) + ".step")));
+    }
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, files));
+    const auto scanned = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scanned.ok()) << scanned.message;
+    const auto& scan = *scanned.value;
+    EXPECT_TRUE(scan.skipEcadPassives);
+    ASSERT_EQ(scan.rankedRootLogicalNames.size(), files.size());
+    EXPECT_EQ(scan.rankedRootLogicalNames.front(), "robot.asm");
+    std::map<std::string, const CreoModelEntry*> models;
+    for (const auto& model : scan.latestModels) models.emplace(model.logicalName, &model);
+    EXPECT_EQ(models.at("robot.asm")->inDegree, 0);
+    EXPECT_EQ(models.at("robot.asm")->transitiveRefCount, 11);
+    EXPECT_EQ(models.at("99.prt")->inDegree, 0);
+    EXPECT_EQ(models.at("前盖.prt")->inDegree, 1);
+    EXPECT_TRUE(models.at("dock_skel.prt")->isSkeletonModel);
+    EXPECT_TRUE(models.at("mfg_ref.asm")->isSkeletonModel);
+    const auto& orphan = *models.at("r0603_r0603_rfjz_k_.asm");
+    EXPECT_EQ(orphan.inDegree, 0);
+    EXPECT_EQ(orphan.transitiveRefCount, 0);
+    EXPECT_EQ(models.at("empty.asm")->transitiveRefCount, 0);
+    const auto rank = [&](const std::string& name) {
+        const auto& order = scan.rankedRootLogicalNames;
+        return std::find(order.begin(), order.end(), name) - order.begin();
+    };
+    EXPECT_LT(rank("r31_r0603_4k7.asm"), rank("main_pcb.prt"));
+    EXPECT_LT(rank("main_pcb.prt"), rank(orphan.logicalName));
+    EXPECT_LT(rank(orphan.logicalName), rank("dock_skel.prt"));
+
+    // Cold and warm paths must preserve orientation, scale, duplicate instances
+    // and shared prototypes. The empty subassembly has no place in either tree.
+    std::vector<std::string> warnings;
+    for (const bool warm : {false, true}) {
+        std::vector<std::string> progress;
+        const auto imported = importCreoDirectly(scan, "robot.asm", cfg, nullptr, [&](const std::string& stage) {
+            if (stage.starts_with("并行解码 Creo 零件")) progress.push_back(stage);
+        });
+        ASSERT_TRUE(imported.ok()) << imported.message;
+        ASSERT_EQ(progress.size(), 4u);
+        for (std::size_t i = 0; i < progress.size(); ++i)
+            EXPECT_TRUE(progress[i].starts_with("并行解码 Creo 零件 (" + std::to_string(i + 1) + "/4): "));
+        EXPECT_EQ(imported.value->fromCache, warm);
+        ASSERT_FALSE(imported.value->warnings.empty());
+        if (warm) EXPECT_EQ(imported.value->warnings, warnings);
+        else warnings = imported.value->warnings;
+        const auto& hierarchy = imported.value->hierarchy;
+        ASSERT_TRUE(hierarchy.isAssemblyStructure);
+        ASSERT_NE(hierarchy.assembly, nullptr);
+        EXPECT_EQ(hierarchy.uniqueParts.size(), 4u);
+        const auto& components = hierarchy.assembly->components();
+        ASSERT_EQ(components.size(), 5u);
+        ASSERT_NE(components.front().part, nullptr);
+        EXPECT_EQ(components[0].part, components[1].part);
+        const auto& pose = components.front().transform;
+        EXPECT_NEAR((pose.trans - Vec3{125,-32.5,25}).length(), 0, 1e-7);
+        EXPECT_NEAR((pose.applyVector({1,2,3}) - Vec3{-1,2,3}).length(), 0, 1e-7);
+    }
+    const auto calls = creoFixtureCalls(dir);
+    EXPECT_EQ(calls.count('\n'), 4) << calls.toStdString();
+    for (const auto* name : {"前盖", "main_pcb", "conn-smd_20455", "tp_spk_mesh"})
+        EXPECT_EQ(calls.count(QByteArray("convert ") + name + ".prt.1\n"), 1);
+    const QDir cache(QString::fromStdString(cfg.cacheDirectory));
+    const QDir parts(cache.filePath("parts"));
+    EXPECT_EQ(parts.entryList({"*.brep"}, QDir::Files).size(), 4);
+    EXPECT_EQ(parts.entryList({"*.meta.json"}, QDir::Files).size(), 4);
+    EXPECT_TRUE(cache.entryList({"*.step"}, QDir::Files).isEmpty());
+    std::uint64_t expectedBytes = 0;
+    for (const auto& info : cache.entryInfoList({"*.manifest.json"}, QDir::Files)) expectedBytes += info.size();
+    for (const auto& info : parts.entryInfoList({"*.brep", "*.meta.json"}, QDir::Files)) expectedBytes += info.size();
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory), std::make_pair(1, expectedBytes));
+
+    // Run the actual unsuppressed async selector. Reject any unexpected modal
+    // dialog immediately so adding a broken orphan cannot hang headless CI.
+    MainWindow window(nullptr, dir.filePath("recent.json").toStdString());
+    ASSERT_FALSE(window.interactivePromptsSuppressed());
+    QTimer guard;
+    QObject::connect(&guard, &QTimer::timeout, [&] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            ADD_FAILURE() << "Unexpected prompt: " << dialog->windowTitle().toStdString();
+            dialog->reject();
+        }
+    });
+    guard.start(10);
+    window.openDocumentPath(project.path());
+    ASSERT_TRUE(window.waitForPendingImport(30000));
+    guard.stop();
+    window.setInteractivePromptsSuppressed(true);
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Assemblies);
+    EXPECT_EQ(window.assyDoc().name(), "robot");
+    EXPECT_EQ(window.assyDoc().components().size(), 5u);
+    EXPECT_EQ(creoFixtureCalls(dir), calls);
+
+    // Either switch can enable the passives. Both full opens share a distinct
+    // manifest and reuse all the structural part binaries from the first open.
+    cfg.skipEcadPassives = false;
+    saveCreoBridgeConfigToSettings(cfg);
+    EXPECT_FALSE(loadCreoBridgeConfigFromSettings().skipEcadPassives);
+    const auto complete = importCreoDirectly(scan, "robot.asm", cfg);
+    ASSERT_TRUE(complete.ok()) << complete.message;
+    EXPECT_FALSE(complete.value->fromCache);
+    ASSERT_NE(complete.value->hierarchy.assembly, nullptr);
+    EXPECT_EQ(complete.value->hierarchy.assembly->components().size(), 9u);
+    EXPECT_EQ(complete.value->hierarchy.uniqueParts.size(), 6u);
+    ASSERT_TRUE(qputenv("RUIGOU_CREO_SKIP_ECAD_PASSIVES", "1"));
+    EXPECT_TRUE(loadCreoBridgeConfigFromSettings().skipEcadPassives);
+    ASSERT_TRUE(qputenv("RUIGOU_CREO_SKIP_ECAD_PASSIVES", "0"));
+    const auto unfiltered = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(unfiltered.ok());
+    EXPECT_FALSE(unfiltered.value->skipEcadPassives);
+    cfg.skipEcadPassives = true;
+    const auto fullHit = importCreoDirectly(*unfiltered.value, "robot.asm", cfg);
+    ASSERT_TRUE(fullHit.ok()) << fullHit.message;
+    EXPECT_TRUE(fullHit.value->fromCache);
+    EXPECT_EQ(fullHit.value->hierarchy.uniqueParts.size(), 6u);
+    const auto allCalls = creoFixtureCalls(dir);
+    EXPECT_EQ(allCalls.count('\n'), 6) << allCalls.toStdString();
+    EXPECT_EQ(allCalls.count("convert r_chip.prt.1\n"), 1);
+    EXPECT_EQ(allCalls.count("convert c_chip.prt.1\n"), 1);
+    EXPECT_EQ(allCalls.count("dump "), 0);
+    EXPECT_FALSE(allCalls.contains("dock_skel"));
+    EXPECT_FALSE(allCalls.contains("mfg_ref"));
+
+    // A torn cache pair must recover only the affected prototype.
+    const auto binaries = parts.entryList({"*.brep"}, QDir::Files);
+    ASSERT_EQ(binaries.size(), 6);
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(parts, {{binaries.front().toStdString(), "truncated"}}));
+    const auto repaired = importCreoDirectly(*unfiltered.value, "robot.asm", cfg);
+    ASSERT_TRUE(repaired.ok()) << repaired.message;
+    EXPECT_FALSE(repaired.value->fromCache);
+    EXPECT_EQ(repaired.value->hierarchy.uniqueParts.size(), 6u);
+    EXPECT_EQ(creoFixtureCalls(dir).count("convert "), 7);
+    EXPECT_EQ(clearCreoStepCache(cfg.cacheDirectory), 2);
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 0);
+    EXPECT_TRUE(cache.entryList({"*.manifest.json", "*.warnings.json"}, QDir::Files).isEmpty());
+    EXPECT_TRUE(parts.entryList(QDir::Files).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoFeatDefsCmpUsesSolvedRotationRowsAndAssemblyUnits) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto neutral = nativeCreoTable({{"FIXED"}, {"GROUPED"}, {"FREE"}, {"TRUNCATED"}});
+    const auto solved = QByteArrayLiteral(
+        "\n#FeatDefsCmp\n\xe0\0feat_defs_1000\0\xf1\xf8\x04\xf7\x02\xfb"
+        // Null first placement. The first local_sys tag belongs to the next row.
+        "\xe3\xe0\x01id\0\xc0\x40\x00\xe0\x01symbol_key\0\xf6\xe0\x01model_type\0\x01"
+        "\xe0\0group_info_ptr\0\xe1\xe0\0place_rec_ptr\0\xe1"
+        "\xf1\xf7\x02\xe3\xf7\x03\xf1\xdf\xa1\x01\xf2\xf6\xf3\x01\xf1\xf7\x04\xe3"
+        "\xe0\x01id\0\0\xe0\x01type\0I\xe0\x01head_feat_id\0\x83\x0b\xe0\0more_info\0\xe1"
+        "\xf1\xf7\x0b\xe3\xe0\x02local_sys\0\xf9\x04\x03")
+        // Row-major rotation scaled by 25.4, origin (1, -1, 0) cm.
+        + QByteArray::fromHex("18 edc039666666666666 18 18e4 ed4039666666666666 edc039666666666666 18e4 0f1018")
+        + QByteArrayLiteral(
+            "\xe0\x01own_ref_id\0\x03\xe0\x01orient\0\0\xe0\0place_instruction_ptrs\0"
+            "\xf8\x01\xf7\x0b\xfb\xe3\xe0\x01type\0\x31\xe0\x01dim_id\0\xf6"
+            "\xe3\xdf\xa1\x02\xf5\x83\xe8\x02\xe1\xe3\x0f\x18\xe5\x0f\x18\xe5\x0f\x18\x0f\x10"
+            "\xe3\xdf\xa1\x03\xf6\x01\xe1\xe3\x0f\x18\xe5");
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"top.asm.1", neutral + solved}}));
+    const auto native = creo_detail::readCreoAssembly(dir.filePath("top.asm.1").toStdString());
+    ASSERT_TRUE(native.hasNeuAsmMembers);
+    ASSERT_EQ(native.members.size(), 4u);
+    EXPECT_DOUBLE_EQ(native.members[0].transform[3], 125.0);
+    EXPECT_EQ(native.members[1].transform, (std::array<double, 12>{0,-1,0,10, 0,0,1,-10, -1,0,0,0}));
+    EXPECT_EQ(native.members[2].transform, (std::array<double, 12>{1,0,0,0, 0,1,0,10, 0,0,1,-10}));
+    EXPECT_EQ(native.members[3].transform, (std::array<double, 12>{1,0,0,0, 0,1,0,0, 0,0,1,0}));
+}
+
+TEST(BusinessScenarios, CreoFeatDefsCmpRejectsInvalidFramesAndRecoversNextRow) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto bytes = nativeCreoTable({{"MIRROR"}, {"SKEW"}, {"SCALE"}, {"REMOTE"}, {"GOOD"}});
+    bytes += QByteArrayLiteral("\n#FeatDefsCmp\nfeat_defs_1000\0\xf8\x05\xe3\xe0\x01id\0");
+    bytes += QByteArray::fromHex(
+        "c04000 f601e1e3 1018e5 0f18e5 0f18e5"                 // left-handed
+        "e3dfa101 f601e1e3 0f18e4 0f18e4 18e40f 0f18e4"        // coincident axes
+        "e3dfa102 f601e1e3 0f18e5 0f18e5 2f0000 0f18e4"        // nonuniform scale
+        "e3dfa103 f601e1e3 0f18e5 0f18e5 0f ed4130000000000000 18e4" // > 10^7 mm
+        "e3dfa104 f601e1e3 0f18e5 0f18e5 0f0f18e4");
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"top.asm.1", bytes}}));
+    const auto native = creo_detail::readCreoAssembly(dir.filePath("top.asm.1").toStdString());
+    ASSERT_EQ(native.members.size(), 5u);
+    EXPECT_DOUBLE_EQ(native.members[0].transform[3], 125.0);
+    for (int i = 1; i < 4; ++i) EXPECT_DOUBLE_EQ(native.members[i].transform[3], 0.0);
+    EXPECT_DOUBLE_EQ(native.members[4].transform[3], 10.0);
+}
+
+TEST(BusinessScenarios, CreoFeatDefsCmpKeepsCasterTiresConcentricWithTheirRims) {
+    const auto file = QStringLiteral("/Users/ruzhehao/Documents/YG2601项目图纸/2026-12-30/"
+                                     "01_3D_Creo整机最新模型_20261229/yg2601_dp_85wheel.asm.3");
+    if (!QFileInfo::exists(file)) GTEST_SKIP() << "Optional caster assembly unavailable";
+    const auto native = creo_detail::readCreoAssembly(file.toStdString());
+    ASSERT_TRUE(native.hasNeuAsmMembers);
+    const auto member = [&](int id) {
+        return std::find_if(native.members.begin(), native.members.end(), [id](const auto& m) { return m.id == id; });
+    };
+    const auto bracket = member(2615);
+    ASSERT_NE(bracket, native.members.end());
+    EXPECT_NEAR(bracket->transform[2], 0.998351105115, 1e-9);
+    EXPECT_NEAR(bracket->transform[8], -0.998351105115, 1e-9);
+    for (auto [tireId, rimId] : {std::pair{5563, 40}, std::pair{5564, 42}}) {
+        const auto tire = member(tireId), rim = member(rimId);
+        ASSERT_NE(tire, native.members.end());
+        ASSERT_NE(rim, native.members.end());
+        EXPECT_EQ(tire->name, "0008");
+        EXPECT_EQ(rim->name, "YG2601_DP_RIM");
+        const auto& a = tire->transform;
+        const auto& b = rim->transform;
+        EXPECT_LT(std::hypot(a[3] - b[3], a[7] - b[7], a[11] - b[11]), 1.0);
+    }
+}
+
+QByteArray blackHoleLayers() {
+    // nativeCreoTable assigns c04000 to row 0, then dfa101, dfa102, ...
+    // The first five are component features. The sixth ID belongs to a datum.
+    return QByteArrayLiteral(
+        "\xe0\0layers\0\xf2\xf8\x01\xf7\x18\xfb\xe3\xe0\x01id\0r"
+        "\xe0\x0aname\0.BLACK_HOLE\0\xe0\x01user_id\0\0"
+        "\xe0\x01ids\0\xf8\x06\xc0\x40\x00\xdf\xa1\x01\xdf\xa1\x02\xdf\xa1\x03\xdf\xa1\x04\xdf\xa1\x05"
+        "\xe0\x01types\0\xf8\x06\x22\xe7\x04\x03\xe0\x01operation\0\x03");
+}
+
+QByteArray blackHoleDisplay() {
+    // A non-component group includes both a negative ID and a collision
+    // with the visible first member. The second group hides rows 1 and 2.
+    return QByteArrayLiteral(
+        "\n#DispCntrl\n\xe0\x0aweird_wline\0.BLACK_HOLE\0\xe0\0layer_contents\0\xf1\xe1"
+        "\xe0\0layer_compiled\0\xe3\xe0\0item_data\0\xf8\x01\xf7\x0b\xfb\xe3"
+        "\xe0\0item_data\0\xf8\x02\xf7\x0c\xfb"
+        "\xe2\xe0\x01type\0\x03\xe0\0id_data\0\xf8\x02\xf7\x0e\xfb"
+        "\xe2\xe0\x01id\0\xf5\x83\xe8\xf1\xf7\x0e\xe2\xc0\x40\x00"
+        "\xf3\xf7\x0c\xe2\x22\xf8\x02\xf7\x0e\xfb\xe2\xf7\x0f\xdf\xa1\x01"
+        "\xe0\0data\0\xe3\xe0\x01status\0\x21\xf2\xf7\x0e\xe2\xdf\xa1\x02"
+        "\xe0\x01path_map_id\0\xf4\x05\xf6\xe0\x01revnum\0\xf2\x03"
+        "\xe0\0layer_rbd\0\xf1\xe3\xe0\0cond_block\0\xe1\xe0\x01saved_operation\0\xf1\x03"
+        "\xe0\x01" "attributes\0\xf8\x01\xc2\x40\x0e");
+}
+
+TEST(BusinessScenarios, CreoBlackHoleSkipsHiddenOccurrencesAndOpensChildAsRoot) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QDir project(dir.filePath("project"));
+    const auto cfg = localCreoFixtureConfig(dir);
+    auto top = nativeCreoTable({{"YG2601_ID", 1}, {"FRAME"}, {"FRAME"}, {"FRAME"}, {"FRAME"}, {"FRAME"}});
+    top.insert(top.indexOf(QByteArrayLiteral("\xe0\0members\0")), blackHoleLayers());
+    const auto child = nativeCreoTable({{"PANEL"}, {"LUNZI2"}, {"WOOD"}}) + blackHoleDisplay();
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"total.asm.1", top}, {"yg2601_id.asm.1", child},
+        {"frame.prt.1", "#UGC:2 PART\n"}, {"panel.prt.1", "#UGC:2 PART\n"},
+        {"lunzi2.prt.1", "#UGC:2 PART\n"}, {"wood.prt.1", "#UGC:2 PART\n"}
+    }));
+    const auto solid = ModelingOps::makeBlock({}, 6, 3, 1);
+    ASSERT_TRUE(solid.ok());
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("frame.prt.1.step").toStdString(),
+                                      {{"Frame", *solid.value}}), ErrorCode::Ok);
+    ASSERT_TRUE(QFile::copy(dir.filePath("frame.prt.1.step"), dir.filePath("panel.prt.1.step")));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    ASSERT_NE(index.find("yg2601_id.asm"), nullptr);
+    EXPECT_EQ(index.find("yg2601_id.asm")->inDegree, 0);
+    const auto checkRoot = [&](const std::string& name, const std::string& part, int hidden) {
+        const auto* model = index.find(name);
+        ASSERT_NE(model, nullptr);
+        EXPECT_EQ(model->referencedLogicalNames, std::vector<std::string>{part});
+        for (const bool warm : {false, true}) {
+            const auto opened = importCreoDirectly(*scan.value, name, cfg);
+            ASSERT_TRUE(opened.ok()) << opened.message;
+            EXPECT_EQ(opened.value->fromCache, warm);
+            const auto& hierarchy = opened.value->hierarchy;
+            ASSERT_NE(hierarchy.assembly, nullptr);
+            EXPECT_EQ(hierarchy.assembly->components().size(), 1u);
+            const auto& warnings = opened.value->warnings;
+            const auto summary = "已按 Creo 图层状态跳过 " + std::to_string(hidden) + " 个隐藏组件。";
+            EXPECT_EQ(std::count(warnings.begin(), warnings.end(), summary), 1);
+        }
+    };
+    checkRoot("total.asm", "frame.prt", 5);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert frame.prt.1\n");
+    checkRoot("yg2601_id.asm", "panel.prt", 2);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert frame.prt.1\nconvert panel.prt.1\n");
+}
+
+TEST(BusinessScenarios, CreoBlackHoleIgnoresShownExternalAndMalformedLayerData) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto assembly = nativeCreoTable({{"PANEL"}, {"WHEEL"}, {"COVER"}});
+    auto shown = blackHoleLayers();
+    shown.back() = '\x01';
+    assembly.insert(assembly.indexOf(QByteArrayLiteral("\xe0\0members\0")), shown);
+    auto displayed = blackHoleDisplay();
+    displayed.replace(QByteArrayLiteral("saved_operation\0\xf1\x03"), QByteArrayLiteral("saved_operation\0\x01"));
+    auto external = blackHoleDisplay();
+    external.insert(external.lastIndexOf(QByteArrayLiteral("\xe0\0item_data\0")), QByteArrayLiteral("\xe0\x01path\0\xf8\x02\x05\x06"));
+    auto malformed = blackHoleDisplay();
+    malformed.replace(QByteArrayLiteral("id_data\0\xf8"), QByteArrayLiteral("id_data\0\xff"));
+    for (const auto& display : {displayed, external, malformed}) {
+        ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"top.asm.1", assembly + display}}));
+        const auto native = creo_detail::readCreoAssembly(dir.filePath("top.asm.1").toStdString());
+        ASSERT_TRUE(native.hasNeuAsmMembers);
+        ASSERT_EQ(native.members.size(), 3u);
+        for (const auto& member : native.members) EXPECT_FALSE(member.hidden) << member.name;
+    }
+}
+
+TEST(BusinessScenarios, CreoEmptyOrMalformedNativeMembersNeverResurrectBinaryReferences) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    auto malformed = nativeCreoTable({{"PANEL"}, {"AB"}});
+    const auto last = malformed.indexOf("\n#Other_2") - 1;
+    ASSERT_GT(last, 0);
+    malformed[last] = '\xe6'; // The final repeat would overflow the 12-slot run.
+    auto nullMembers = nativeCreoTable({});
+    nullMembers.replace(QByteArray::fromHex("f800"), QByteArray::fromHex("f1e1"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"legacy.asm.1", "#UGC:2 ASSEMBLY\n99 AB.prt PANEL\n"},
+        {"bad.asm.1", malformed}, {"null.asm.1", nullMembers},
+        {"99.prt.1", "part"}, {"ab.prt.1", "part"}, {"panel.prt.1", "part"}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    for (const auto& model : scan.value->latestModels) {
+        if (model.kind != CreoFileKind::Assembly) continue;
+        if (model.logicalName == "legacy.asm") {
+            const auto& refs = model.referencedLogicalNames;
+            EXPECT_EQ(std::set<std::string>(refs.begin(), refs.end()), (std::set<std::string>{"ab.prt", "panel.prt"}));
+        } else {
+            EXPECT_TRUE(model.referencedLogicalNames.empty());
+            EXPECT_FALSE(importCreoDirectly(*scan.value, model.logicalName, cfg).ok());
+        }
+    }
+    EXPECT_TRUE(creoFixtureCalls(dir).isEmpty());
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 0);
+}
+
+TEST(BusinessScenarios, CreoDiskStemFallbackRequiresAUniqueMatchAndPreservesExactPriority) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    const QByteArray part = "#UGC:2 PART\n";
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"robot.asm.1", nativeCreoTable({{"SG__1__1"}, {"POST___1"}})},
+        {"sg_1_1.prt.1", part}, {"sg_1_1.prt.2", part},
+        {"ps4-157_woofer_1118.asm.2", nativeCreoTable({})},
+        {"_\u0328-_4.prt.1", part}, {"_7-220896.prt.1", part},
+        {"post_1.prt.1", part}, {"post__1.prt.2", part},
+        {"generic.prt.1", part}, {"dual__1.prt.1", part}, {"dual_1.asm.1", nativeCreoTable({})}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    const auto* sg = index.lookup("SG__1__1", false);
+    ASSERT_NE(sg, nullptr);
+    EXPECT_EQ(sg->relativePath, "sg_1_1.prt.2");
+    EXPECT_EQ(sg->inDegree, 1);
+    const auto* woofer = index.resolve({1, 1, "PS4-157_WOOFER__1118"});
+    ASSERT_NE(woofer, nullptr);
+    EXPECT_EQ(woofer->relativePath, "ps4-157_woofer_1118.asm.2");
+    ASSERT_NE(index.find("_\u0328-_4.prt"), nullptr);
+    ASSERT_NE(index.find("_7-220896.prt"), nullptr);
+    EXPECT_EQ(index.lookup("\u0379\u0328-\uFFFD4", false), index.find("_\u0328-_4.prt"));
+    EXPECT_EQ(index.lookup("\uFFFD7-220896", false), index.find("_7-220896.prt"));
+    EXPECT_EQ(creo_detail::normalizeCreoDiskStem("A__\x01\u200D\uE000\U000F0000_\U0001F680B"), "a_\U0001F680b");
+    EXPECT_EQ(index.lookup("DUAL__1", true), index.find("dual__1.prt"));
+    EXPECT_EQ(index.resolve({2, 2, "SG__1__1", "GENERIC"}), index.find("generic.prt"));
+    EXPECT_EQ(index.resolve({3, 2, "VARIANT", "SG__1__1"}), sg);
+    EXPECT_EQ(index.lookup("POST__1", false), index.find("post__1.prt"));
+    EXPECT_EQ(index.lookup("POST___1", false), nullptr);
+    EXPECT_EQ(index.resolve({4, 2, "POST___1", "POST____1"}), nullptr);
+
+    const auto block = ModelingOps::makeBlock({}, 6, 3, 1);
+    ASSERT_TRUE(block.ok());
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("sg_1_1.prt.2.step").toStdString(),
+                                      {{"SG", *block.value}}), ErrorCode::Ok);
+    const auto opened = importCreoDirectly(*scan.value, "robot.asm", cfg);
+    ASSERT_TRUE(opened.ok()) << opened.message;
+    EXPECT_EQ(opened.value->hierarchy.uniqueParts.size(), 1u);
+    const auto& warnings = opened.value->warnings;
+    EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "robot.asm 缺少组件 POST___1"), 1);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert sg_1_1.prt.2\n");
+}
+
+// Write independent, little-endian test records in SI units.
+template<class T>
+QByteArray cgfNumber(T value) {
+    char bytes[sizeof(T)];
+    qToLittleEndian(value, bytes);
+    return QByteArray(bytes, sizeof(bytes));
+}
+
+template<class T = double>
+QByteArray cgfScalars(std::initializer_list<double> values) {
+    QByteArray bytes;
+    for (const auto v : values) bytes += cgfNumber(static_cast<T>(v));
+    return bytes;
+}
+
+QByteArray cgfCurve(char type, const QByteArray& body, char flags = 0) {
+    return cgfNumber(0x14u) + cgfNumber(quint32(body.size() + 3)) + type + flags + body + '\0';
+}
+
+// One uncompressed block with all four optional header fields.
+QByteArray storedGzip(const QByteArray& payload) {
+    auto crc = [](const QByteArray& bytes) {
+        quint32 value = 0xffffffffu;
+        for (const unsigned char byte : bytes) {
+            value ^= byte;
+            for (int bit = 0; bit < 8; ++bit)
+                value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
+        }
+        return ~value;
+    };
+    EXPECT_LE(payload.size(), 65535);
+    auto header = QByteArray::fromHex("1f8b081e0000000000ff 0400 41420000") + "edges" + '\0' + "test" + '\0';
+    header += cgfNumber(quint16(crc(header)));
+    return header + char(1) + cgfNumber(quint16(payload.size())) + cgfNumber(quint16(~payload.size()))
+         + payload + cgfNumber(crc(payload)) + cgfNumber(quint32(payload.size()));
+}
+
+QByteArray cgfContainer(std::initializer_list<std::pair<quint32, QByteArray>> streams) {
+    const auto count = quint32(streams.size() + 1);
+    quint32 offset = 22 + count * 8;
+    auto directory = QByteArray("#UGC:2 PART\n#DispDataTable\n#\n#CGFPersistTable\r\n") + '\0' + "DIV-OL07BL"
+        + cgfNumber(1u) + cgfNumber(4 + count * 8) + cgfNumber(count);
+    QByteArray data;
+    for (const auto& [id, gzip] : streams) {
+        directory += cgfNumber(id) + cgfNumber(offset);
+        data += gzip;
+        offset += quint32(gzip.size());
+    }
+    return directory + cgfNumber(0x00ffffffu) + cgfNumber(offset) + data + "#\n#Next_Section\n";
+}
+
+QByteArray cgfPart(const QByteArray& geometryGzip, quint32 streamId = 0x01000004) {
+    const auto appearance = storedGzip(cgfNumber(5u) + cgfNumber(56u)
+        + cgfScalars<float>({1, 0, 0, 0.2, 0.6, 0.8, 0, 0, 0, 0, 0, 0, 0, 0.7}));
+    return cgfContainer({{0x01000000, appearance}, {streamId, geometryGzip}});
+}
+
+TEST(BusinessScenarios, CreoCgfValidatesCompressedStreamsAndTrimmedCurveBounds) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    // Pre-encoded f32 lines of length 1/1024 metre, one fixed-Huffman line
+    // and 36 consecutive dynamic-Huffman lines starting at the origin.
+    const auto fixed = QByteArray::fromHex("1f8b080000000000021313616060900662560654d060056702005fe50c4323000000");
+    const auto dynamic = QByteArray::fromHex(
+        "1f8b080000000000021385ca210ac2701c05e05f50583018d62c3b82591dec083b8247d811fed168342e1a8dc645a3d1"
+        "b868341a35c9068eefc183c7e3cb2362f5ed3cc6499bdfcc0764704f91d8925426c9a435e94c7a93d8912c4d0a93b549"
+        "65529bec4d1a93647230399a9c4c5a93b3c9c5e46ad299dc4cee260f93dee469f232799b44493233c94c16ffc907011d52"
+        "c5ec040000");
+    const auto read = [&](const QByteArray& file) {
+        writeCreoFiles(QDir(dir.path()), {{"sample.prt.1", file}});
+        return creo_detail::inspectCreoCgfSummary(dir.filePath("sample.prt.1").toStdString());
+    };
+    const auto first = read(cgfPart(fixed, 0x01000003));
+    ASSERT_TRUE(first.hasCgf);
+    EXPECT_EQ(first.topLevelCurveCount, 1u);
+    EXPECT_NEAR(first.boundsMm.maxPt.x, 1000.0 / 1024, 1e-6);
+    const auto lines = read(cgfPart(dynamic, 0x01000003));
+    EXPECT_EQ(lines.topLevelCurveCount, 36u);
+    EXPECT_NEAR(lines.boundsMm.maxPt.x, 36000.0 / 1024, 1e-6);
+    for (const int offset : {8, 4}) {
+        auto invalid = dynamic;
+        invalid[invalid.size() - offset] ^= 1; // CRC32 and ISIZE
+        EXPECT_EQ(read(cgfPart(invalid, 0x01000003)).topLevelCurveCount, 0u);
+    }
+    EXPECT_EQ(read(cgfPart(dynamic.left(20), 0x01000003)).topLevelCurveCount, 0u);
+    auto outside = cgfPart(fixed, 0x01000003);
+    outside.replace("#CGFPersistTable", "#CGFPersistTable\n#Different_Section");
+    EXPECT_EQ(read(outside).topLevelCurveCount, 0u);
+
+    // A quarter ellipse must not contribute the opposite side to the bounds.
+    const auto arc = cgfCurve(4, cgfScalars({0, 0, 0, .02, 0, 0, 0, .01, 0, 0, std::numbers::pi / 2}), 8);
+    const auto polyline = cgfCurve(7, cgfNumber(2u) + cgfScalars({0, .01, .005, 0, .01, 0}));
+    const auto composite = cgfCurve(2, cgfNumber(2u) + cgfNumber(0u) + cgfNumber(1u));
+    const auto spline = cgfCurve(6, QByteArray(1, char(1)) + cgfNumber(2u) + cgfNumber(4u)
+        + cgfScalars({0, 0, 1, 1}) + cgfNumber(2u) + cgfScalars({0, .01, .005, 1, 0, .02, .02, 2}));
+    const auto geometry = storedGzip(arc + polyline + composite + spline);
+    const auto summary = read(cgfPart(geometry));
+    EXPECT_EQ(summary.topLevelCurveCount, 2u);
+    EXPECT_NEAR(summary.boundsMm.minPt.length(), 0, 1e-6);
+    EXPECT_NEAR((summary.boundsMm.maxPt - Vec3{20, 10, 10}).length(), 0, 1e-6);
+    auto corrupt = geometry;
+    corrupt[10] ^= 1; // FEXTRA length now consumes the first FNAME byte, breaking FHCRC.
+    EXPECT_EQ(read(cgfPart(corrupt)).topLevelCurveCount, 0u);
+}
+
+TEST(BusinessScenarios, CreoCgfFiltersConstructionGroupsAndExpandsVisibleComposites) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath("mesh.prt.1").toStdString();
+    // A 20 mm square with its first side stored as a composite. One hidden
+    // curve extends to 600 mm, the other lies entirely inside the square.
+    const auto curves = storedGzip(
+        cgfCurve(5, cgfScalars({0, 0, 0, .01, 0, 0}))
+        + cgfCurve(5, cgfScalars({.01, 0, 0, .01, 0, 0}))
+        + cgfCurve(2, cgfNumber(2u) + cgfNumber(0u) + cgfNumber(1u))
+        + cgfCurve(5, cgfScalars({.02, 0, 0, 0, .02, 0}))
+        + cgfCurve(5, cgfScalars({.02, .02, 0, -.02, 0, 0}))
+        + cgfCurve(5, cgfScalars({0, .02, 0, 0, -.02, 0}))
+        + cgfCurve(5, cgfScalars({.5, 0, 0, .1, 0, 0}))
+        + cgfCurve(5, cgfScalars({.005, .005, 0, .01, .01, 0})));
+    const auto begin = cgfNumber(0x01000008u) + cgfNumber(0u);
+    const auto end = cgfNumber(0u) + cgfNumber(0u);
+    const auto plain = begin + end;
+    const auto visible = begin + cgfNumber(0x0au) + cgfNumber(4u) + cgfNumber(1u) + end;
+    const auto groups = storedGzip(
+        cgfNumber(0x0100000fu) + cgfNumber(12u) + cgfNumber(2u) + cgfNumber(6u) + cgfNumber(7u)
+        + cgfNumber(0x0100000fu) + cgfNumber(20u) + cgfNumber(4u)
+        + cgfNumber(2u) + cgfNumber(3u) + cgfNumber(4u) + cgfNumber(5u));
+    const auto read = [&](const QByteArray& groupProperties) {
+        const auto file = cgfContainer({{0x01000000, storedGzip(groupProperties)},
+                                        {0x01000002, groups}, {0x01000004, curves}});
+        writeCreoFiles(QDir(dir.path()), {{"mesh.prt.1", file}});
+        return creo_detail::inspectCreoCgfSummary(path);
+    };
+    // An unmatched or uniform property table does not establish visibility.
+    for (const auto& props : {plain + visible + plain, plain + plain, visible + visible}) {
+        const auto summary = read(props);
+        EXPECT_EQ(summary.topLevelCurveCount, 6u);
+        EXPECT_NEAR(summary.boundsMm.maxPt.x, 600, 1e-6);
+    }
+    const auto unfiltered = creo_detail::reconstructCreoCgfPart(path, "mesh");
+    ASSERT_TRUE(unfiltered.ok()) << unfiltered.message;
+    ASSERT_EQ(unfiltered.value->size(), 1u);
+    ASSERT_EQ(unfiltered.value->front().body.edgeCount(), 5);
+    const auto summary = read(plain + visible);
+    EXPECT_EQ(summary.topLevelCurveCount, 4u);
+    EXPECT_NEAR((summary.boundsMm.size() - Vec3{20, 20, 0}).length(), 0, 1e-6);
+    const auto rebuilt = creo_detail::reconstructCreoCgfPart(path, "mesh");
+    ASSERT_TRUE(rebuilt.ok()) << rebuilt.message;
+    ASSERT_EQ(rebuilt.value->size(), 1u);
+    EXPECT_EQ(rebuilt.value->front().body.edgeCount(), 4);
+
+    // Phase 12 can already have replaced the empty B-Rep with a mesh. The
+    // old interior wire is inside the new box, so bounds clipping cannot help.
+    const auto cfg = localCreoFixtureConfig(dir);
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"top.asm.1", nativeCreoTable({{"MESH"}})}}));
+    const auto scan = scanCreoPath(dir.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    const auto* model = index.find("mesh.prt");
+    ASSERT_NE(model, nullptr);
+    const auto parts = dir.filePath("cache/parts");
+    ASSERT_TRUE(QDir().mkpath(parts));
+    creo_detail::LocalPart cached;
+    cached.cacheBase = creo_detail::partCacheBase(parts, findLocalCadmpegExecutable(cfg.localCadmpegPath),
+                                                  *model, nullptr);
+    cached.items = *unfiltered.value;
+    cached.warnings = {"mesh.prt 已由 Creo 内嵌三维边网重建曲面。"};
+    ASSERT_TRUE(creo_detail::writePartCache(cached));
+    const auto opened = importCreoDirectly(*scan.value, "top.asm", cfg);
+    ASSERT_TRUE(opened.ok()) << opened.message;
+    EXPECT_EQ(opened.value->warnings, cached.warnings);
+    ASSERT_TRUE(creo_detail::readPartCache(cached));
+    EXPECT_EQ(cached.cgfRevision, creo_detail::currentCgfRevision);
+    ASSERT_EQ(cached.items.size(), 1u);
+    EXPECT_EQ(cached.items.front().body.edgeCount(), 4);
+    EXPECT_TRUE(creoFixtureCalls(dir).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoCgfPlateReconstructsOpenBoreColorAndEdgesAcrossCacheAndStepExport) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    QByteArray curves;
+    auto line = [&](Vec3 origin, Vec3 direction) {
+        curves += cgfCurve(5, cgfScalars({origin.x, origin.y, origin.z, direction.x, direction.y, direction.z}));
+    };
+    for (const double z : {0., .002}) {
+        line({0, 0, z}, {.1, 0, 0});
+        line({.1, 0, z}, {0, .06, 0});
+        line({.1, .06, z}, {-.1, 0, 0});
+        line({0, .06, z}, {0, -.06, 0});
+        for (const double r : {.008, -.008})
+            curves += cgfCurve(1, cgfScalars({.05, .03, z, r, 0, 0, 0, r, 0, 0, std::numbers::pi}), 8);
+    }
+    for (const double x : {0., .1})
+        for (const double y : {0., .06}) line({x, y, 0}, {0, 0, .002});
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {{"plate.prt.1", cgfPart(storedGzip(curves))}}));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {
+        {"plate.prt.1.step", "ISO-10303-21;\nDATA;\n#1=PLANE('carrier',#2);\nENDSEC;\nEND-ISO-10303-21;"}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    for (const bool warm : {false, true}) {
+        SCOPED_TRACE(warm);
+        const auto opened = importCreoDirectly(*scan.value, "plate.prt", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        const auto& warnings = opened.value->warnings;
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "plate.prt 已由 Creo 内嵌三维边网重建曲面。"), 1);
+        const auto& items = opened.value->hierarchy.flatItems;
+        ASSERT_EQ(items.size(), 1u);
+        const auto& item = items.front();
+        EXPECT_EQ(item.name, "plate");
+        ASSERT_TRUE(item.hasColor);
+        expectRgb(item.color, {.2f, .6f, .8f}, 1e-5);
+        EXPECT_NEAR(item.color.a, .7, 1e-5);
+        ASSERT_TRUE(item.body.isTriangulationOnlyMesh());
+        EXPECT_EQ(item.body.faceCount(), 1);
+        EXPECT_NEAR((item.body.boundingBox().size() - Vec3{100, 60, 2}).length(), 0, 1e-4);
+        const auto mesh = Tessellator::tessellate(item.body);
+        EXPECT_EQ(mesh.edges.size(), 16u);
+        ASSERT_GT(mesh.triangleCount(), 0u);
+        // Face-only rays exercise the actual triangle BVH. Check both skins
+        // and the barrel as well, so a missing plate cannot pass the bore test.
+        auto hit = [&](Vec3 origin, Vec3 direction) {
+            return Tessellator::pickBody(1, "plate", item.body, mesh, {origin, direction}, .01, true, false, false);
+        };
+        EXPECT_TRUE(hit({50, 30, 10}, {0, 0, -1}).empty());
+        EXPECT_TRUE(hit({55, 33, 10}, {0, 0, -1}).empty());
+        const auto top = hit({22, 17, 10}, {0, 0, -1});
+        const auto bottom = hit({22, 17, -10}, {0, 0, 1});
+        const auto bore = hit({50, 30, 1}, {1, 0, 0});
+        ASSERT_FALSE(top.empty());
+        ASSERT_FALSE(bottom.empty());
+        ASSERT_FALSE(bore.empty());
+        EXPECT_NEAR(top.front().hitPoint.z, 2, 1e-4);
+        EXPECT_NEAR(bottom.front().hitPoint.z, 0, 1e-4);
+        EXPECT_NEAR(bore.front().hitPoint.x, 58, .05);
+    }
+    const auto exported = translateCreoToCachedStep(*scan.value, "plate.prt", cfg);
+    ASSERT_TRUE(exported.ok()) << exported.message;
+    EXPECT_TRUE(exported.value->fromCache);
+    QFile step(QString::fromStdString(exported.value->stepFilePath));
+    ASSERT_TRUE(step.open(QIODevice::ReadOnly));
+    EXPECT_GT(step.readAll().count("ADVANCED_FACE"), 0);
+    step.close();
+    const auto imported = CadExchange::importStep(exported.value->stepFilePath);
+    ASSERT_TRUE(imported.ok()) << imported.message;
+    EXPECT_FALSE(imported.value->empty());
+    EXPECT_EQ(creoFixtureCalls(dir), "convert plate.prt.1\n");
+}
+
+TEST(BusinessScenarios, CreoCgfBlendsCurvedFourEdgeCycleInBranchingNetwork) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    // The side at y=0 rises 4 mm. Its opposite remains flat. A fifth,
+    // dangling edge makes the boundary part of a branching component.
+    const auto curves = cgfCurve(7, cgfNumber(4u) + cgfScalars({
+        0, 0, 0, .005, 0, .004, .015, 0, .004, .020, 0, 0
+    })) + cgfCurve(5, cgfScalars({.02, 0, 0, 0, .02, 0}))
+        + cgfCurve(5, cgfScalars({0, .02, 0, .02, 0, 0}))
+        + cgfCurve(5, cgfScalars({0, .02, 0, 0, -.02, 0}))
+        + cgfCurve(5, cgfScalars({0, 0, 0, -.01, -.01, .005}));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"panel.prt.1", cgfPart(storedGzip(curves))}}));
+    const auto result = creo_detail::reconstructCreoCgfPart(dir.filePath("panel.prt.1").toStdString(), "panel");
+    ASSERT_TRUE(result.ok()) << result.message;
+    ASSERT_EQ(result.value->size(), 1u);
+    const auto& body = result.value->front().body;
+    // The dangling edge lives outside the mesh and must not inflate the body.
+    EXPECT_EQ(body.edgeCount(), 4);
+    const auto mesh = Tessellator::tessellate(body);
+    EXPECT_NEAR(body.boundingBox().minPt.x, mesh.bounds.minPt.x, 1e-4);
+    EXPECT_NEAR(body.boundingBox().minPt.y, mesh.bounds.minPt.y, 1e-4);
+    EXPECT_TRUE(Tessellator::nearestMeshPoint(mesh, {10, 10, 2}, .01).has_value());
+    EXPECT_TRUE(Tessellator::nearestMeshPoint(mesh, {10, 15, 1}, .01).has_value());
+}
+
+TEST(BusinessScenarios, CreoCgfRejectsLongUnguidedLoftsBetweenSmallCoaxialRings) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto check = [&](double radiusMm, double gapMm, bool expectWall) {
+        SCOPED_TRACE(gapMm);
+        const double r = radiusMm / 1000;
+        QByteArray curves;
+        for (const double z : {0., gapMm / 1000})
+            curves += cgfCurve(1, cgfScalars({0, 0, z, r, 0, 0, 0, r, 0}));
+        ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"rings.prt.1", cgfPart(storedGzip(curves))}}));
+        const auto result = creo_detail::reconstructCreoCgfPart(dir.filePath("rings.prt.1").toStdString(), "rings");
+        ASSERT_TRUE(result.ok()) << result.message;
+        ASSERT_EQ(result.value->size(), 1u);
+        const auto mesh = Tessellator::tessellate(result.value->front().body);
+        ASSERT_GT(mesh.triangleCount(), 0u);
+        ASSERT_NEAR(mesh.bounds.size().z, gapMm, 1e-4);
+        // Both end caps may survive. A spurious wall has triangles spanning
+        // the gap, which the overall mesh bounds cannot distinguish.
+        bool hasWall = false;
+        for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+            const auto z = mesh.vertices[mesh.indices[i]].pz;
+            if (std::abs(z - mesh.vertices[mesh.indices[i + 1]].pz) > gapMm / 2 ||
+                std::abs(z - mesh.vertices[mesh.indices[i + 2]].pz) > gapMm / 2)
+                hasWall = true;
+        }
+        EXPECT_EQ(hasWall, expectWall);
+    };
+    check(1, 58, false); // isolated pair
+    check(1, 20, false); // within the old twin-ring limit
+    check(1, 11, true);  // ordinary bore
+    check(5, 18, true);  // larger radius permits a longer barrel
+}
+
+TEST(BusinessScenarios, CreoCgfPrunesOnlySmallRemoteCurveIslandsBeforeCapping) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.filePath("sensor.prt.1").toStdString();
+    const auto ring = [](int segments, double radiusMm, double zMm, double xMm = 0) {
+        QByteArray curves;
+        const double r = radiusMm / 1000;
+        const double step = 2 * std::numbers::pi / segments;
+        for (int i = 0; i < segments; ++i)
+            curves += cgfCurve(1, cgfScalars({xMm / 1000, 0, zMm / 1000, r, 0, 0, 0, r, 0,
+                                            i * step, (i + 1) * step}), 8);
+        return curves;
+    };
+    const auto read = [&](const QByteArray& curves) {
+        writeCreoFiles(QDir(dir.path()), {{"sensor.prt.1", cgfPart(storedGzip(curves))}});
+        return creo_detail::inspectCreoCgfSummary(path);
+    };
+
+    // Exactly 20 curves and 90% in the main ring. Both remote semicircles
+    // must disappear before the planar loop stage can cap the datum disk.
+    const auto housing = ring(18, 15, 0);
+    const auto summary = read(ring(2, 1, -57.8) + housing);
+    ASSERT_EQ(summary.topLevelCurveCount, 18u);
+    EXPECT_NEAR(summary.boundsMm.minPt.z, 0, 1e-6);
+    EXPECT_NEAR(summary.boundsMm.size().x, 30, 1e-6);
+    const auto result = creo_detail::reconstructCreoCgfPart(path, "sensor");
+    ASSERT_TRUE(result.ok()) << result.message;
+    ASSERT_EQ(result.value->size(), 1u);
+    const auto mesh = Tessellator::tessellate(result.value->front().body);
+    ASSERT_GT(mesh.triangleCount(), 0u);
+    EXPECT_NEAR(mesh.bounds.minPt.z, 0, 1e-5);
+    EXPECT_NEAR(mesh.bounds.size().x, 30, 1e-4);
+
+    // For a 42.4 mm main diagonal the cutoff is 21.2 mm. Two 16 mm
+    // axis gaps together exceed it, while one 20 mm gap does not.
+    EXPECT_EQ(read(housing + ring(2, 1, -16, 32)).topLevelCurveCount, 18u);
+    EXPECT_EQ(read(housing + ring(2, 1, -20)).topLevelCurveCount, 20u);
+    EXPECT_EQ(read(housing + ring(2, 3, -57.8)).topLevelCurveCount, 20u); // large island
+    EXPECT_EQ(read(housing + ring(1, 1, -57.8)).topLevelCurveCount, 19u); // sparse part
+    EXPECT_EQ(read(housing + ring(3, 1, -57.8)).topLevelCurveCount, 21u); // below 90%
+    EXPECT_EQ(read(ring(45, 15, 0) + ring(4, 1, -57.8)).topLevelCurveCount, 45u);
+    EXPECT_EQ(read(ring(45, 15, 0) + ring(5, 1, -57.8)).topLevelCurveCount, 50u);
+    EXPECT_EQ(read(ring(18, 5, 0) + ring(2, .5, -12)).topLevelCurveCount, 20u);
+    EXPECT_EQ(read(ring(18, 1.5, 0) + ring(2, .1, -57.8)).topLevelCurveCount, 20u);
+}
+
+TEST(BusinessScenarios, CreoCgfCliffSensorHousingExcludesRemoteDatumDisk) {
+    const auto file = QStringLiteral("/Users/ruzhehao/Documents/YG2601项目图纸/2026-12-30/"
+                                     "01_3D_Creo整机最新模型_20261229/05_c013_housing_with_four_snap_.prt.2");
+    if (!QFileInfo::exists(file)) GTEST_SKIP() << "Optional cliff sensor housing unavailable";
+    const auto summary = creo_detail::inspectCreoCgfSummary(file.toStdString());
+    ASSERT_GT(summary.topLevelCurveCount, 100u);
+    EXPECT_GT(summary.boundsMm.minPt.z, -20);
+    EXPECT_LT(summary.boundsMm.diagonal(), 55);
+    const auto result = creo_detail::reconstructCreoCgfPart(file.toStdString(), "sensor");
+    ASSERT_TRUE(result.ok()) << result.message;
+    ASSERT_EQ(result.value->size(), 1u);
+    const auto mesh = Tessellator::tessellate(result.value->front().body);
+    ASSERT_GT(mesh.triangleCount(), 100u);
+    EXPECT_GT(mesh.bounds.minPt.z, -20);
+    EXPECT_GT(mesh.bounds.diagonal(), 10);
+    EXPECT_LT(mesh.bounds.diagonal(), 55);
+}
+
+TEST(BusinessScenarios, CreoCgfDomeLeavesBothOffsetBoreRimsOpen) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QByteArray curves;
+    auto ring = [&](double x, double z, double radius) {
+        curves += cgfCurve(1, cgfScalars({x, 0, z, radius, 0, 0, 0, radius, 0}));
+    };
+    // No common plane between the outer rim and the two ends of the bore.
+    for (double z : {0., -.002}) {
+        ring(0, z, .100);
+        ring(.04, z + .006, .012);
+    }
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"cover.prt.1", cgfPart(storedGzip(curves))}}));
+    auto result = creo_detail::reconstructCreoCgfPart(dir.filePath("cover.prt.1").toStdString(), "cover");
+    ASSERT_TRUE(result.ok()) << result.message;
+    ASSERT_EQ(result.value->size(), 1u);
+    const auto& body = result.value->front().body;
+    const auto mesh = Tessellator::tessellate(body);
+    auto ray = [&](double x, double z, double dz) {
+        return Tessellator::pickBody(1, "cover", body, mesh, {{x, 0, z}, {0, 0, dz}}, .01, true, false, false);
+    };
+    EXPECT_TRUE(ray(40, 12, -1).empty());
+    const auto top = ray(20, 12, -1), bottom = ray(20, -12, 1);
+    ASSERT_FALSE(top.empty());
+    ASSERT_FALSE(bottom.empty());
+    EXPECT_GT(top.front().hitPoint.z, 0);
+    EXPECT_LT(top.front().hitPoint.z, 6);
+    EXPECT_NEAR(top.front().hitPoint.z - bottom.front().hitPoint.z, 2, .05);
+}
+
+QByteArray cgfBoxPart(Vec3 originMm, Vec3 sizeMm) {
+    const Vec3 size = sizeMm / 1000;
+    const std::array<double Vec3::*, 3> axes{&Vec3::x, &Vec3::y, &Vec3::z};
+    QByteArray curves;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int corner = 0; corner < 4; ++corner) {
+            Vec3 p = originMm / 1000, d;
+            const auto u = axes[(axis + 1) % 3], v = axes[(axis + 2) % 3];
+            d.*axes[axis] = size.*axes[axis];
+            if (corner & 1) p.*u += size.*u;
+            if (corner & 2) p.*v += size.*v;
+            curves += cgfCurve(5, cgfScalars({p.x, p.y, p.z, d.x, d.y, d.z}));
+        }
+    }
+    return cgfPart(storedGzip(curves));
+}
+
+TEST(BusinessScenarios, CreoCgfKeepsSubMillimeterWallsInTheOriginalFrame) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto mark = cgfBoxPart({-1, 2, 3}, {.01, .01, .01});
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"mark.prt.1", mark}}));
+    auto result = creo_detail::reconstructCreoCgfPart(dir.filePath("mark.prt.1").toStdString(), "mark");
+    ASSERT_TRUE(result.ok()) << result.message;
+    ASSERT_EQ(result.value->size(), 1u);
+    const auto& body = result.value->front().body;
+    EXPECT_NEAR((body.boundingBox().minPt - Vec3{-1, 2, 3}).length(), 0, 1e-5);
+    EXPECT_EQ(Tessellator::tessellate(body).triangleCount(), 12u);
+}
+
+TEST(BusinessScenarios, CreoCgfReplacesValidSolidWithSignFlippedExtrusionCap) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    const Vec3 corner{0, -15.96, 0}, size{12, .10, 8};
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {{"label.prt.1", cgfBoxPart(corner, size)}}));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    ASSERT_EQ(scan.value->latestModels.size(), 1u);
+    const auto& model = scan.value->latestModels.front();
+    auto cgf = creo_detail::inspectCreoCgfSummary(model.absolutePath);
+    ASSERT_EQ(cgf.topLevelCurveCount, 12u);
+    ASSERT_NEAR((cgf.boundsMm.size() - size).length(), 0, 1e-6);
+
+    // Inverting the second Y cap from -15.86 to +15.86 gives a valid
+    // 31.82 mm brick. The correct mesh cannot cover 80% of that diagonal.
+    const auto brick = ModelingOps::makeBlock(corner, size.x, 31.82, size.z);
+    ASSERT_TRUE(brick.ok());
+    ASSERT_TRUE(brick.value->isValidSolid());
+    ASSERT_LT(cgf.boundsMm.diagonal(), .80 * brick.value->boundingBox().diagonal());
+    const std::vector<ImportedStepItem> items{{"Label", *brick.value}};
+    EXPECT_TRUE(creo_detail::needsCreoCgfUpgrade(model, items, cgf));
+    cgf.topLevelCurveCount = 11;
+    EXPECT_FALSE(creo_detail::needsCreoCgfUpgrade(model, items, cgf));
+
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("label.prt.1.step").toStdString(), items), ErrorCode::Ok);
+    for (const bool warm : {false, true}) {
+        const auto opened = importCreoDirectly(*scan.value, "label.prt", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        const auto& result = opened.value->hierarchy.flatItems;
+        ASSERT_EQ(result.size(), 1u);
+        ASSERT_TRUE(result.front().body.isTriangulationOnlyMesh());
+        const auto mesh = Tessellator::tessellate(result.front().body);
+        ASSERT_GT(mesh.triangleCount(), 0u);
+        EXPECT_NEAR((mesh.bounds.size() - size).length(), 0, 1e-4);
+        EXPECT_NEAR(mesh.bounds.minPt.y, -15.96, 1e-4);
+        EXPECT_NEAR(mesh.bounds.maxPt.y, -15.86, 1e-4);
+    }
+    EXPECT_EQ(creoFixtureCalls(dir), "convert label.prt.1\n");
+}
+
+TEST(BusinessScenarios, CreoCgfSharedExtrusionRepairUpdatesBothAssemblyManifests) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    const Vec3 corner{0, -15.96, 0};
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"label.prt.1", cgfBoxPart(corner, {12, .10, 8})},
+        {"total.asm.1", nativeCreoTable({{"LABEL"}})},
+        {"display.asm.1", nativeCreoTable({{"LABEL"}, {"MISSING"}})}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    const auto* model = index.find("label.prt");
+    ASSERT_NE(model, nullptr);
+    const auto parts = dir.filePath("cache/parts");
+    ASSERT_TRUE(QDir().mkpath(parts));
+    const auto brick = ModelingOps::makeBlock(corner, 12, 31.82, 8);
+    ASSERT_TRUE(brick.ok());
+    creo_detail::LocalPart cached;
+    cached.cacheBase = creo_detail::partCacheBase(parts, findLocalCadmpegExecutable(cfg.localCadmpegPath),
+                                                  *model, nullptr);
+    cached.items = {{"Label", *brick.value}};
+    const std::string retained = "label.prt 未能补全曲面，已保留原始 B-Rep。";
+    cached.warnings = {retained};
+    // Create two manifests pointing to the same pre-repair geometry, then
+    // exercise a single revision change shared by both roots.
+    cached.cgfRevision = creo_detail::currentCgfRevision;
+    ASSERT_TRUE(creo_detail::writePartCache(cached));
+    for (const auto root : {"total.asm", "display.asm"}) {
+        const auto initial = importCreoDirectly(*scan.value, root, cfg);
+        ASSERT_TRUE(initial.ok()) << initial.message;
+        EXPECT_FALSE(initial.value->fromCache);
+    }
+    cached.cgfRevision = 2;
+    ASSERT_TRUE(creo_detail::writePartCache(cached));
+    for (const auto root : {"total.asm", "display.asm"}) {
+        const auto opened = importCreoDirectly(*scan.value, root, cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_TRUE(opened.value->fromCache);
+        const auto& warnings = opened.value->warnings;
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), retained), 0);
+        EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(), [](const auto& warning) {
+            return warning.starts_with("label.prt 原始 B-Rep 超出 Creo 几何范围");
+        }), 1);
+        if (std::string_view(root) == "display.asm")
+            EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "display.asm 缺少组件 MISSING"), 1);
+        const auto& partsNow = opened.value->hierarchy.uniqueParts;
+        ASSERT_EQ(partsNow.size(), 1u);
+        ASSERT_EQ(partsNow.front()->activeBodies().size(), 1u);
+        EXPECT_NEAR(partsNow.front()->activeBodies().front().mesh.bounds.size().y, .10, 1e-4);
+    }
+    EXPECT_TRUE(creoFixtureCalls(dir).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoCgfUpgradeUsesPlacedBoundsAndCountsMissingFaces) {
+    using creo_detail::needsCreoCgfUpgrade;
+    CreoModelEntry model;
+    model.kind = CreoFileKind::Part;
+    creo_detail::CreoCgfSummary summary{true, 20, {{0, 0, 0}, {100, 10, 2}}};
+    const auto block = ModelingOps::makeBlock({}, 10, 10, 2);
+    ASSERT_TRUE(block.ok());
+    const ImportedStepItem left{"Left", *block.value};
+    auto right = left;
+    right.placement = RigidTransform::translation({90, 0, 0});
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {}, summary));
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {left}, summary));
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {left, right}, summary));
+    summary.topLevelCurveCount = 19;
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {left}, summary));
+
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    const ImportedStepItem skin{"Skin", BrepBody(BRepBuilderAPI_MakeFace(plane, 0, 100, 0, 10).Face())};
+    summary.topLevelCurveCount = 99;
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {skin}, summary));
+    summary.topLevelCurveCount = 100;
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {skin}, summary));
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {skin, left}, summary));
+    summary.topLevelCurveCount = 200;
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {skin}, summary));
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {skin, left}, summary));
+    model.kind = CreoFileKind::Assembly;
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {}, summary));
+}
+
+TEST(BusinessScenarios, CreoCgfClipsPlacedCarrierFacesWithAbsoluteAndRelativePadding) {
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    BRep_Builder builder;
+    TopoDS_Compound sheet;
+    builder.MakeCompound(sheet);
+    builder.Add(sheet, BRepBuilderAPI_MakeFace(plane, 0, 40, 0, 20).Face());
+    builder.Add(sheet, BRepBuilderAPI_MakeFace(plane, 0, 265, 0, 5).Face());
+    const auto block = ModelingOps::makeBlock({}, 265, 5, 1);
+    ASSERT_TRUE(block.ok());
+    const ImportedStepItem panel{"Panel", BrepBody(sheet), {}, false, RigidTransform::translation({0, 0, 11.9})};
+    auto below = panel;
+    below.placement = RigidTransform::translation({0, 0, 7.9});
+    std::vector<ImportedStepItem> items{panel, below, {"Solid", *block.value}};
+    std::vector<std::string> warnings;
+    creo_detail::CreoCgfSummary cgf{true, 4, {{0, 0, 10}, {40, 20, 10}}};
+    creo_detail::sanitizeDecodedCreoItems(items, "panel.prt", warnings, &cgf);
+    ASSERT_EQ(items.size(), 2u);
+    EXPECT_EQ(items[0].body.faceCount(), 1);
+    EXPECT_NEAR(items[0].body.boundingBox().size().x, 40, 1e-4);
+    EXPECT_TRUE(items[1].body.isValidSolid());
+    EXPECT_EQ(warnings, (std::vector<std::string>{"panel.prt 已自动剔除 3 个越界未裁剪构造面。"}));
+
+    // On the 200 mm axis, a 5 mm return lip fits the 6 mm allowance.
+    // The same protrusion in the thin direction exceeds its 2 mm margin.
+    cgf.boundsMm.maxPt.x = 200;
+    items = {panel, panel, panel};
+    items[0].placement = RigidTransform::translation({165, 0, 10});
+    items[1].placement = RigidTransform::translation({167, 0, 10});
+    items[2].placement = RigidTransform::translation({0, 0, 15});
+    warnings.clear();
+    creo_detail::sanitizeDecodedCreoItems(items, "panel.prt", warnings, &cgf);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items[0].body.faceCount(), 1);
+    EXPECT_EQ(items[0].placement.trans.x, 165);
+    EXPECT_EQ(warnings, (std::vector<std::string>{"panel.prt 已自动剔除 5 个越界未裁剪构造面。"}));
+}
+
+TEST(BusinessScenarios, CreoCgfUpgradesShellsWithFourCurvesRegardlessOfFreeEdges) {
+    using creo_detail::needsCreoCgfUpgrade;
+    CreoModelEntry model;
+    model.kind = CreoFileKind::Part;
+    creo_detail::CreoCgfSummary cgf{true, 4, {{0, 0, 0}, {100, 10, 2}}};
+    const ImportedStepItem shell{"Shell", BrepBody(BRepPrimAPI_MakeBox(100, 10, 2).Shell())};
+    ASSERT_EQ(shell.body.solidCount(), 0);
+    ASSERT_GT(shell.body.edgeCount(), 0);
+    for (int i = 1; i <= shell.body.edgeCount(); ++i)
+        ASSERT_EQ(shell.body.adjacentFaceCountForEdge(i), 2);
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, {shell}, cgf));
+    const ImportedStepItem solid{"Solid", BrepBody(BRepPrimAPI_MakeBox(100, 10, 2).Shape())};
+    ASSERT_EQ(solid.body.solidCount(), 1);
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {shell, solid}, cgf));
+    cgf.topLevelCurveCount = 3;
+    EXPECT_FALSE(needsCreoCgfUpgrade(model, {shell}, cgf));
+
+    // Retain coverage for fragmented shells with both dense and sparse
+    // boundaries. Neither their ratio nor their placement limits repair.
+    cgf.topLevelCurveCount = 100;
+    std::vector<ImportedStepItem> items(6, shell);
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    const ImportedStepItem patch{"Patch", BrepBody(BRepBuilderAPI_MakeFace(plane, 0, 10, 0, 10).Face())};
+    items.insert(items.end(), 7, patch);
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, items, cgf));
+    items.push_back(patch);
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, items, cgf));
+    items.insert(items.begin(), 20, shell);
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, items, cgf));
+    items.back().placement = RigidTransform::translation({45, 0, 0});
+    EXPECT_TRUE(needsCreoCgfUpgrade(model, items, cgf));
+}
+
+TEST(BusinessScenarios, CreoCgfMigratesRevisionThreeShellOnceWithoutConversion) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"housing.prt.1", cgfBoxPart({}, {100, 10, 2})},
+        {"top.asm.1", nativeCreoTable({{"HOUSING"}})}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    const auto* model = index.find("housing.prt");
+    ASSERT_NE(model, nullptr);
+    const auto parts = dir.filePath("cache/parts");
+    ASSERT_TRUE(QDir().mkpath(parts));
+    creo_detail::LocalPart cached;
+    cached.cacheBase = creo_detail::partCacheBase(parts, findLocalCadmpegExecutable(cfg.localCadmpegPath),
+                                                  *model, nullptr);
+    BRepPrimAPI_MakeBox box(100, 10, 2);
+    cached.items = {{"Housing", BrepBody(box.Shell())}};
+    cached.cgfRevision = 3;
+    ASSERT_TRUE(creo_detail::writePartCache(cached));
+    for (const bool warm : {false, true}) {
+        const auto opened = importCreoDirectly(*scan.value, "top.asm", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        ASSERT_TRUE(creo_detail::readPartCache(cached));
+        ASSERT_EQ(cached.cgfRevision, creo_detail::currentCgfRevision);
+        ASSERT_EQ(cached.items.size(), 1u);
+        EXPECT_TRUE(cached.items.front().body.isTriangulationOnlyMesh());
+        const auto cgf = creo_detail::inspectCreoCgfSummary(model->absolutePath);
+        EXPECT_FALSE(creo_detail::needsCreoCgfUpgrade(*model, cached.items, cgf));
+        EXPECT_NEAR((cached.items.front().body.boundingBox().size() - Vec3{100, 10, 2}).length(), 0, 1e-4);
+    }
+    EXPECT_TRUE(creoFixtureCalls(dir).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoCgfKeepsPartialBrepWhenOnlySmallLoopCanBeMeshed) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    // Only a 20 mm square closes. Disconnected segments extend the CGF
+    // envelope beyond 170 mm and make a 100 mm sheet look incomplete.
+    auto curves = cgfCurve(5, cgfScalars({0, 0, 0, .02, 0, 0}))
+        + cgfCurve(5, cgfScalars({.02, 0, 0, 0, .02, 0}))
+        + cgfCurve(5, cgfScalars({.02, .02, 0, -.02, 0, 0}))
+        + cgfCurve(5, cgfScalars({0, .02, 0, 0, -.02, 0}));
+    for (int i = 0; i < 16; ++i)
+        curves += cgfCurve(5, cgfScalars({.03 + .01 * i, 0, 0, .001, 0, 0}));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {{"sweep.prt.1", cgfPart(storedGzip(curves))}}));
+    const auto rebuilt = creo_detail::reconstructCreoCgfPart(project.filePath("sweep.prt.1").toStdString(), "sweep");
+    ASSERT_TRUE(rebuilt.ok()) << rebuilt.message;
+    ASSERT_EQ(rebuilt.value->size(), 1u);
+    EXPECT_LT(rebuilt.value->front().body.boundingBox().diagonal(), 30);
+
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    const ImportedStepItem skin{"Skin", BrepBody(BRepBuilderAPI_MakeFace(plane, 0, 100, 0, 20).Face())};
+    const ImportedStepItem carrier{"Carrier", BrepBody(BRepBuilderAPI_MakeFace(plane, 0, 265, 0, 5).Face())};
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("sweep.prt.1.step").toStdString(),
+                                      {skin, carrier}), ErrorCode::Ok);
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    for (const bool warm : {false, true}) {
+        const auto opened = importCreoDirectly(*scan.value, "sweep.prt", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        const auto& items = opened.value->hierarchy.flatItems;
+        ASSERT_EQ(items.size(), 1u);
+        EXPECT_FALSE(items.front().body.isTriangulationOnlyMesh());
+        EXPECT_NEAR(items.front().body.boundingBox().size().x, 100, 1e-4);
+        const auto& warnings = opened.value->warnings;
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "sweep.prt 已自动剔除 1 个越界未裁剪构造面。"), 1);
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "sweep.prt 未能补全曲面，已保留原始 B-Rep。"), 1);
+    }
+    EXPECT_EQ(creoFixtureCalls(dir), "convert sweep.prt.1\n");
+    const QDir cache(QString::fromStdString(cfg.cacheDirectory));
+    const auto metas = cache.entryList({"*.meta.json"}, QDir::Files);
+    ASSERT_EQ(metas.size(), 1);
+    QFile meta(cache.filePath(metas.front()));
+    ASSERT_TRUE(meta.open(QIODevice::ReadOnly));
+    EXPECT_EQ(json::parse(meta.readAll().toStdString()).at("cgfRev").get<int>(), 5);
+}
+
+TEST(BusinessScenarios, CreoCgfRevolvesConicalShellAndUpgradesV3PartWithoutConversion) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    // Four concentric rings in two end planes, no longitudinal seam. Splitting
+    // each into six arcs exercises the >=20 curve partial-geometry threshold.
+    QByteArray curves;
+    constexpr double span = std::numbers::pi / 3;
+    for (const double z : {0., .05}) {
+        for (const double r : {.120 - .4 * z, .116 - .4 * z}) {
+            for (int i = 0; i < 6; ++i)
+                curves += cgfCurve(1, cgfScalars({0, 0, z, r, 0, 0, 0, r, 0, i * span, (i + 1) * span}), 8);
+        }
+    }
+    const auto bytes = cgfPart(storedGzip(curves));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"shell.prt.2", bytes}, {"robot.asm.1", nativeCreoTable({{"SHELL"}})}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const auto block = ModelingOps::makeBlock({}, 10, 10, 2);
+    ASSERT_TRUE(block.ok());
+    ASSERT_EQ(CadExchange::exportStep(dir.filePath("shell.prt.2.step").toStdString(),
+                                      {{"Stub", *block.value}}), ErrorCode::Ok);
+    const std::string warning = "shell.prt 原始 B-Rep 面片残缺，已由 Creo 内嵌三维边网补全完整曲面。";
+    auto checkShell = [](const BrepBody& body) {
+        ASSERT_TRUE(body.isTriangulationOnlyMesh());
+        EXPECT_NEAR((body.boundingBox().size() - Vec3{240, 240, 50}).length(), 0, 1e-4);
+        const auto mesh = Tessellator::tessellate(body);
+        // Disconnected end annuli have the right bounds but no sloping walls.
+        EXPECT_TRUE(Tessellator::nearestMeshPoint(mesh, {110, 0, 25}, .6).has_value());
+        EXPECT_TRUE(Tessellator::nearestMeshPoint(mesh, {106, 0, 25}, .6).has_value());
+        EXPECT_TRUE(Tessellator::pickBody(1, "shell", body, mesh, {{0, 0, 60}, {0, 0, -1}},
+                                          .01, true, false, false).empty());
+    };
+    cfg.useLocalCache = false;
+    const auto fresh = importCreoDirectly(*scan.value, "shell.prt", cfg);
+    ASSERT_TRUE(fresh.ok()) << fresh.message;
+    const auto& items = fresh.value->hierarchy.flatItems;
+    ASSERT_EQ(items.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(checkShell(items.front().body));
+    EXPECT_EQ(std::count(fresh.value->warnings.begin(), fresh.value->warnings.end(), warning), 1);
+    EXPECT_EQ(creoFixtureCalls(dir), "convert shell.prt.2\n");
+
+    // Seed the old key independently so a cache-version change cannot silently
+    // turn the upgrade into another conversion.
+    cfg.useLocalCache = true;
+    auto sha = [](const QByteArray& data) {
+        return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex().toStdString();
+    };
+    const QDir parts(dir.filePath("cache/parts"));
+    ASSERT_TRUE(QDir().mkpath(parts.path()));
+    const json fields = {"ruigou-creo-part-v3", findLocalCadmpegExecutable(cfg.localCadmpegPath),
+                         "shell.prt", 2, bytes.size(), sha(bytes)};
+    creo_detail::LocalPart legacy;
+    legacy.cacheBase = parts.filePath(QString::fromStdString(sha(QByteArray::fromStdString(fields.dump()))));
+    legacy.cgfRevision = 2;
+    legacy.items = {{"Stub", *block.value}};
+    legacy.warnings = {"已跳过 shell.prt，未解出实体或曲面。", "keep"};
+    ASSERT_TRUE(creo_detail::writePartCache(legacy));
+    for (const bool warm : {false, true}) {
+        SCOPED_TRACE(warm);
+        const auto opened = importCreoDirectly(*scan.value, "robot.asm", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        const auto& prototypes = opened.value->hierarchy.uniqueParts;
+        ASSERT_EQ(prototypes.size(), 1u);
+        ASSERT_EQ(prototypes.front()->activeBodies().size(), 1u);
+        ASSERT_NO_FATAL_FAILURE(checkShell(prototypes.front()->activeBodies().front().brep));
+        const auto& warnings = opened.value->warnings;
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), warning), 1);
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), "keep"), 1);
+        EXPECT_EQ(std::count(warnings.begin(), warnings.end(), legacy.warnings.front()), 0);
+        EXPECT_EQ(creoFixtureCalls(dir), "convert shell.prt.2\n");
+    }
+    creo_detail::LocalPart saved;
+    saved.cacheBase = legacy.cacheBase;
+    ASSERT_TRUE(creo_detail::readPartCache(saved));
+    EXPECT_EQ(saved.cgfRevision, creo_detail::currentCgfRevision);
+    ASSERT_EQ(saved.items.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(checkShell(saved.items.front().body));
+    EXPECT_EQ(saved.warnings, (std::vector<std::string>{"keep", warning}));
+
+    // A current revision must not retry CGF on a retained partial prototype.
+    // Removing the field simulates pre-revision metadata on a manifest hit.
+    legacy.cgfRevision = creo_detail::currentCgfRevision;
+    legacy.warnings.clear();
+    ASSERT_TRUE(creo_detail::writePartCache(legacy));
+    const auto retained = importCreoDirectly(*scan.value, "robot.asm", cfg);
+    ASSERT_TRUE(retained.ok()) << retained.message;
+    ASSERT_TRUE(retained.value->fromCache);
+    const auto& partsNow = retained.value->hierarchy.uniqueParts;
+    ASSERT_EQ(partsNow.size(), 1u);
+    ASSERT_EQ(partsNow.front()->activeBodies().size(), 1u);
+    EXPECT_TRUE(partsNow.front()->activeBodies().front().brep.isValidSolid());
+
+    QFile meta(legacy.cacheBase + ".meta.json");
+    ASSERT_TRUE(meta.open(QIODevice::ReadOnly));
+    auto old = json::parse(meta.readAll().toStdString());
+    meta.close();
+    ASSERT_EQ(old.erase("cgfRev"), 1u);
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(parts, {{QFileInfo(meta).fileName().toStdString(),
+                                                    QByteArray::fromStdString(old.dump())}}));
+    ASSERT_TRUE(creo_detail::readPartCache(saved));
+    EXPECT_EQ(saved.cgfRevision, 0);
+    const auto migrated = importCreoDirectly(*scan.value, "robot.asm", cfg);
+    ASSERT_TRUE(migrated.ok()) << migrated.message;
+    EXPECT_TRUE(migrated.value->fromCache);
+    ASSERT_TRUE(creo_detail::readPartCache(saved));
+    EXPECT_EQ(saved.cgfRevision, creo_detail::currentCgfRevision);
+    ASSERT_EQ(saved.items.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(checkShell(saved.items.front().body));
+    EXPECT_EQ(creoFixtureCalls(dir), "convert shell.prt.2\n");
+}
+
+TEST(BusinessScenarios, CreoCgfMigrationCachesLargeSheetTrianglesAlongsideExactFaces) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {
+        {"top.asm.1", nativeCreoTable({{"GRILLE"}, {"GRILLE"}})}, {"grille.prt.1", "#UGC:2 PART\n"}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    const creo_detail::CreoModelIndex index(*scan.value);
+    const auto* model = index.find("grille.prt");
+    ASSERT_NE(model, nullptr);
+    const auto parts = dir.filePath("cache/parts");
+    ASSERT_TRUE(QDir().mkpath(parts));
+    creo_detail::LocalPart part;
+    part.cacheBase = creo_detail::partCacheBase(parts, findLocalCadmpegExecutable(cfg.localCadmpegPath),
+                                                *model, nullptr);
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    BRep_Builder builder;
+    TopoDS_Compound sheet;
+    builder.MakeCompound(sheet);
+    for (int x = 0; x < 16; ++x)
+        for (int y = 0; y < 16; ++y)
+            builder.Add(sheet, BRepBuilderAPI_MakeFace(plane, x, x + .8, y, y + .8).Face());
+    part.items = {{"Grille", BrepBody(sheet)}};
+    ASSERT_TRUE(creo_detail::writePartCache(part));
+    for (const bool warm : {false, true}) {
+        const auto opened = importCreoDirectly(*scan.value, "top.asm", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        EXPECT_TRUE(opened.value->warnings.empty());
+        const auto& prototypes = opened.value->hierarchy.uniqueParts;
+        ASSERT_EQ(prototypes.size(), 1u);
+        ASSERT_EQ(prototypes.front()->activeBodies().size(), 1u);
+        EXPECT_EQ(prototypes.front()->activeBodies().front().mesh.triangleCount(), 512u);
+        ASSERT_TRUE(creo_detail::readPartCache(part));
+        EXPECT_EQ(part.cgfRevision, creo_detail::currentCgfRevision);
+        ASSERT_EQ(part.items.size(), 1u);
+        const auto& body = part.items.front().body;
+        ASSERT_EQ(body.faceCount(), 256);
+        EXPECT_FALSE(body.isTriangulationOnlyMesh());
+        TopLoc_Location loc;
+        EXPECT_FALSE(BRep_Tool::Triangulation(body.faceAt(1), loc).IsNull());
+    }
+    EXPECT_TRUE(creoFixtureCalls(dir).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoDenseDisplayMeshStaysTriangulatedAcrossDirectCacheHits) {
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto cfg = localCreoFixtureConfig(dir);
+    const QDir project(dir.filePath("project"));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(project, {{"surface.prt.1", "#UGC:2 PART\n#DispDataTable\n"}}));
+    // 2,048 triangles lie above the direct import threshold but below the
+    // ordinary STL importer's sewing threshold. Keep all triangles on one face.
+    json mesh = {{"kind", "strips"}, {"strips", json::array()}};
+    for (int y = 0; y < 32; ++y) {
+        auto strip = json::array();
+        for (int x = 0; x <= 32; ++x) {
+            strip.push_back({x, y + 1, x % 2});
+            strip.push_back({x, y, x % 2});
+        }
+        mesh["strips"].push_back(std::move(strip));
+    }
+    json dump;
+    dump["model"]["tessellations"][0]["mesh"] = std::move(mesh);
+    dump["model"]["appearances"][0]["color"] = {0.8, 0.6, 0.2};
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {
+        {"surface.prt.1.step", "ISO-10303-21;\nDATA;\n#1=PLANE('carrier',#2);\nENDSEC;\nEND-ISO-10303-21;"},
+        {"surface.prt.1.cadir.json", QByteArray::fromStdString(dump.dump())}
+    }));
+    const auto scan = scanCreoPath(project.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    for (const bool warm : {false, true}) {
+        const auto opened = importCreoDirectly(*scan.value, "surface.prt", cfg);
+        ASSERT_TRUE(opened.ok()) << opened.message;
+        EXPECT_EQ(opened.value->fromCache, warm);
+        EXPECT_FALSE(opened.value->warnings.empty());
+        const auto& items = opened.value->hierarchy.flatItems;
+        ASSERT_EQ(items.size(), 1u);
+        EXPECT_TRUE(items.front().hasColor);
+        expectRgb(items.front().color, {0.8f, 0.6f, 0.2f}, 1e-5);
+        const auto& body = items.front().body;
+        ASSERT_TRUE(body.isTriangulationOnlyMesh());
+        EXPECT_EQ(body.faceCount(), 1);
+        EXPECT_EQ(Tessellator::tessellate(body).triangleCount(), 2048u);
+    }
+    EXPECT_EQ(creoFixtureCalls(dir), "convert surface.prt.1\ndump surface.prt.1\n");
+    const QDir cache(QString::fromStdString(cfg.cacheDirectory));
+    EXPECT_EQ(cache.entryList({"*.brep"}, QDir::Files).size(), 1);
+    EXPECT_TRUE(cache.entryList({"*.step"}, QDir::Files).isEmpty());
+    const auto exported = translateCreoToCachedStep(*scan.value, "surface.prt", cfg);
+    ASSERT_TRUE(exported.ok()) << exported.message;
+    EXPECT_TRUE(exported.value->fromCache);
+    QFile step(QString::fromStdString(exported.value->stepFilePath));
+    ASSERT_TRUE(step.open(QIODevice::ReadOnly));
+    EXPECT_EQ(step.readAll().count("ADVANCED_FACE"), 2048);
+    step.close();
+    EXPECT_EQ(creoFixtureCalls(dir), "convert surface.prt.1\ndump surface.prt.1\n");
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 1);
+    EXPECT_EQ(clearCreoStepCache(cfg.cacheDirectory), 1);
+    EXPECT_TRUE(cache.entryList({"*.brep", "*.meta.json", "*.warnings.json"}, QDir::Files).isEmpty());
+}
+
+TEST(BusinessScenarios, CreoStepCacheCountsProjectsOnceAndPreservesUnrelatedFiles) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto path = dir.path().toStdString();
+    const QDir cache(dir.path());
+    const std::string a(64, 'a'), b(64, 'b');
+    const QByteArray step = "ISO-10303-21;\nEND-ISO-10303-21;";
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(cache, {
+        {a + ".step", step}, {b + ".step", step}, {b + ".step.warnings.json", "[]"},
+        {"personal.step", step}, {"parts/fixture.brep", "source"}
+    }));
+    EXPECT_EQ(inspectCreoStepCache(path), std::make_pair(2, std::uint64_t(step.size()) * 2));
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(cache, {
+        {a + ".manifest.json", "{}"}, {a + ".warnings.json", "[]"},
+        {"parts/" + b + ".brep", "binary"}, {"parts/" + b + ".meta.json", "{}"}
+    }));
+    EXPECT_EQ(inspectCreoStepCache(path), std::make_pair(2, std::uint64_t(step.size()) * 2 + 10));
+    EXPECT_EQ(clearCreoStepCache(path), 2);
+    EXPECT_EQ(inspectCreoStepCache(path), std::make_pair(0, std::uint64_t{0}));
+    EXPECT_EQ(cache.entryList(QDir::Files), QStringList{"personal.step"});
+    EXPECT_EQ(QDir(cache.filePath("parts")).entryList(QDir::Files), QStringList{"fixture.brep"});
+}
+
+TEST(BusinessScenarios, LocalCreoCancellationStopsRunningDecoderWithoutCaching) {
+    using namespace std::chrono_literals;
+    ScopedCreoSettings restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_NO_FATAL_FAILURE(writeCreoFiles(QDir(dir.path()), {{"waiting.pvz.1", "package"}}));
+    ASSERT_TRUE(qputenv("RGCAD_TEST_CADMPEG_ROOT", dir.path().toUtf8().toBase64()));
+    CreoBridgeConfig cfg;
+    cfg.endpointUrl.clear();
+    cfg.timeoutSec = 10;
+    cfg.localCadmpegPath = QCoreApplication::applicationFilePath().toStdString();
+    cfg.cacheDirectory = dir.filePath("cache").toStdString();
+    const auto scan = scanCreoPath(dir.path().toStdString());
+    ASSERT_TRUE(scan.ok()) << scan.message;
+    std::atomic<bool> cancel{false};
+    auto result = std::async(std::launch::async, [&] {
+        return translateCreoToCachedStep(*scan.value, "waiting.pvz", cfg, &cancel);
+    });
+    // Wait for the child process itself to announce the conversion, so the
+    // cancellation cannot merely short-circuit discovery or cache lookup.
+    const auto log = dir.filePath("calls.txt");
+    while (!QFileInfo::exists(log) && result.wait_for(10ms) != std::future_status::ready) {}
+    cancel.store(true);
+    ASSERT_TRUE(QFileInfo::exists(log));
+    ASSERT_EQ(result.wait_for(2s), std::future_status::ready);
+    const auto response = result.get();
+    EXPECT_FALSE(response.ok());
+    EXPECT_NE(response.message.find("取消"), std::string::npos);
+    EXPECT_EQ(inspectCreoStepCache(cfg.cacheDirectory).first, 0);
+}
+
 TEST(BusinessScenarios, ConcaveObjEarClippingAndIgesCafMetadataRoundTrip) {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -1591,6 +3997,119 @@ void dragPointer(QWidget& widget, Qt::MouseButton button, Qt::KeyboardModifiers 
     sendPointer(widget, QEvent::MouseButtonPress, from, button, button, mods);
     if (from != to) sendPointer(widget, QEvent::MouseMove, to, Qt::NoButton, button, mods);
     sendPointer(widget, QEvent::MouseButtonRelease, to, button, Qt::NoButton, mods);
+}
+
+TEST(BusinessScenarios, AssemblyViewportPicksRevealNestedOccurrenceAndPreserveSubshape) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewAssemblyTab("Navigation");
+    window.switchWorkbench(AppWorkbench::Assemblies);
+    auto& doc = window.assyDoc();
+    const auto part = boxPart("Bracket", {-12,-8,-2}, {24,16,4});
+    const auto other = doc.addComponent(part, "Bracket");
+    ASSERT_NE(doc.findComponent(other), nullptr);
+    doc.findComponent(other)->visible = false;
+    // Enough siblings on each side to exercise centering rather than just selection.
+    for (int i = 0; i < 40; ++i) doc.createSubAssemblyNode("Before");
+    const auto parent = doc.createSubAssemblyNode("Frame");
+    const auto group = doc.createSubAssemblyNode("Mount", parent);
+    const auto target = doc.addComponentUnder(group, part, "Bracket", {});
+    for (int i = 0; i < 40; ++i) doc.createSubAssemblyNode("After");
+    window.refreshAllNavigatorsAndViewport(true);
+    QApplication::processEvents();
+
+    auto* tree = window.findChild<QTreeWidget*>("UgAssemblyNavigator");
+    auto* tabs = window.findChild<ResourceTabWidget*>();
+    auto* viewport = window.viewport3D();
+    ASSERT_NE(tree, nullptr);
+    ASSERT_NE(tabs, nullptr);
+    ASSERT_EQ(viewport->selectionFilter(), SelectionFilterKind::NoFilter);
+    viewport->setStandardView({0,0,-1}, {0,1,0});
+    viewport->fitViewToScene();
+    const auto resetTree = [&] {
+        tree->setCurrentItem(tree->topLevelItem(0)->child(0));
+        tree->collapseAll();
+        tabs->setCurrentIndex(0);
+        ASSERT_NE(tabs->currentWidget(), tree->parentWidget());
+    };
+    const auto expectLocated = [&] {
+        QApplication::processEvents();
+        ASSERT_EQ(tabs->currentWidget(), tree->parentWidget());
+        auto* item = tree->currentItem();
+        ASSERT_NE(item, nullptr);
+        EXPECT_EQ(item->data(0, Qt::UserRole).toULongLong(), target);
+        ASSERT_EQ(tree->selectedItems().size(), 1);
+        EXPECT_TRUE(item->isSelected());
+        ASSERT_NE(item->parent(), nullptr);
+        EXPECT_EQ(item->parent()->data(0, Qt::UserRole).toULongLong(), group);
+        for (auto* p = item->parent(); p; p = p->parent()) EXPECT_TRUE(p->isExpanded());
+        const auto row = tree->visualItemRect(item);
+        EXPECT_TRUE(row.intersects(tree->viewport()->rect()));
+        EXPECT_LE(std::abs(row.center().y() - tree->viewport()->rect().center().y()), row.height());
+    };
+
+    resetTree();
+    const auto center = viewport->rect().center();
+    dragPointer(*viewport, Qt::LeftButton, Qt::NoModifier, center, center);
+    ASSERT_NO_FATAL_FAILURE(expectLocated());
+    ASSERT_EQ(viewport->currentSelection().size(), 1u);
+    const auto face = viewport->currentSelection().front();
+    EXPECT_EQ(face.componentInstanceTag, target);
+    EXPECT_EQ(face.kind, SubshapeKind::Face);
+    EXPECT_GT(face.transientIndex, 0);
+    EXPECT_TRUE(face.hasExactPickPoint);
+
+    // Repeating the same window emits the batch signal without individual picks.
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        resetTree();
+        dragPointer(*viewport, Qt::LeftButton, Qt::NoModifier,
+                    {8, 8}, {viewport->width() - 8, viewport->height() - 8});
+        ASSERT_NO_FATAL_FAILURE(expectLocated());
+        EXPECT_GT(viewport->currentSelection().size(), 1u);
+    }
+
+    window.executeCommand("UG_ANALYZE_MEASURE");
+    ASSERT_TRUE(window.blockUiPanel()->isCommandActive());
+    resetTree();
+    viewport->entityPicked(face, false);
+    ASSERT_NO_FATAL_FAILURE(expectLocated());
+    window.blockUiPanel()->cancelRequested();
+
+    window.executeCommand("UG_ASSY_MOVE_COMPONENT");
+    auto* combo = window.blockUiPanel()->findChild<QComboBox*>("compIdx");
+    ASSERT_NE(combo, nullptr);
+    combo->setCurrentIndex(0);
+    ASSERT_EQ(combo->currentData().toULongLong(), other);
+    auto sibling = face;
+    sibling.componentInstanceTag = other;
+    viewport->boxSelectionCompleted({sibling, face, TopoRef{}}, false);
+    EXPECT_EQ(combo->currentData().toULongLong(), target);
+    window.blockUiPanel()->cancelRequested();
+}
+
+TEST(BusinessScenarios, ModelingPickLocatesFeatureWithoutSwitchingResourceTabs) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Component");
+    const auto feature = addBox(window.partDoc(), "Base", {-12,-8,-2}, {24,16,4});
+    window.refreshAllNavigatorsAndViewport(true);
+    auto* tree = window.findChild<QTreeWidget*>("UgPartNavigator");
+    auto* tabs = window.findChild<ResourceTabWidget*>();
+    ASSERT_NE(tree, nullptr);
+    ASSERT_NE(tabs, nullptr);
+    tree->collapseAll();
+    tabs->setCurrentIndex(2);
+    TopoRef ref;
+    ref.bodyFeatureTag = feature;
+    ref.kind = SubshapeKind::Face;
+    window.viewport3D()->entityPicked(ref, false);
+    EXPECT_EQ(tabs->currentIndex(), 2);
+    auto* item = tree->currentItem();
+    ASSERT_NE(item, nullptr);
+    ASSERT_NE(item->parent(), nullptr);
+    EXPECT_TRUE(item->parent()->isExpanded());
+    EXPECT_TRUE(item->isSelected());
+    EXPECT_EQ(item->data(0, Qt::UserRole).toULongLong(), feature);
 }
 
 struct TestTrackpad {
@@ -2001,6 +4520,12 @@ TEST(BusinessScenarios, InContextOrbitAndSectionCapsFollowPeerPlacement) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const auto fixtureRoot = qgetenv("RGCAD_TEST_CADMPEG_ROOT");
+    const auto command = argc > 1 ? std::string_view(argv[1]) : std::string_view{};
+    if (!fixtureRoot.isEmpty() && (command == "--version" || command == "dump" || command == "convert")) {
+        QCoreApplication app(argc, argv);
+        return cadmpegFixtureProcess(app.arguments(), QDir(QString::fromUtf8(QByteArray::fromBase64(fixtureRoot))));
+    }
     // Suppressed file dialogs write fixed names under QDir::temp(). Give
     // this process a private directory before Qt initializes any widgets.
     QTemporaryDir scratch;
