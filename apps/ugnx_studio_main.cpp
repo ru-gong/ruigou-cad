@@ -78,9 +78,7 @@ private:
         const auto url = request->url();
         if (!url.isEmpty() && !url.isLocalFile()) return false;
         const auto path = url.isLocalFile() ? url.toLocalFile() : request->file();
-        static const QStringList formats{"step", "stp", "iges", "igs", "stl", "obj", "brep"};
-        if (!brand::isNativeProjectPath(path.toStdString()) &&
-            !formats.contains(QFileInfo(path).suffix(), Qt::CaseInsensitive)) return false;
+        if (!MainWindow::canOpenDocumentPath(path)) return false;
         pending_.append(path);
         if (window_ && !timer_.isActive()) timer_.start(0);
         event->accept();

@@ -5,6 +5,7 @@
 #include "ugnx/feature/part_document.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
+#include "ugnx/kernel/creo_bridge.h"
 #include "ugnx/sketch/sketch_solver.h"
 
 #include <BRepBndLib.hxx>
@@ -13,6 +14,7 @@
 #include <Message.hxx>
 #include <Message_PrinterOStream.hxx>
 #include <TopoDS_Compound.hxx>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QScopeGuard>
@@ -40,13 +42,20 @@ using Items = std::vector<ImportedStepItem>;
 
 constexpr auto usage = R"(Usage:
   rgcad-cli --help | -h
-  rgcad-cli --inspect <input> [--part <nameOrIdx>] [--assembly <nameOrIdx>] [--strict] [--require-solid]
-  rgcad-cli --bom <input> [output.csv] [--overwrite]
-  rgcad-cli --compare <revA> <revB> [--max-dist <mm>] [--tol <mm>]
-  rgcad-cli --convert <input> <output> [--overwrite]
+  rgcad-cli --inspect <input> [--creo-bridge <url>] [--part <nameOrIdx>] [--assembly <nameOrIdx>] [--strict] [--require-solid]
+  rgcad-cli --bom <input> [output.csv] [--creo-bridge <url>] [--overwrite]
+  rgcad-cli --compare <revA> <revB> [--creo-bridge <url>] [--max-dist <mm>] [--tol <mm>]
+  rgcad-cli --convert <input> <output> [--creo-bridge <url>] [--overwrite]
   rgcad-cli --demo [outDir]
 
 Inputs: .rgcad, STEP, IGES, BREP, STL, OBJ. Conversion also supports DXF and PDF output.
+Inspect, BOM, compare and convert open Creo folders, .asm, .prt and Creo View .pvz
+directly using the shared local cache. Numeric revisions select the latest version.
+RUIGOU_CADMPEG_EXE overrides the local executable. RUIGOU_CREO_MODE accepts
+local (default), local_only or remote. To send .asm/.prt models to Windows,
+use --creo-bridge <url> for one command or set remote mode and
+RUIGOU_CREO_BRIDGE_URL. The bridge applies to both Creo inputs in a comparison.
+RUIGOU_CREO_BRIDGE_TOKEN supplies the optional token. Creo View .pvz is local only.
 Inspect selects by exact name or zero-based index. With both selectors, inspect only
 occurrences of the part in the named assembly. Dimensions are in millimetres.
 Strict inspection exits 2 when any body fails the solid or import checks.
@@ -60,7 +69,7 @@ outDir (default: current directory).
 struct Options {
     QString command;
     QStringList paths;
-    QString part, assembly;
+    QString part, assembly, creoBridge;
     bool strict = false, overwrite = false;
     double maxDistanceMm = 50.0, toleranceMm = 0.10;
 };
@@ -68,14 +77,25 @@ struct Options {
 Options parseOptions(int argc, char* argv[]) {
     Options options;
     if (argc < 2) throw std::invalid_argument("Missing command");
-    const auto command = QString::fromLocal8Bit(argv[1]);
+    int first = 1;
+    std::set<QString> seen;
+    if (std::string_view(argv[first]) == "--creo-bridge") {
+        if (argc < 4 || !argv[2][0] || argv[2][0] == '-')
+            throw std::invalid_argument("Expected --creo-bridge <url> followed by a command");
+        options.creoBridge = QString::fromLocal8Bit(argv[2]);
+        seen.insert("--creo-bridge");
+        first += 2;
+    }
+    const auto command = QString::fromLocal8Bit(argv[first]);
     options.command = command;
     const bool inspect = command == "--inspect", compare = command == "--compare";
     const bool convert = command == "--convert", bom = command == "--bom", demo = command == "--demo";
-    if (!inspect && !compare && !convert && !bom && !demo)
+    const bool batch = inspect || compare || convert || bom;
+    if (!batch && !demo)
         throw std::invalid_argument("Unknown command: " + command.toStdString());
-    std::set<QString> seen;
-    for (int i = 2; i < argc; ++i) {
+    if (!options.creoBridge.isEmpty() && !batch)
+        throw std::invalid_argument("--creo-bridge requires --inspect, --bom, --compare or --convert");
+    for (int i = first + 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg.isEmpty()) throw std::invalid_argument("Empty argument");
         if (!arg.startsWith('-')) {
@@ -88,7 +108,8 @@ Options parseOptions(int argc, char* argv[]) {
                 throw std::invalid_argument("Missing value for " + arg.toStdString());
             return QString::fromLocal8Bit(argv[i]);
         };
-        if (inspect && arg == "--part") options.part = value();
+        if (batch && arg == "--creo-bridge") options.creoBridge = value();
+        else if (inspect && arg == "--part") options.part = value();
         else if (inspect && arg == "--assembly") options.assembly = value();
         else if (inspect && (arg == "--strict" || arg == "--require-solid")) options.strict = true;
         else if ((convert || bom) && arg == "--overwrite") options.overwrite = true;
@@ -131,6 +152,7 @@ struct Occurrence {
 };
 
 struct BatchModel {
+    std::string displayName;
     WorkspaceBundle workspace;
     std::vector<Occurrence> occurrences;
     StepImportReport importReport;
@@ -147,15 +169,14 @@ T checked(Result<T> result) {
 }
 
 Items readExchange(const std::string& path) {
-    const auto ext = suffix(path);
-    if (ext == "iges" || ext == "igs") return checked(CadExchange::importIges(path));
+    const auto ext = effectiveCadExtensionLower(path);
+    if (ext == "iges") return checked(CadExchange::importIges(path));
     if (ext == "stl") return checked(CadExchange::importStl(path));
     if (ext == "obj") return checked(CadExchange::importObj(path));
     if (ext == "brep") {
-        return {{QFileInfo(QString::fromStdString(path)).completeBaseName().toStdString(),
-                 checked(CadExchange::importBrep(path))}};
+        return {{parseCreoFilename(path).displayStem, checked(CadExchange::importBrep(path))}};
     }
-    throw std::runtime_error("Unsupported input format: " + ext.toStdString());
+    throw std::runtime_error("Unsupported input format: " + ext);
 }
 
 template<typename Container, typename Name>
@@ -244,19 +265,69 @@ void collectWorkspace(BatchModel& model, const Options& options) {
 
 BatchModel loadModel(const QString& input, const Options& options) {
     BatchModel model;
-    const auto path = input.toStdString();
-    const auto ext = suffix(path);
+    auto path = input.toStdString();
+    std::optional<StepHierarchyImportResult> hierarchy;
+    QString temporaryStep;
+    std::vector<std::string> creoWarnings;
+    auto cleanup = qScopeGuard([&] {
+        if (!temporaryStep.isEmpty()) QFile::remove(temporaryStep);
+    });
+    if (QFileInfo(input).isDir() || isCreoNativeModelPath(path)) {
+        const auto scan = checked(scanCreoPath(path));
+        if (!scan.rankedRootLogicalNames.empty()) {
+            auto cfg = loadCreoBridgeConfigFromSettings();
+            if (!options.creoBridge.isEmpty()) {
+                cfg.mode = CreoTranslateMode::RemoteBridgeOnly;
+                cfg.endpointUrl = options.creoBridge.toStdString();
+            }
+            const auto& root = scan.rankedRootLogicalNames.front();
+            if (cfg.mode == CreoTranslateMode::RemoteBridgeOnly) {
+                auto out = checked(translateCreoToCachedStep(scan, root, cfg));
+                path = std::move(out.stepFilePath);
+                if (!cfg.useLocalCache) temporaryStep = QString::fromStdString(path);
+                model.displayName = std::move(out.modelDisplayName);
+                creoWarnings = std::move(out.warnings);
+            } else {
+                auto out = checked(importCreoDirectly(scan, root, cfg));
+                model.displayName = std::move(out.modelDisplayName);
+                model.importReport.detectedLengthUnit = "mm";
+                creoWarnings = std::move(out.warnings);
+                hierarchy = std::move(out.hierarchy);
+            }
+        } else if (!scan.neutralStepCandidates.empty()) {
+            path = scan.neutralStepCandidates.front();
+        } else {
+            throw std::runtime_error("No Creo models or STEP files in this folder");
+        }
+        if (options.command == "--convert")
+            checkDestination(hierarchy ? input : QString::fromStdString(path), options.paths.at(1), options.overwrite);
+    }
+    const bool fromCreo = !model.displayName.empty();
+    if (!fromCreo) {
+        const auto parsed = parseCreoFilename(path);
+        model.displayName = parsed.displayStem.empty() ? QFileInfo(input).completeBaseName().toStdString() : parsed.displayStem;
+    }
     Items flat;
-    if (brand::isNativeProjectPath(path)) {
+    if (!hierarchy && effectiveCadExtensionLower(path) == "step")
+        hierarchy = checked(CadExchange::importStepToAssembly(path, &model.importReport));
+    if (hierarchy) {
+        if (!creoWarnings.empty()) {
+            auto& report = model.importReport;
+            report.warnings.insert(report.warnings.begin(), creoWarnings.begin(), creoWarnings.end());
+            if (report.status == StepImportStatus::Complete) report.status = StepImportStatus::PartialWithWarnings;
+        }
+        if (hierarchy->assembly) {
+            if (fromCreo) hierarchy->assembly->setName(model.displayName);
+            model.workspace.parts = std::move(hierarchy->uniqueParts);
+            model.workspace.tabs.push_back({"assembly_0", hierarchy->assembly->name(), WorkspaceTabKind::Assembly, -1, 0, -1});
+            model.workspace.assemblies.push_back(std::move(hierarchy->assembly));
+        } else {
+            flat = std::move(hierarchy->flatItems);
+            if (fromCreo && flat.size() == 1) flat.front().name = model.displayName;
+        }
+    } else if (brand::isNativeProjectPath(path)) {
         std::string error;
         if (!WorkspaceArchive::loadBundleFromFile(path, model.workspace, &error)) throw std::runtime_error(error);
-    } else if (ext == "step" || ext == "stp") {
-        auto imported = checked(CadExchange::importStepToAssembly(path, &model.importReport));
-        if (imported.assembly) {
-            model.workspace.parts = std::move(imported.uniqueParts);
-            model.workspace.tabs.push_back({"assembly_0", imported.assembly->name(), WorkspaceTabKind::Assembly, -1, 0, -1});
-            model.workspace.assemblies.push_back(std::move(imported.assembly));
-        } else flat = std::move(imported.flatItems);
     } else {
         flat = readExchange(path);
         model.importReport.detectedLengthUnit = "unspecified";
@@ -324,7 +395,8 @@ std::shared_ptr<PartDocument> makeImportedPart(const Items& items, const std::st
     return part;
 }
 
-void writeModel(const BatchModel& model, const std::string& path, const std::string& partName) {
+void writeModel(const BatchModel& model, const std::string& path) {
+    const auto& partName = model.displayName;
     const auto ext = suffix(path);
     const bool step = ext == "step" || ext == "stp";
     const bool hierarchy = step && !model.workspace.assemblies.empty();
@@ -588,7 +660,7 @@ int runBatch(const Options& options) {
                     volume += AnalysisOps::computeMassProperties(item.body, *part.material).volumeMm3;
                 }
             }
-            writeModel(model, output.toStdString(), QFileInfo(input).completeBaseName().toStdString());
+            writeModel(model, output.toStdString());
             report["bodyCount"] = count;
             report["volumeMm3"] = volume;
         }
@@ -679,6 +751,9 @@ int main(int argc, char* argv[]) {
         // Native text features and drawing exports both need Qt's font engine.
         if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM", "offscreen");
         QGuiApplication app(argc, argv);
+        // Keep the CLI application identity consistent with the desktop application.
+        app.setOrganizationName("RuGong");
+        app.setApplicationName("RuGongCAD");
         app.setApplicationDisplayName(QString::fromUtf8(ugnx::brand::kProductEn));
         app.setApplicationVersion(ugnx::brand::version());
         if (options.command == "--demo")
