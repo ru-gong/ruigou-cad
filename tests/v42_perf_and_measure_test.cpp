@@ -1,7 +1,10 @@
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/measure_controller.h"
 #include "ugnx/kernel/cad_exchange.h"
+#include "ugnx/kernel/curve_surface_ops.h"
+#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <gp_Elips.hxx>
 #include <BRep_Builder.hxx>
 #include <TopoDS_Compound.hxx>
 #include <STEPCAFControl_Writer.hxx>
@@ -13,6 +16,7 @@
 #include <Quantity_Color.hxx>
 #include <QToolButton>
 #include <QApplication>
+#include <QPainter>
 #include <QSurfaceFormat>
 #include <QFileInfo>
 #include <QSettings>
@@ -30,6 +34,18 @@ namespace ugnx::ui {
 // Reuse the viewport's UX inspection hook to check the rectangles actually painted.
 class UX_WP2 {
 public:
+    static void paintHudOffscreen(Viewport3D* v) {
+        // Qt's offscreen plugin cannot run the OpenGL compositor on macOS.
+        // Paint the same HUD layer to exercise the real label layout and hit tests.
+        const auto dpr = v->devicePixelRatioF();
+        QImage image(v->size() * dpr, QImage::Format_RGBA8888_Premultiplied);
+        image.setDevicePixelRatio(dpr);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+        v->drawOverlayHudAndSketch(painter);
+    }
+
     static QList<QRectF> pinRects(Viewport3D* v) {
         QList<QRectF> rects;
         for (const auto& hit:v->pinLabelHits_) rects<<hit.rect;
@@ -353,6 +369,156 @@ TEST_F(V42, VectorConstructor_All7MethodsReverseAndAutoAdvance) {
 }
 
 
+TEST_F(V42, InferredVector_ReplacesGeometryAndWaitsForDistinctSecondPoint) {
+    const auto cylinder=ModelingOps::makeCylinder(CoordinateSystem::worldYZ(),10,16);
+    ASSERT_TRUE(cylinder.ok());
+    const auto tag=add(*cylinder.value);
+    const auto* body=window.partDoc().findBody(tag);
+    ASSERT_NE(body,nullptr);
+    const int plane=faceOfKind(*body,AnalyticSurfaceKind::Plane);
+    const int side=faceOfKind(*body,AnalyticSurfaceKind::Cylinder);
+    int rim=0,line=0;
+    for (int i=1;i<=body->brep.edgeCount();++i) {
+        const auto kind=body->brep.inspectEdge(i).kind;
+        if (kind==AnalyticCurveKind::Circle) rim=i;
+        if (kind==AnalyticCurveKind::Line) line=i;
+    }
+    ASSERT_TRUE(plane && side && rim && line);
+    ASSERT_GE(body->brep.vertexCount(),2);
+    const auto circle=body->brep.inspectEdge(rim), straight=body->brep.inspectEdge(line);
+    auto vertex=[&](int index) {
+        auto ref=body->brep.makeVertexRef(index,tag);
+        ref.sceneBodyTag=body->bodyTag;
+        return ref;
+    };
+    const auto p1=vertex(1),p2=vertex(2);
+    open();
+    controller->switchMode(M::Angle);
+    auto* editor=panel->vectorConstructor("ang.v1");
+    editor->setExpanded(true);
+    editor->setMethod(VectorMethod::Inferred);
+    auto* ref=collector("ang.v1.ref");
+    ASSERT_NE(ref,nullptr);
+    panel->activateCollector(ref->slotKey());
+    auto sendPick=[&](const TopoRef& r) {
+        ASSERT_EQ(panel->activeCollector(),ref);
+        emit window.viewport3D()->entityPicked(r,false);
+        EXPECT_EQ(editor->method(),VectorMethod::Inferred);
+    };
+    auto expectSingle=[&](const TopoRef& r,Vec3 direction) {
+        sendPick(r);
+        ASSERT_TRUE(editor->result().valid);
+        EXPECT_EQ(ref->selectedRefs().size(),1u);
+        EXPECT_NEAR(editor->result().dir.dot(direction.normalized()),1.,1e-8);
+    };
+    expectSingle(faceRef(*body,plane),body->brep.inspectFaceFast(plane).outwardNormal);
+    expectSingle(faceRef(*body,side),body->brep.inspectFaceFast(side).localFrame.zAxis);
+    expectSingle(edgeRef(*body,rim),circle.axisDir);
+    EXPECT_NEAR((editor->result().base-circle.centerPt).length(),0.,1e-8);
+    expectSingle(edgeRef(*body,line),straight.endPt-straight.startPt);
+    sendPick(p1);
+    QTest::qWait(180); // A previous successful inference must not close this pending editor.
+    EXPECT_TRUE(editor->isExpanded());
+    EXPECT_FALSE(editor->result().valid);
+    EXPECT_FALSE(panel->currentStepCue().ready);
+    EXPECT_TRUE(panel->currentStepCue().instruction.contains("第 2 个点"));
+    sendPick(p1);
+    EXPECT_TRUE(ref->pendingSecondPoint());
+    auto* banner=panel->findChild<QLabel*>("NxStatusBanner");
+    ASSERT_NE(banner,nullptr);
+    EXPECT_TRUE(banner->text().contains("两点重合"));
+    sendPick(p2);
+    ASSERT_EQ(ref->selectedRefs().size(),2u);
+    ASSERT_TRUE(editor->result().valid);
+    EXPECT_NEAR((editor->result().base-p1.centroid).length(),0.,1e-8);
+    EXPECT_NEAR(editor->result().dir.dot((p2.centroid-p1.centroid).normalized()),1.,1e-8);
+    sendPick(point({3,4,5}));
+    EXPECT_TRUE(ref->pendingSecondPoint());
+    expectSingle(edgeRef(*body,rim),circle.axisDir);
+    sendPick(point({3,4,5}));
+    sendPick(point({6,8,5}));
+    ASSERT_TRUE(editor->result().valid);
+    EXPECT_NEAR(editor->result().dir.y,.8,1e-8);
+    QTest::qWait(180);
+    EXPECT_FALSE(editor->isExpanded());
+    EXPECT_TRUE(panel->vectorConstructor("ang.v2")->isExpanded());
+}
+
+TEST(AdaptiveVector, EllipseSnapsAndTangentInAssemblyCoordinates) {
+    const gp_Elips ellipse(gp_Ax2(gp_Pnt(1,2,3),gp_Dir(0,0,1)),6,3);
+    const BrepBody arc(BRepBuilderAPI_MakeEdge(ellipse,0.,pi*.5).Shape());
+    const auto edge=arc.inspectEdge(1);
+    ASSERT_EQ(edge.kind,AnalyticCurveKind::Ellipse);
+    auto xf=RigidTransform::axisAngle({}, {0,1,0},pi/2);
+    xf.trans={19,-3,5};
+    ResolvedEntityInput input;
+    input.body=&arc;
+    input.worldXf=xf;
+    input.ref=arc.makeEdgeRef(1);
+    input.ref.hasExactPickPoint=true;
+    input.ref.exactPickPoint=xf.applyPoint(edge.startPt);
+    UgVectorSpec spec;
+    spec.primaryRef=input;
+    auto dir=AnalysisOps::resolveVector(spec);
+    ASSERT_TRUE(dir.valid);
+    EXPECT_NE(dir.summaryZh.find("椭圆平面法向"),std::string::npos);
+    EXPECT_NEAR(dir.unitDir.x,1.,1e-8);
+    EXPECT_NEAR((dir.anchorWorld-xf.applyPoint(edge.centerPt)).length(),0.,1e-8);
+    // Both picks deliberately retain the same obsolete exact point.
+    spec.primaryRef->ref.pointSnap="center";
+    EXPECT_FALSE(AnalysisOps::resolveVector(spec).valid);
+    spec.secondaryRef=input;
+    spec.secondaryRef->ref.pointSnap="mid";
+    dir=AnalysisOps::resolveVector(spec);
+    ASSERT_TRUE(dir.valid);
+    EXPECT_NEAR((dir.anchorWorld-xf.applyPoint(edge.centerPt)).length(),0.,1e-8);
+    EXPECT_NEAR(dir.unitDir.dot(xf.applyVector(edge.midPt-edge.centerPt).normalized()),1.,1e-8);
+    spec.secondaryRef->ref.pointSnap="center";
+    EXPECT_FALSE(AnalysisOps::resolveVector(spec).valid);
+    spec.secondaryRef->ref.pointSnap="exact";
+    spec.secondaryRef->ref.exactPickPoint=dir.anchorWorld+Vec3{0.,0.,5e-7};
+    EXPECT_FALSE(AnalysisOps::resolveVector(spec).valid);
+    spec.secondaryRef->ref.exactPickPoint=dir.anchorWorld+Vec3{0.,0.,2e-6};
+    EXPECT_TRUE(AnalysisOps::resolveVector(spec).valid);
+    const auto spline=CurveSurfaceOps::makeStudioSplineThroughPoints({{0,0,0},{3,6,0},{9,7,1},{12,4,2}});
+    ASSERT_TRUE(spline.ok());
+    input.body=&*spline.value;
+    input.ref=input.body->makeEdgeRef(1);
+    const auto curve=input.body->inspectEdge(1);
+    input.ref.hasExactPickPoint=true;
+    input.ref.exactPickPoint=xf.applyPoint(curve.startPt);
+    spec.primaryRef=input;
+    spec.secondaryRef.reset();
+    dir=AnalysisOps::resolveVector(spec);
+    ASSERT_TRUE(dir.valid);
+    EXPECT_NEAR(dir.unitDir.dot(xf.applyVector(input.body->curveTangentAtPoint(1,curve.startPt))),1.,1e-8);
+    EXPECT_LT(std::abs(dir.unitDir.dot(xf.applyVector(curve.midTangent))),.99);
+}
+
+TEST(AdaptiveVector, TorusUsesAxisAndSphereUsesPickedNormal) {
+    const auto torus=ModelingOps::makeTorus(CoordinateSystem::worldZX(),15,2);
+    const auto sphere=ModelingOps::makeSphere({1,2,3},10);
+    ASSERT_TRUE(torus.ok() && sphere.ok());
+    ResolvedEntityInput input;
+    input.body=&*torus.value;
+    input.ref=input.body->makeFaceRef(1);
+    UgVectorSpec spec;
+    spec.primaryRef=input;
+    auto dir=AnalysisOps::resolveVector(spec);
+    ASSERT_TRUE(dir.valid);
+    EXPECT_NEAR(dir.unitDir.y,1.,1e-8);
+    EXPECT_NEAR(dir.anchorWorld.length(),0.,1e-8);
+    input.body=&*sphere.value;
+    input.ref=input.body->makeFaceRef(1);
+    input.ref.hasExactPickPoint=true;
+    input.ref.exactPickPoint={1,2,3+input.body->inspectFaceFast(1).radius};
+    spec.primaryRef=input;
+    dir=AnalysisOps::resolveVector(spec);
+    ASSERT_TRUE(dir.valid);
+    EXPECT_NEAR(dir.unitDir.z,1.,1e-8);
+    EXPECT_NEAR((dir.anchorWorld-input.ref.exactPickPoint).length(),0.,1e-8);
+}
+
 TEST_F(V42, CylindricalFaces_SameSolidWallAndPerpendicularAxes) {
     const auto cylinder=ModelingOps::makeCylinder({},10,20);
     ASSERT_TRUE(cylinder.ok());
@@ -575,6 +741,8 @@ TEST_F(V42, PinnedCallouts_NonOverlappingPersistAndStaleOnRegen) {
     emit panel->cancelRequested();
     ASSERT_EQ(view->pinnedMeasurements().size(),3u);
     view->repaint();
+    if (!view->isValid() && QGuiApplication::platformName() == "offscreen")
+        UX_WP2::paintHudOffscreen(view);
     ASSERT_TRUE(QTest::qWaitFor([&]{return UX_WP2::pinRects(view).size()==3;},1500));
     const auto rects=UX_WP2::pinRects(view);
     for (int i=0;i<3;++i) for (int j=i+1;j<3;++j) EXPECT_FALSE(rects[i].intersects(rects[j]));

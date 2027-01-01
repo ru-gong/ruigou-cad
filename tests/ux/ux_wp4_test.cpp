@@ -65,6 +65,49 @@ TEST(UX_WP4_Ribbon, GatewayTemplateLabelsFitBothLines) {
     }
 }
 
+TEST(UX_WP4_Ribbon, UnifiedApplicationTabAndCanonicalTabOrder) {
+    using W = AppWorkbench;
+    const struct { W wb; QStringList zh, en; } cases[] = {
+        {W::Modeling,
+         {"主页", "同步建模", "高级特征", "曲线与曲面", "装配", "工具与分析", "三维标注 PMI", "视图", "应用模块"},
+         {"Home", "Synchronous", "Advanced Features", "Curves & Surfaces", "Assemblies", "Tools & Analysis",
+          "3D PMI", "View", "Application"}},
+        {W::Assemblies,
+         {"装配", "工具与分析", "三维标注 PMI", "视图", "应用模块"},
+         {"Assemblies", "Tools & Analysis", "3D PMI", "View", "Application"}},
+        {W::SheetMetal,
+         {"钣金", "主页", "同步建模", "装配", "工具与分析", "视图", "应用模块"},
+         {"Sheet Metal", "Home", "Synchronous", "Assemblies", "Tools & Analysis", "View", "Application"}},
+        {W::ShapeStudio,
+         {"曲线与曲面", "主页", "同步建模", "装配", "工具与分析", "视图", "应用模块"},
+         {"Curves & Surfaces", "Home", "Synchronous", "Assemblies", "Tools & Analysis", "View", "Application"}},
+        {W::PmiAnalysis,
+         {"三维标注 PMI", "工具与分析", "主页", "装配", "视图", "应用模块"},
+         {"3D PMI", "Tools & Analysis", "Home", "Assemblies", "View", "Application"}},
+        {W::Drafting, {"制图", "视图", "应用模块"}, {"Drafting", "View", "Application"}},
+        {W::SketchTask,
+         {"草图", "草图工具", "工具与分析", "视图"},
+         {"Sketch", "Sketch Tools", "Tools & Analysis", "View"}},
+        {W::Gateway, {"文件", "样板工程", "应用模块"}, {"File", "Showcases", "Application"}}
+    };
+    RibbonBar ribbon;
+    for (const auto& c : cases) {
+        for (auto language : {UiLanguage::ZhCN, UiLanguage::EnUS}) {
+            const auto& expected = language == UiLanguage::ZhCN ? c.zh : c.en;
+            SCOPED_TRACE(expected.join(" | ").toStdString());
+            ribbon.rebuild(c.wb, language, ThemeMode::HorizonLight);
+            QStringList actual;
+            for (int i = 0; i < ribbon.count(); ++i) actual << ribbon.tabText(i);
+            EXPECT_EQ(actual, expected) << actual.join(" | ").toStdString();
+            if (c.wb == W::Gateway) {
+                EXPECT_TRUE(ribbon.currentIndex() == 0 || ribbon.currentIndex() == 1);
+            } else {
+                EXPECT_EQ(ribbon.currentIndex(), 0);
+            }
+        }
+    }
+}
+
 TEST(UX_WP4_Ribbon, FoldedAssemblyGroupKeepsArrowOnSecondLine) {
     RibbonBar ribbon;
     ribbon.resize(260, ds::size::ribbonH);
@@ -141,6 +184,9 @@ void checkRibbonTabs(UiLanguage language) {
                         for (const auto& line : button->text().split(QLatin1Char('\n')))
                             longest = std::max(longest, button->fontMetrics().horizontalAdvance(line));
                         EXPECT_EQ(button->width(), std::clamp(longest + 12, 52, 78));
+                        if (button->objectName().startsWith("UG_APP_")) {
+                            EXPECT_LE(longest + 12, button->width());
+                        }
                     } else if (button->property("ribbonSmall").toBool()) {
                         ++visibleCommands;
                         EXPECT_EQ(button->height(), ds::size::ribbonSmallH);
@@ -411,6 +457,22 @@ TEST(UX_WP4_Shortcuts, WorkbenchCommandsExcludeFixedShortcutsAndTheirAliases) {
     for (const QString key : {"ctrl+n", "ctrl+o", "ctrl+s", "ctrl+z", "ctrl+y", "ctrl+k", "ctrl+tab",
                               "f", "ctrl+f", "f8", "home", "end", "w", "?", "f1"})
         EXPECT_TRUE(fixedKeys.contains(key)) << key.toStdString();
+
+    const struct { QString id, key; } applications[] = {
+        {"UG_APP_MODELING", "Ctrl+Alt+M"}, {"UG_APP_SBSM", "Ctrl+Alt+N"}, {"UG_APP_DRAFTING", "Ctrl+Shift+D"}
+    };
+    const auto& registry = CommandRegistry::allCommands();
+    for (const auto& app : applications) {
+        SCOPED_TRACE(app.id.toStdString());
+        const auto* command = CommandRegistry::findById(app.id);
+        ASSERT_NE(command, nullptr);
+        EXPECT_EQ(command->shortcut, app.key);
+        EXPECT_FALSE(fixedKeys.contains(app.key.toLower()));
+        const QKeySequence sequence(app.key);
+        EXPECT_EQ(std::count_if(registry.begin(), registry.end(), [&](const auto& cmd) {
+            return QKeySequence(cmd.shortcut) == sequence;
+        }), 1);
+    }
 
     for (auto wb : workbenches) {
         SCOPED_TRACE(::testing::Message() << "workbench " << int(wb));

@@ -1,3 +1,4 @@
+#include "ugnx/core/brand_identity.h"
 #include "ugnx/ui/command_finder.h"
 #include "ugnx/ui/horizon_theme.h"
 #include "ugnx/ui/main_window.h"
@@ -116,9 +117,8 @@ TEST_F(UX_WP5, MenuCornersKeepAllFourteenActionsReachableAndChromeCompact) {
     auto* tabs = window->findChild<QTabWidget*>("UgRibbonTabs");
     ASSERT_NE(qobject_cast<RibbonBar*>(tabs), nullptr);
     EXPECT_EQ(tabs->height(), ds::size::ribbonH);
-    auto* segments = tabs->cornerWidget(Qt::TopRightCorner);
-    ASSERT_NE(segments, nullptr);
-    EXPECT_EQ(segments->findChildren<QToolButton*>().size(), 8);
+    EXPECT_EQ(tabs->cornerWidget(Qt::TopRightCorner), nullptr);
+    EXPECT_EQ(tabs->cornerWidget(Qt::TopLeftCorner), nullptr);
     const auto* viewport = window->viewport3D();
     ASSERT_TRUE(viewport->isVisible());
     EXPECT_LE(viewport->mapTo(window.get(), QPoint(0, 0)).y(), 205);
@@ -134,6 +134,89 @@ TEST_F(UX_WP5, MenuCornersKeepAllFourteenActionsReachableAndChromeCompact) {
     ASSERT_NE(cheatSheet, nullptr);
     EXPECT_TRUE(window->executeCommandHandled("UG_HELP_SHORTCUTS"));
     EXPECT_FALSE(cheatSheet->isVisible());
+}
+
+TEST_F(UX_WP5, ApplicationButtonsSwitchModuleAndSyncMenuAndWindowTitle) {
+    auto* ribbon = window->findChild<RibbonBar*>("UgRibbonTabs");
+    ASSERT_NE(ribbon, nullptr);
+    QMenu* modules = nullptr;
+    for (auto* action : window->classicMenuBar()->actions()) {
+        if (action->text() == QStringLiteral("应用模块(&M)")) modules = action->menu();
+    }
+    ASSERT_NE(modules, nullptr);
+    using W = AppWorkbench;
+    const struct { QString id; W wb; QString name; } apps[] = {
+        {"UG_APP_SBSM", W::SheetMetal, "钣金"},
+        {"UG_APP_ASSEMBLIES", W::Assemblies, "装配"},
+        {"UG_APP_DRAFTING", W::Drafting, "制图"},
+        {"UG_APP_MODELING", W::Modeling, "建模"},
+        {"UG_APP_STUDIO", W::ShapeStudio, "外观造型"},
+        {"UG_APP_PMI", W::PmiAnalysis, "三维标注"},
+        {"UG_APP_GATEWAY", W::Gateway, "基本环境"}
+    };
+    const QString prefix = QStringLiteral("睿构三维 CAD %1 — ").arg(brand::version());
+    for (const auto& target : apps) {
+        SCOPED_TRACE(target.id.toStdString());
+        ribbon->setCurrentIndex(ribbon->count() - 1);
+        QApplication::processEvents();
+        ASSERT_EQ(ribbon->tabText(ribbon->currentIndex()), QStringLiteral("应用模块"));
+        auto* button = ribbon->buttonForCommand(target.id);
+        ASSERT_NE(button, nullptr);
+        ASSERT_TRUE(button->isVisible());
+        EXPECT_TRUE(button->property("ribbonLarge").toBool());
+        button->click();
+        QApplication::processEvents();
+        ASSERT_EQ(window->currentWorkbench(), target.wb);
+        if (target.wb == W::Gateway) {
+            EXPECT_EQ(window->windowTitle(), prefix + QStringLiteral("本地三维设计制造一体化平台"));
+        } else {
+            EXPECT_EQ(ribbon->currentIndex(), 0);
+            const auto& title = target.wb == W::Assemblies ? window->assyDoc().name() :
+                                target.wb == W::Drafting ? window->activeSheet().sheetName : window->partDoc().partName();
+            EXPECT_EQ(window->windowTitle(),
+                      prefix + QStringLiteral("%1 - [%2]").arg(target.name, QString::fromStdString(title)));
+        }
+        // Switching rebuilds the ribbon, so inspect the newly created buttons.
+        for (const auto& app : apps) {
+            SCOPED_TRACE(app.id.toStdString());
+            const auto* rebuilt = ribbon->buttonForCommand(app.id);
+            ASSERT_NE(rebuilt, nullptr);
+            EXPECT_EQ(rebuilt->isChecked(), app.wb == target.wb);
+            auto* action = window->findChild<QAction*>(app.id, Qt::FindDirectChildrenOnly);
+            ASSERT_NE(action, nullptr);
+            EXPECT_TRUE(modules->actions().contains(action));
+            EXPECT_EQ(action->isChecked(), app.wb == target.wb);
+        }
+    }
+    auto* docTabs = window->findChild<QTabBar*>("UgDocTabs");
+    ASSERT_NE(docTabs, nullptr);
+    for (int i = 0; i < docTabs->count(); ++i)
+        EXPECT_FALSE(docTabs->tabText(i).startsWith(QStringLiteral("● ")));
+
+    auto* finder = window->findChild<CommandFinderPopup*>();
+    ASSERT_NE(finder, nullptr);
+    emit finder->commandChosen("UG_APP_SBSM");
+    ASSERT_EQ(window->currentWorkbench(), W::SheetMetal);
+    EXPECT_EQ(ribbon->currentIndex(), 0);
+
+    QAction* sketch = nullptr;
+    for (auto* action : modules->actions())
+        if (action->text() == QStringLiteral("草图任务")) sketch = action;
+    ASSERT_NE(sketch, nullptr);
+    sketch->trigger();
+    ASSERT_EQ(window->currentWorkbench(), W::SheetMetal);
+    EXPECT_FALSE(sketch->isChecked());
+    ASSERT_EQ(window->blockUiPanel()->activeCommandId(), QStringLiteral("UG_SKETCH_CREATE"));
+    emit window->blockUiPanel()->okRequested();
+    ASSERT_EQ(window->currentWorkbench(), W::SketchTask);
+    EXPECT_TRUE(sketch->isChecked());
+    EXPECT_TRUE(window->windowTitle().startsWith(prefix + QStringLiteral("草图 - [")));
+    EXPECT_EQ(ribbon->buttonForCommand("UG_APP_MODELING"), nullptr);
+    EXPECT_FALSE(window->executeCommandHandled("UG_APP_MODELING"));
+    EXPECT_EQ(window->currentWorkbench(), W::SketchTask);
+    ASSERT_TRUE(window->executeCommandHandled("UG_SKETCH_FINISH"));
+    EXPECT_EQ(window->currentWorkbench(), W::SheetMetal);
+    EXPECT_FALSE(sketch->isChecked());
 }
 
 TEST_F(UX_WP5, FinderShortcutAndQuestionMarkRespectTextFocus) {
@@ -209,6 +292,14 @@ TEST_F(UX_WP5, AssemblyNamesRetainUsableWidthAndFullTooltips) {
     EXPECT_EQ(tree->columnWidth(1), 72);
     tree->setColumnWidth(1, 180);
     EXPECT_EQ(tree->columnWidth(1), 112);
+
+    const auto assemblyTitle = window->windowTitle();
+    emit tree->itemDoubleClicked(housing.front(), 0);
+    ASSERT_TRUE(window->isInContextWorkPart());
+    EXPECT_TRUE(window->windowTitle().endsWith(QStringLiteral("建模 (原位工作部件) - [%1]")
+                                             .arg(QString::fromStdString(window->partDoc().partName()))));
+    ASSERT_TRUE(window->executeCommandHandled("UG_ASSY_RETURN_PARENT"));
+    EXPECT_EQ(window->windowTitle(), assemblyTitle);
 }
 
 TEST_F(UX_WP5, BendStepsUseSevenNumericCellsAndIdleEscapeClosesThePanel) {
@@ -334,6 +425,7 @@ TEST_F(UX_WP5, ElevenDocumentTabsShowReadableTitlesAndScrollToTheSelectedTab) {
         tabs->setCurrentIndex(active);
         QApplication::processEvents();
         ASSERT_EQ(window->activeDocumentTabIndex(), active);
+        EXPECT_TRUE(window->windowTitle().endsWith(QStringLiteral(" - [%1]").arg(titles[active])));
         const auto rect = tabs->tabRect(active);
         EXPECT_TRUE(tabs->rect().contains(rect));
         bool hasScrollButton = false;

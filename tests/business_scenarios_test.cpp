@@ -36,6 +36,7 @@
 #include <gp_Cylinder.hxx>
 #include <gp_Pln.hxx>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCryptographicHash>
 #include <QDialog>
 #include <QDir>
@@ -818,6 +819,398 @@ TEST(BusinessScenarios, ParametricTransactions_ForwardExpressionsNoBooleanHijack
     EXPECT_NEAR(AnalysisOps::computeMassProperties(bodies.findBody(a)->brep).volumeMm3, 4000, 1e-5);
     EXPECT_NEAR(AnalysisOps::computeMassProperties(bodies.findBody(c)->brep).volumeMm3, 210, 1e-5);
     EXPECT_NEAR(bodies.findBody(c)->brep.boundingBox().minPt.x, 40, 1e-5);
+}
+
+TEST(BusinessScenarios, AdaptiveDirection_DatumCsysAndRevolveUseTheSameAnchoredAxis) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Axis references");
+    auto& part = window.partDoc();
+    const auto cylinder = addFeature(part, FeatureKind::Cylinder, "Pilot", {
+        {"csys", {{"origin", {-10,0,0}}}}, {"diameter", 4}, {"height", 15}});
+    const auto block = addBox(part, "Reference", {-20,0,0}, {5,10,12});
+    FeatureRecord profile;
+    profile.kind = FeatureKind::Sketch;
+    profile.ownedSketch = std::make_shared<Sketch>(CoordinateSystem::worldZX());
+    profile.ownedSketch->addRectangle2Point({3,4}, {8,7});
+    const auto sketch = commit(part, std::move(profile));
+    window.refreshAllNavigatorsAndViewport(true);
+    auto* view = window.viewport3D();
+    auto* panel = window.blockUiPanel();
+    const auto* pilot = part.findBody(cylinder);
+    const auto* box = part.findBody(block);
+    ASSERT_TRUE(pilot && box);
+    TopoRef circle;
+    for (int i = 1; i <= pilot->brep.edgeCount(); ++i) {
+        const auto info = pilot->brep.inspectEdge(i);
+        if (info.kind == AnalyticCurveKind::Circle && std::abs(info.centerPt.z) < 1e-7) {
+            circle = pilot->brep.makeEdgeRef(i, cylinder);
+            circle.sceneBodyTag = pilot->bodyTag;
+        }
+    }
+    ASSERT_EQ(circle.curveKind, AnalyticCurveKind::Circle);
+    auto vertex = [&](Vec3 point) {
+        TopoRef r;
+        for (int i = 1; i <= box->brep.vertexCount(); ++i) {
+            if ((box->brep.vertexPoint(i) - point).lengthSq() > 1e-12) continue;
+            r = box->brep.makeVertexRef(i, block);
+            r.sceneBodyTag = box->bodyTag;
+        }
+        return r;
+    };
+    const auto start = vertex({-20,0,0}), endZ = vertex({-20,0,12}), endY = vertex({-20,10,0});
+    ASSERT_TRUE(start.isDirectionPoint() && endZ.isDirectionPoint() && endY.isDirectionPoint());
+    const Vec3 y{0,1,0}, z{0,0,1};
+    auto pick = [&](const TopoRef& r) { emit view->entityPicked(r, false); };
+    window.executeCommand("UG_DATUM_CSYS");
+    panel->setEnumIndex("csysTarget", 1);
+    panel->setEnumIndex("csysMethod", 1);
+    panel->activateCollector("csysZRef");
+    emit panel->okRequested();
+    ASSERT_TRUE(panel->isCommandActive());
+    pick(circle);
+    ASSERT_TRUE(view->previewCsys());
+    EXPECT_NEAR((view->previewCsys()->origin - Vec3{-10,0,0}).length(), 0, 1e-7);
+    EXPECT_NEAR((view->previewCsys()->zAxis - z).length(), 0, 1e-7);
+    pick(start);
+    EXPECT_FALSE(panel->currentStepCue().ready);
+    emit panel->okRequested();
+    ASSERT_TRUE(panel->isCommandActive());
+    ASSERT_EQ(panel->activeCollector()->slotKey(), "csysZRef");
+    pick(endY);
+    ASSERT_EQ(panel->collectorRefs("csysZRef").size(), 2u);
+    panel->activateCollector("csysXHintRef");
+    pick(start);
+    pick(endY);
+    EXPECT_FALSE(panel->currentStepCue().ready);
+    emit panel->okRequested();
+    ASSERT_TRUE(panel->isCommandActive());
+    pick(circle);
+    ASSERT_TRUE(view->previewCsys());
+    EXPECT_NEAR((view->previewCsys()->zAxis - y).length(), 0, 1e-7);
+    EXPECT_NEAR((view->previewCsys()->xAxis - z).length(), 0, 1e-7);
+    pick(start);
+    EXPECT_FALSE(panel->currentStepCue().ready);
+    pick(endZ);
+    ASSERT_TRUE(panel->currentStepCue().ready);
+    ASSERT_EQ(panel->collectorRefs("csysXHintRef").size(), 2u);
+    emit panel->okRequested();
+    ASSERT_FALSE(panel->isCommandActive());
+    const auto frame = part.activeDatums().back().csys;
+    EXPECT_NEAR((frame.origin - start.centroid).length(), 0, 1e-7);
+    EXPECT_NEAR((frame.xAxis - z).length(), 0, 1e-7);
+    EXPECT_NEAR((frame.zAxis - y).length(), 0, 1e-7);
+
+    for (bool usePair : {false, true}) {
+        SCOPED_TRACE(usePair);
+        view->clearSelection();
+        window.executeCommand("UG_MODELING_REVOLVED_FEATURE");
+        panel->activateCollector("axisRef");
+        ASSERT_NE(panel->activeCollector(), nullptr);
+        pick(circle);
+        ASSERT_EQ(panel->enumIndex("axisPreset"), 3);
+        if (usePair) {
+            pick(start);
+            EXPECT_FALSE(panel->currentStepCue().ready);
+            emit panel->applyRequested();
+            ASSERT_TRUE(panel->isCommandActive());
+            pick(start);
+            ASSERT_EQ(panel->collectorRefs("axisRef").size(), 1u);
+            pick(endZ);
+        }
+        ASSERT_TRUE(panel->currentStepCue().ready);
+        emit panel->okRequested();
+        ASSERT_FALSE(panel->isCommandActive()) << panel->findChild<QLabel*>("NxStatusBanner")->text().toStdString();
+        const auto& feature = part.features().back();
+        ASSERT_EQ(feature.kind, FeatureKind::Revolve);
+        ASSERT_EQ(feature.topoRefs.size(), usePair ? 2u : 1u);
+        const auto params = json::parse(feature.paramsJson);
+        EXPECT_EQ(params.at("sketchTag"), sketch);
+        const double x = usePair ? -20.0 : -10.0;
+        EXPECT_EQ(params.at("axisOrigin"), json::array({x,0,0}));
+        EXPECT_EQ(params.at("axisDirection"), json::array({0,0,1}));
+        ASSERT_FALSE(feature.producedBodyTags.empty());
+        const auto* result = part.findBody(feature.producedBodyTags.front());
+        ASSERT_NE(result, nullptr);
+        const double volume = 5 * std::numbers::pi * ((7-x)*(7-x) - (4-x)*(4-x));
+        EXPECT_NEAR(AnalysisOps::computeMassProperties(result->brep).volumeMm3, volume, 1e-5);
+    }
+    ASSERT_EQ(part.regenerateAll(), ErrorCode::Ok);
+    ASSERT_EQ(part.updateFeatureAtomic(block, R"({"corner":[-30,0,0],"dx":5,"dy":10,"dz":15})"), ErrorCode::Ok);
+    const auto* moved = part.findBody(part.features().back().producedBodyTags.front());
+    ASSERT_NE(moved, nullptr);
+    EXPECT_NEAR(moved->brep.boundingBox().minPt.x, -67, 1e-5);
+}
+
+TEST(BusinessScenarios, AdaptiveDirection_DatumAxisSinglePlaneIntersectionAndDistinctPoints) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Datum axes");
+    auto& part = window.partDoc();
+    const auto block = addBox(part, "Block", {1,2,3}, {10,20,30});
+    window.refreshAllNavigatorsAndViewport(true);
+    const auto* box = part.findBody(block);
+    ASSERT_NE(box, nullptr);
+    auto face = [&](Vec3 normal) {
+        const auto i = findFace(box->brep, [&](const auto& f) { return f.outwardNormal.dot(normal) > 0.99; });
+        auto ref = box->brep.makeFaceRef(i, block);
+        ref.sceneBodyTag = box->bodyTag;
+        return ref;
+    };
+    const auto top = face({0,0,1}), side = face({1,0,0});
+    auto a = box->brep.makeVertexRef(1, block), b = box->brep.makeVertexRef(2, block);
+    a.sceneBodyTag = b.sceneBodyTag = box->bodyTag;
+    auto* panel = window.blockUiPanel();
+    auto* view = window.viewport3D();
+    for (int mode : {0, 1, 2}) {
+        view->clearSelection();
+        window.executeCommand("UG_DATUM_AXIS");
+        emit view->entityPicked(mode == 2 ? a : top, false);
+        ASSERT_EQ(panel->activeCollector()->slotKey(), "ref2");
+        EXPECT_EQ(panel->currentStepCue().ready, mode != 2);
+        if (mode == 1) emit view->entityPicked(side, false);
+        if (mode == 2) {
+            emit view->entityPicked(a, false);
+            EXPECT_TRUE(panel->collectorRefs("ref2").empty());
+            EXPECT_FALSE(panel->currentStepCue().ready);
+            emit view->entityPicked(b, false);
+        }
+        emit panel->okRequested();
+        ASSERT_FALSE(panel->isCommandActive());
+        const auto& datum = part.activeDatums().back();
+        ASSERT_EQ(datum.kind, FeatureKind::DatumAxis);
+        const auto& axis = datum.csys;
+        if (mode == 0) {
+            EXPECT_NEAR((axis.origin - top.centroid).length(), 0, 1e-7);
+            EXPECT_NEAR(axis.zAxis.z, 1, 1e-7);
+        } else if (mode == 1) {
+            EXPECT_NEAR(axis.origin.x, 11, 1e-7);
+            EXPECT_NEAR(axis.origin.z, 33, 1e-7);
+            EXPECT_NEAR(axis.zAxis.y, 1, 1e-7);
+        } else {
+            EXPECT_NEAR((axis.origin - a.centroid).length(), 0, 1e-7);
+            EXPECT_NEAR((axis.zAxis - (b.centroid - a.centroid).normalized()).length(), 0, 1e-7);
+        }
+    }
+}
+
+TEST(BusinessScenarios, AdaptiveDirection_ToolbarCanReuseCircleAndPointPairSelections) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Toolbar vectors");
+    auto& part = window.partDoc();
+    const auto tag = addFeature(part, FeatureKind::Cylinder, "Side bore", {
+        {"csys", {{"xAxis",{0,1,0}}, {"yAxis",{0,0,1}}, {"zAxis",{1,0,0}}}}, {"diameter", 8}, {"height", 12}});
+    window.refreshAllNavigatorsAndViewport(true);
+    auto* view = window.viewport3D();
+    const auto* body = part.findBody(tag);
+    ASSERT_NE(body, nullptr);
+    TopoRef rim;
+    for (int i = 1; i <= body->brep.edgeCount(); ++i)
+        if (body->brep.inspectEdge(i).kind == AnalyticCurveKind::Circle) rim = body->brep.makeEdgeRef(i, tag);
+    ASSERT_EQ(rim.kind, SubshapeKind::Edge);
+    rim.sceneBodyTag = body->bodyTag;
+    QComboBox* vectors = nullptr;
+    for (auto* combo : window.findChildren<QComboBox*>())
+        if (combo->findText("所选面法向/边方向") == 6) vectors = combo;
+    ASSERT_NE(vectors, nullptr);
+    auto useToolbar = [&](Vec3 expected) {
+        view->clearSelection();
+        window.executeCommand("UG_DATUM_AXIS");
+        window.blockUiPanel()->setEnumIndex("axisPreset", 3);
+        emit window.blockUiPanel()->okRequested();
+        ASSERT_FALSE(window.blockUiPanel()->isCommandActive());
+        ASSERT_EQ(part.activeDatums().back().kind, FeatureKind::DatumAxis);
+        EXPECT_NEAR((part.activeDatums().back().csys.zAxis - expected).length(), 0, 1e-7);
+    };
+    view->setCurrentSelection({rim});
+    vectors->setCurrentIndex(6);
+    useToolbar({1,0,0});
+    TopoRef a, b;
+    a.kind = b.kind = SubshapeKind::Vertex;
+    a.hasExactPickPoint = b.hasExactPickPoint = true;
+    a.exactPickPoint = {1,1,2};
+    b.exactPickPoint = {1,4,6};
+    view->setCurrentSelection({a,b});
+    emit vectors->activated(6);
+    useToolbar({0,0.6,0.8});
+}
+
+TEST(BusinessScenarios, SketchPlacement_FaceOffsetsSurviveFinishNavigatorEditAndHostResize) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Mounting plate");
+    auto& part = window.partDoc();
+    const auto plate = addBox(part, "Plate", {-20,-12,0}, {40,24,6});
+    ASSERT_NE(plate, kNullTag);
+    window.refreshAllNavigatorsAndViewport(true);
+    const auto* body = part.primarySolidBody();
+    ASSERT_NE(body, nullptr);
+    const int top = findFace(body->brep, [](const auto& f) { return f.outwardNormal.z > 0.999; });
+    ASSERT_GT(top, 0);
+    auto face = body->brep.makeFaceRef(top, plate);
+    face.sceneBodyTag = body->bodyTag;
+    auto* view = window.viewport3D();
+    view->setCurrentSelection({face});
+    const auto count = part.features().size();
+    const auto undo = part.undoManager().undoHistoryNames();
+    ASSERT_TRUE(window.executeCommandHandled("UG_SKETCH_CREATE"));
+    auto* panel = window.blockUiPanel();
+    ASSERT_EQ(panel->collectorRefs("hostPlane").size(), 1u);
+    EXPECT_EQ(panel->collectorRefs("hostPlane").front().transientIndex, top);
+    for (auto* toggle : panel->findChildren<QCheckBox*>())
+        if (toggle->text() == "反向平面法向") toggle->setChecked(true);
+    ASSERT_TRUE(panel->boolValue("flipNormal"));
+    ASSERT_TRUE(view->sketchPlacementPreview());
+    const auto beforeRotation = *view->sketchPlacementPreview();
+    panel->setTextValue("inPlaneAngleDeg", "30");
+    panel->setTextValue("originOffsetU", "4");
+    panel->setTextValue("originOffsetV", "-2");
+    ASSERT_TRUE(view->sketchPlacementPreview());
+    const auto expected = *view->sketchPlacementPreview();
+    EXPECT_NEAR(expected.zAxis.z, -1, 1e-9);
+    EXPECT_NEAR(expected.xAxis.dot(beforeRotation.xAxis), std::cos(std::numbers::pi / 6), 1e-9);
+    EXPECT_NEAR(expected.xAxis.dot(beforeRotation.yAxis), 0.5, 1e-9);
+    EXPECT_NEAR((expected.origin - face.centroid - expected.xAxis * 4 + expected.yAxis * 2).length(), 0, 1e-7);
+    EXPECT_EQ(part.features().size(), count);
+    EXPECT_EQ(part.undoManager().undoHistoryNames(), undo);
+    panel->applyRequested();
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::SketchTask);
+    ASSERT_TRUE(view->isInSketchTask());
+    ASSERT_FALSE(panel->isCommandActive());
+    EXPECT_FALSE(view->sketchPlacementPreview());
+    ASSERT_EQ(part.features().size(), count + 1);
+    const auto tag = part.features().back().tag;
+    ASSERT_EQ(part.features().back().ownedSketch.get(), view->activeSketch());
+    EXPECT_EQ(part.undoManager().nextUndoName(), "创建草图");
+    view->activeSketch()->addCircle({0,0}, 2);
+    window.executeCommand("UG_SKETCH_FINISH");
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+
+    auto checkPlacement = [&](const PartDocument& doc, double height) {
+        const auto* feature = doc.findFeature(tag);
+        ASSERT_NE(feature, nullptr);
+        ASSERT_EQ(feature->kind, FeatureKind::Sketch);
+        ASSERT_NE(feature->ownedSketch, nullptr);
+        EXPECT_EQ(feature->parentTags, std::vector<SafeTag>{plate});
+        ASSERT_EQ(feature->topoRefs.size(), 1u);
+        EXPECT_EQ(feature->topoRefs.front().bodyFeatureTag, plate);
+        const auto& attachment = feature->ownedSketch->attachment();
+        EXPECT_TRUE(attachment.attachedToFace);
+        EXPECT_EQ(attachment.hostFaceRef.bodyFeatureTag, plate);
+        EXPECT_NEAR(attachment.frame.origin.x, expected.origin.x, 1e-7);
+        EXPECT_NEAR(attachment.frame.origin.y, expected.origin.y, 1e-7);
+        EXPECT_NEAR(attachment.frame.origin.z, height, 1e-7);
+        EXPECT_NEAR((attachment.frame.xAxis - expected.xAxis).length(), 0, 1e-7);
+        EXPECT_NEAR((attachment.frame.yAxis - expected.yAxis).length(), 0, 1e-7);
+        EXPECT_NEAR((attachment.frame.zAxis - expected.zAxis).length(), 0, 1e-7);
+    };
+    ASSERT_NO_FATAL_FAILURE(checkPlacement(part, 6));
+    auto* tree = window.findChild<QTreeWidget*>("UgPartNavigator");
+    ASSERT_NE(tree, nullptr);
+    const auto rows = tree->findItems(QString::fromStdString(part.findFeature(tag)->name),
+                                      Qt::MatchExactly | Qt::MatchRecursive);
+    ASSERT_EQ(rows.size(), 1);
+    tree->itemDoubleClicked(rows.front(), 0);
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::SketchTask);
+    ASSERT_FALSE(panel->isCommandActive());
+    ASSERT_EQ(view->activeSketch(), part.findFeature(tag)->ownedSketch.get());
+    ASSERT_EQ(view->activeSketch()->curves().size(), 1u);
+    EXPECT_DOUBLE_EQ(view->activeSketch()->curves().front().radius, 2);
+    window.executeCommand("UG_SKETCH_FINISH");
+    ASSERT_EQ(part.features().size(), count + 1);
+
+    PartDocument reopened;
+    std::string error;
+    ASSERT_TRUE(reopened.deserializeFromJsonString(part.serializeToJsonString(), &error)) << error;
+    ASSERT_NO_FATAL_FAILURE(checkPlacement(reopened, 6));
+    ASSERT_NE(reopened.findFeature(plate), nullptr);
+    auto params = json::parse(reopened.findFeature(plate)->paramsJson);
+    params["dz"] = 10;
+    ASSERT_EQ(reopened.updateFeatureAtomic(plate, params.dump(), &error), ErrorCode::Ok) << error;
+    ASSERT_NO_FATAL_FAILURE(checkPlacement(reopened, 10));
+}
+
+TEST(BusinessScenarios, SketchPlacement_AssemblyPreselectionOpensCorrectWorkPartAndCancelKeepsHistory) {
+    MainWindow window;
+    showForCommands(window);
+    const int tab = window.createNewAssemblyTab("Housing");
+    auto base = boxPart("Base", {}, {40,30,5});
+    auto lid = boxPart("Lid", {}, {40,30,2});
+    auto& assembly = window.assyDoc();
+    ASSERT_NE(assembly.addComponent(base, "Base"), kNullTag);
+    const auto occurrence = assembly.addComponent(lid, "Lid", RigidTransform::translation({0,0,12}));
+    ASSERT_NE(occurrence, kNullTag);
+    window.refreshAllNavigatorsAndViewport(true);
+    const auto* solid = lid->primarySolidBody();
+    ASSERT_NE(solid, nullptr);
+    const int top = findFace(solid->brep, [](const auto& f) { return f.outwardNormal.z > 0.999; });
+    ASSERT_GT(top, 0);
+    auto ref = solid->brep.makeFaceRef(top, solid->ownerFeatureTag);
+    ref.sceneBodyTag = solid->bodyTag;
+    ref.componentInstanceTag = occurrence;
+    window.viewport3D()->setCurrentSelection({ref});
+    const auto baseCount = base->features().size(), lidCount = lid->features().size();
+    const auto undo = lid->undoManager().undoHistoryNames();
+    ASSERT_TRUE(window.executeCommandHandled("UG_SKETCH_CREATE"));
+    ASSERT_EQ(window.currentWorkbench(), AppWorkbench::Modeling);
+    ASSERT_EQ(window.activeDocumentTabIndex(), tab);
+    ASSERT_TRUE(window.isInContextWorkPart());
+    ASSERT_EQ(&window.partDoc(), lid.get());
+    ASSERT_EQ(window.blockUiPanel()->collectorRefs("hostPlane").size(), 1u);
+    ASSERT_TRUE(window.viewport3D()->sketchPlacementPreview());
+    EXPECT_NEAR(window.viewport3D()->sketchPlacementPreview()->origin.z, 2, 1e-7);
+    EXPECT_FALSE(window.viewport3D()->isInSketchTask());
+    window.blockUiPanel()->cancelRequested();
+    EXPECT_FALSE(window.blockUiPanel()->isCommandActive());
+    EXPECT_FALSE(window.viewport3D()->sketchPlacementPreview());
+    EXPECT_EQ(base->features().size(), baseCount);
+    EXPECT_EQ(lid->features().size(), lidCount);
+    EXPECT_EQ(lid->undoManager().undoHistoryNames(), undo);
+}
+
+TEST(BusinessScenarios, SketchPlacement_SectionNormalFollowsSpatialArcWhenGuideChanges) {
+    MainWindow window;
+    showForCommands(window);
+    window.createNewPartTab("Bent tube");
+    auto& part = window.partDoc();
+    auto guide = [](double radius) {
+        return json{{"subType","arc"}, {"p1",{radius,1,0}}, {"pMid",{0,1,radius}}, {"p2",{-radius,1,0}}};
+    };
+    const auto path = addFeature(part, FeatureKind::Curve3D, "Bend", guide(6));
+    ASSERT_NE(path, kNullTag);
+    window.refreshAllNavigatorsAndViewport(true);
+    ASSERT_EQ(part.activeBodies().size(), 1u);
+    const auto& curve = part.activeBodies().front();
+    ASSERT_TRUE(curve.isCurve);
+    auto edge = curve.brep.makeEdgeRef(1, path);
+    edge.sceneBodyTag = curve.bodyTag;
+    window.executeCommand("UG_SKETCH_CREATE");
+    auto* panel = window.blockUiPanel();
+    panel->setEnumIndex("sketchType", 1);
+    ASSERT_NO_FATAL_FAILURE(selectObjects(window, "pathEdge", {edge}));
+    panel->setTextValue("pathPercent", "25");
+    const auto preview = window.viewport3D()->sketchPlacementPreview();
+    ASSERT_TRUE(preview);
+    const double s = std::sqrt(0.5);
+    EXPECT_NEAR((preview->origin - Vec3{6*s,1,6*s}).length(), 0, 1e-6);
+    EXPECT_NEAR((preview->zAxis - Vec3{-s,0,s}).length(), 0, 1e-6);
+    panel->okRequested();
+    ASSERT_TRUE(window.viewport3D()->isInSketchTask());
+    window.viewport3D()->activeSketch()->addCircle({0,0}, 1);
+    window.executeCommand("UG_SKETCH_FINISH");
+    const auto tag = part.features().back().tag;
+    EXPECT_EQ(part.features().back().parentTags, std::vector<SafeTag>{path});
+    ASSERT_EQ(part.features().back().topoRefs.size(), 1u);
+    EXPECT_EQ(part.features().back().topoRefs.front().kind, SubshapeKind::Edge);
+    std::string error;
+    ASSERT_EQ(part.updateFeatureAtomic(path, guide(8).dump(), &error), ErrorCode::Ok) << error;
+    const auto* section = part.findFeature(tag);
+    ASSERT_NE(section, nullptr);
+    ASSERT_NE(section->ownedSketch, nullptr);
+    EXPECT_FALSE(section->ownedSketch->attachment().attachedToFace);
+    EXPECT_NEAR((section->ownedSketch->plane().origin - Vec3{8*s,1,8*s}).length(), 0, 1e-6);
+    EXPECT_NEAR((section->ownedSketch->plane().zAxis - preview->zAxis).length(), 0, 1e-6);
 }
 
 TEST(BusinessScenarios, SketchSolver_ConflictingRadiusZeroWriteback) {

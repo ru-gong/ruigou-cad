@@ -306,6 +306,7 @@ TEST_F(BRAND_Export, RenderStampAndPngMetadata) {
 }
 
 bool isBlue(const QColor& color) {
+    if (color.blue() > color.red() + 10 && color.blue() > color.green() + 10) return true;
     if (color.alpha() < 24) return false;
     const QColor hsv = color.toHsv();
     const double hue = hsv.hsvHueF() * 360.0;

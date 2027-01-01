@@ -155,6 +155,7 @@ add_library(ugnx_engine STATIC
     src/kernel/creo_tessellation.cpp
     src/sketch/sketch_entities_and_solver.cpp
     src/feature/part_document.cpp
+    src/feature/sketch_placement.cpp
     src/assembly/assembly_and_reuse.cpp
     src/drafting/drafting_engine.cpp
 )
@@ -304,6 +305,7 @@ add_executable(ugnx_ux_tests
     tests/ux/ux_wp3_test.cpp
     tests/ux/ux_wp4_test.cpp
     tests/ux/ux_wp5_test.cpp
+    tests/ux/ux_sketch_placement_test.cpp
 )
 target_link_libraries(ugnx_ux_tests PRIVATE
     ugnx_ui

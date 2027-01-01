@@ -18,6 +18,7 @@
 #include <QWindow>
 #include <QtTest/qtestspontaneevent.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <set>
@@ -43,12 +44,13 @@ protected:
     Vec3 cameraForward() const { return viewport.camForward_; }
     bool badgeReady() const { return viewport.cursorBadgeReady_; }
     bool waitForBadge() {
-        // Cocoa may report the physical pointer leaving while the synthetic
-        // pointer dwells. Stop native leaves before Qt forwards them to the
-        // widget, and preserve underMouse() on direct widget delivery.
+        // Keep Cocoa's physical pointer from interrupting the synthetic dwell.
         struct DwellFilter final : QObject {
             bool eventFilter(QObject* target, QEvent* event) override {
-                if (event->type() != QEvent::Leave || !event->spontaneous()) return false;
+                const auto type = event->type();
+                if (!event->spontaneous() || (type != QEvent::Leave && type != QEvent::Enter &&
+                    type != QEvent::HoverMove && type != QEvent::HoverLeave &&
+                    type != QEvent::HoverEnter && type != QEvent::MouseMove)) return false;
                 if (auto* widget = qobject_cast<QWidget*>(target))
                     widget->setAttribute(Qt::WA_UnderMouse, true);
                 return true;
@@ -83,6 +85,15 @@ protected:
         image.fill(Qt::transparent);
         QPainter painter(&image);
         viewport.drawSketchCanvasOverlay(painter);
+    }
+    QImage renderPlacement() {
+        QImage image(viewport.size(), QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        viewport.drawSketchPlacementPreview(painter);
+        painter.end();
+        return image;
     }
     QRectF dimensionRect(int id) const { return viewport.sketchDimensionRects_.at(id); }
     int dimensionAt(QPoint p) const { return viewport.sketchDimensionAt(p); }
@@ -574,6 +585,54 @@ TEST_F(UX_WP2, CollidingSketchDimensionsRemainIndividuallyPickable) {
     EXPECT_FALSE(r1.intersects(r2));
     EXPECT_EQ(dimensionAt(r1.center().toPoint()), first);
     EXPECT_EQ(dimensionAt(r2.center().toPoint()), second);
+}
+
+TEST_F(UX_WP2, SketchPlacementCanPickOverlappingPrincipalPlanesInIsometricView) {
+    viewport.fitViewToScene();
+    viewport.setIsometricView();
+    viewport.setDatumDisplayVisible(true);
+    viewport.setSketchPlacementCollector("hostPlane");
+    ASSERT_FALSE(part->activeDatums().empty());
+    const auto owner = part->activeDatums().front().featureTag;
+    std::optional<CoordinateSystem> picked;
+    QObject receiver;
+    QObject::connect(&viewport, &Viewport3D::datumPlanePicked, &receiver,
+                     [&](SafeTag tag, const CoordinateSystem& frame) {
+                         EXPECT_EQ(tag, owner);
+                         picked = frame;
+                     });
+    const double mid = std::clamp(viewport.cameraDistance() * 0.14, 18.0, 65.0) * 0.31;
+    for (const auto& frame : {CoordinateSystem::worldXY(), CoordinateSystem::worldYZ(), CoordinateSystem::worldZX()}) {
+        picked.reset();
+        const QPoint center = projected(frame.toWorld({mid, mid})).toPoint();
+        QTest::mouseClick(&viewport, Qt::LeftButton, Qt::NoModifier, center);
+        ASSERT_TRUE(picked);
+        EXPECT_NEAR((picked->xAxis - frame.xAxis).length(), 0, 1e-7);
+        EXPECT_NEAR((picked->zAxis - frame.zAxis).length(), 0, 1e-7);
+    }
+}
+
+TEST_F(UX_WP2, SketchPlacementUsesWarmColorsInBothThemes) {
+    viewport.fitViewToScene();
+    viewport.setIsometricView();
+    for (auto mode : {ThemeMode::HorizonLight, ThemeMode::HorizonDark}) {
+        viewport.setThemeMode(mode);
+        viewport.setSketchPlacementPreview(CoordinateSystem::worldXY());
+        const auto image = renderPlacement();
+        int filled = 0, blue = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            const auto* row = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                const QRgb p = row[x];
+                if (!qAlpha(p)) continue;
+                ++filled;
+                if (qBlue(p) > qRed(p) + 10 && qBlue(p) > qGreen(p) + 10) ++blue;
+            }
+        }
+        EXPECT_GT(filled, 1000);
+        EXPECT_EQ(blue, 0);
+        viewport.clearSketchPlacementPreview();
+    }
 }
 
 TEST_F(UX_WP2, HighResolutionCaptureExcludesHudChildrenAndCursorPrompt) {
