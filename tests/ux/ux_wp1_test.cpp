@@ -47,7 +47,7 @@ TEST(UX_WP1, ExpressionStepsRespectModifiersBoundsAndFormulaText) {
     EXPECT_EQ(edit.text(),QStringLiteral("15"));
 
     ExpressionSpinEdit text;
-    text.setText(QStringLiteral("UG NX 4.0"));
+    text.setText(QStringLiteral("RuiGou CAD 4.2"));
     EXPECT_EQ(text.effectiveMode(),ExpressionSpinEdit::Mode::Text);
     EXPECT_FALSE(text.property("invalid").toBool());
     EXPECT_FALSE(text.stepBy(1));
@@ -114,7 +114,7 @@ TEST(UX_WP1, FieldGridFitsTheViewportWithLongComboItems) {
     auto* length = panel.addExpressionField(group, "length", longLabel, "25", "mm");
     auto* text = panel.addTextField(group, "name", longLabel, {});
     auto* count = panel.addExpressionField(group, "count", QStringLiteral("数量"), "2", {});
-    auto* autoText = panel.addExpressionField(group, "auto", QStringLiteral("文字"), "UG NX", {});
+    auto* autoText = panel.addExpressionField(group, "auto", QStringLiteral("文字"), "RuiGou CAD", {});
     auto* toggle = panel.addToggle(group, "preview", QStringLiteral("显示预览"));
     auto* collector = panel.addCollector(group, "target", longLabel, SubshapeKind::Face);
     auto* area = panel.findChild<QScrollArea*>();
