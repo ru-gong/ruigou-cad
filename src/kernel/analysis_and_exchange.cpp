@@ -1287,6 +1287,29 @@ std::optional<Vec3> keyPoint(const ResolvedEntityInput& e) {
     return e.worldXf.applyPoint(local);
 }
 
+// Unlike an incidental pick position, a vertex or an explicit edge snap follows
+// the referenced shape after regeneration. Exact positions are already in world space.
+std::optional<Vec3> directionPoint(const ResolvedEntityInput& e) {
+    const auto& snap = e.ref.pointSnap;
+    if (snap == "exact") return e.ref.hasExactPickPoint ? std::optional(e.ref.exactPickPoint) : std::nullopt;
+    if (e.ref.kind == SubshapeKind::Vertex && e.body && e.ref.transientIndex > 0) {
+        const int i = entityIndex(e);
+        if (i > 0) return e.worldXf.applyPoint(e.body->vertexPoint(i));
+    }
+    if (e.ref.kind == SubshapeKind::Edge && !snap.empty()) {
+        const int i = entityIndex(e);
+        if (i <= 0) return {};
+        const auto edge = e.body->inspectEdge(i);
+        if (snap == "start") return e.worldXf.applyPoint(edge.startPt);
+        if (snap == "end") return e.worldXf.applyPoint(edge.endPt);
+        if (snap == "mid") return e.worldXf.applyPoint(edge.midPt);
+        if (snap == "center" && (edge.kind == AnalyticCurveKind::Circle || edge.kind == AnalyticCurveKind::Ellipse))
+            return e.worldXf.applyPoint(edge.centerPt);
+        return {};
+    }
+    return keyPoint(e);
+}
+
 Vec3 revolutionAxis(const ResolvedEntityInput& e, int i, const FaceQuickInfo& f) {
     if (f.kind == AnalyticSurfaceKind::Revolution) {
         const auto dir = BRepAdaptor_Surface(e.body->faceAt(i)).AxeOfRevolution().Direction();
@@ -1302,7 +1325,12 @@ bool hasSurfaceAxis(AnalyticSurfaceKind kind) {
 
 ResolvedVector3D entityVector(const ResolvedEntityInput& e, UgVectorMethod method) {
     ResolvedVector3D r;
-    if (e.isDatumPlane) {
+    if (e.isDatumAxis) {
+        if (method == UgVectorMethod::FaceNormal) return {};
+        r.unitDir = e.datumFrame.zAxis;
+        r.anchorWorld = e.datumFrame.origin;
+        r.summaryZh = "基准轴向";
+    } else if (e.isDatumPlane) {
         if (method == UgVectorMethod::CurveOrAxis) return {};
         r.unitDir = e.datumFrame.zAxis;
         r.anchorWorld = e.datumFrame.origin;
@@ -1317,8 +1345,7 @@ ResolvedVector3D entityVector(const ResolvedEntityInput& e, UgVectorMethod metho
         if (e.ref.kind == SubshapeKind::Face) {
             const auto f = e.body->inspectFaceFast(i);
             const bool axis = method == UgVectorMethod::CurveOrAxis ||
-                (method == UgVectorMethod::Inferred &&
-                 (f.kind == AnalyticSurfaceKind::Cylinder || f.kind == AnalyticSurfaceKind::Cone));
+                (method == UgVectorMethod::Inferred && hasSurfaceAxis(f.kind));
             if (axis) {
                 if (!hasSurfaceAxis(f.kind)) return {};
                 r.unitDir = e.worldXf.applyVector(revolutionAxis(e, i, f));
@@ -1327,6 +1354,15 @@ ResolvedVector3D entityVector(const ResolvedEntityInput& e, UgVectorMethod metho
                     origin = fromGpPnt(BRepAdaptor_Surface(e.body->faceAt(i)).AxeOfRevolution().Location());
                 r.anchorWorld = e.worldXf.applyPoint(origin);
                 r.summaryZh = "回转轴向";
+            } else if (f.kind == AnalyticSurfaceKind::Plane) {
+                r.unitDir = e.worldXf.applyVector(f.outwardNormal);
+                if (e.ref.hasExactPickPoint || e.ref.hasPickUV) {
+                    const auto sample = localSample(e, i, f);
+                    r.anchorWorld = e.worldXf.applyPoint(sample.valid ? sample.pointOnFace : f.samplePoint);
+                } else {
+                    r.anchorWorld = e.worldXf.applyPoint(e.body->inspectFaceExact(i).centroid);
+                }
+                r.summaryZh = "平面法向";
             } else {
                 auto sample = localSample(e, i, f);
                 r.unitDir = e.worldXf.applyVector(sample.valid ? sample.outwardNormal : f.outwardNormal);
@@ -1336,10 +1372,15 @@ ResolvedVector3D entityVector(const ResolvedEntityInput& e, UgVectorMethod metho
         } else if (e.ref.kind == SubshapeKind::Edge && method != UgVectorMethod::FaceNormal) {
             auto edge = e.body->inspectEdge(i);
             Vec3 local = e.ref.hasExactPickPoint ? e.worldXf.inverse().applyPoint(e.ref.exactPickPoint) : edge.midPt;
-            if (method == UgVectorMethod::Inferred && edge.kind == AnalyticCurveKind::Circle) {
+            if (!(edge.lengthMm > 1e-9)) return {};
+            if (method == UgVectorMethod::Inferred &&
+                (edge.kind == AnalyticCurveKind::Circle || edge.kind == AnalyticCurveKind::Ellipse)) {
                 r.unitDir = e.worldXf.applyVector(edge.axisDir);
                 local = edge.centerPt;
-                r.summaryZh = "圆弧法向";
+                r.summaryZh = edge.kind == AnalyticCurveKind::Circle ? "圆弧法向" : "椭圆平面法向";
+            } else if (edge.kind == AnalyticCurveKind::Line) {
+                r.unitDir = e.worldXf.applyVector(edge.endPt - edge.startPt);
+                r.summaryZh = "直线方向";
             } else {
                 r.unitDir = e.worldXf.applyVector(e.body->curveTangentAtPoint(i, local));
                 r.summaryZh = "曲线切向";
@@ -1362,6 +1403,7 @@ bool isPlane(const ResolvedEntityInput& e) {
 }
 
 bool isLineOrAxis(const ResolvedEntityInput& e) {
+    if (e.isDatumAxis) return true;
     const int i = entityIndex(e);
     if (i < 1 || e.isDatumPlane) return false;
     if (e.ref.kind == SubshapeKind::Edge) return e.body->inspectEdge(i).kind == AnalyticCurveKind::Line;
@@ -1412,7 +1454,14 @@ BoundingBox3D worldBox(const BoundingBox3D& box, const RigidTransform& xf) {
 ResolvedVector3D AnalysisOps::resolveVector(const UgVectorSpec& spec, const CoordinateSystem& wcs) {
     ResolvedVector3D r;
     try {
-        switch (spec.method) {
+        auto method = spec.method;
+        if (method == UgVectorMethod::Inferred && spec.primaryRef &&
+            (spec.primaryRef->ref.isDirectionPoint() || spec.secondaryRef)) {
+            if (!spec.primaryRef->ref.isDirectionPoint() || !spec.secondaryRef ||
+                !spec.secondaryRef->ref.isDirectionPoint()) return {};
+            method = UgVectorMethod::TwoPoints;
+        }
+        switch (method) {
             case UgVectorMethod::ByCoefficients:
                 r.unitDir = spec.customIJK;
                 r.summaryZh = "分量矢量";
@@ -1429,15 +1478,16 @@ ResolvedVector3D AnalysisOps::resolveVector(const UgVectorSpec& spec, const Coor
             case UgVectorMethod::TwoPoints:
             case UgVectorMethod::PointAndSurface: {
                 if (!spec.primaryRef || !spec.secondaryRef) return {};
-                auto point = keyPoint(*spec.primaryRef);
+                auto point = directionPoint(*spec.primaryRef);
                 if (!point) return {};
                 r.anchorWorld = *point;
                 const auto& second = *spec.secondaryRef;
-                if (spec.method == UgVectorMethod::TwoPoints) {
-                    auto end = keyPoint(second);
+                if (method == UgVectorMethod::TwoPoints) {
+                    auto end = directionPoint(second);
                     if (!end) return {};
                     r.unitDir = *end - *point;
-                    r.summaryZh = "两点矢量";
+                    if (r.unitDir.lengthSq() <= 1e-12) return {};
+                    r.summaryZh = "两点向量";
                 } else {
                     r.summaryZh = "点和面矢量";
                     if (second.isDatumPlane) r.unitDir = second.datumFrame.zAxis;
@@ -1456,7 +1506,7 @@ ResolvedVector3D AnalysisOps::resolveVector(const UgVectorSpec& spec, const Coor
             case UgVectorMethod::FaceNormal:
             case UgVectorMethod::CurveOrAxis:
                 if (!spec.primaryRef) return {};
-                r = entityVector(*spec.primaryRef, spec.method);
+                r = entityVector(*spec.primaryRef, method);
                 if (!r.valid) return {};
                 break;
             default: return {};

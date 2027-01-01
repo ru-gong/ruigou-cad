@@ -182,6 +182,7 @@ struct ResolvedEntityInput {
     std::string displayName;
     bool isDatumPlane = false;
     CoordinateSystem datumFrame = CoordinateSystem::worldXY(); // World frame of the datum.
+    bool isDatumAxis = false; // datumFrame.zAxis is the selected world axis.
 };
 
 struct UgVectorSpec {

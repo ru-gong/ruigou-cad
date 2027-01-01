@@ -74,6 +74,12 @@ struct TopoRef {
     std::uint64_t sourceShapeRevision = 0; // BrepBody revision at pick time
     Vec2 pickUV{0.0, 0.0};
     bool hasPickUV = false;
+    // A snap keeps the original topology so regeneration can find the same point.
+    // Empty means a normal pick; exact is a world point without a geometric snap.
+    std::string pointSnap{}; // start / end / mid / center / exact
+    [[nodiscard]] bool isDirectionPoint() const noexcept {
+        return kind == SubshapeKind::Vertex || !pointSnap.empty();
+    }
 };
 
 struct FaceInspectionInfo {

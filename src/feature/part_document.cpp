@@ -1,5 +1,6 @@
 #include "ugnx/core/brand_identity.h"
 #include "ugnx/feature/part_document.h"
+#include "ugnx/feature/sketch_placement.h"
 
 #include "ugnx/kernel/curve_surface_ops.h"
 #include "ugnx/kernel/modeling_ops.h"
@@ -111,6 +112,7 @@ json topoRefToJson(const TopoRef& r, const std::unordered_set<std::uint64_t>& po
         {"normalizedBBoxUVW", vec3ToJson(r.normalizedBBoxUVW)},
         {"adjacentCount", r.adjacentCount},
     };
+    if (!r.pointSnap.empty()) ref["pointSnap"] = r.pointSnap;
     if (r.hasPickUV) ref["pickUV"] = vec2ToJson(r.pickUV);
     if (pooledRevisions.contains(r.sourceShapeRevision)) ref["sourceShapeRevision"] = r.sourceShapeRevision;
     return ref;
@@ -135,6 +137,7 @@ TopoRef jsonToTopoRef(const json& j) {
     r.normalizedBBoxUVW = jsonToVec3(j.value("normalizedBBoxUVW", json::array()), {0.5, 0.5, 0.5});
     r.adjacentCount = j.value("adjacentCount", 0);
     r.sourceShapeRevision = j.value("sourceShapeRevision", std::uint64_t{0});
+    r.pointSnap = j.value("pointSnap", "");
     r.hasPickUV = j.contains("pickUV");
     if (r.hasPickUV) r.pickUV = jsonToVec2(j.at("pickUV"));
     return r;
@@ -1206,7 +1209,9 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             return profile;
         }
         NCollection_List<TopoDS_Shape> edges;
-        for (const auto& ref : rec.topoRefs) {
+        // A custom revolve axis follows the profile in the same persistent reference list.
+        const auto profileCount = pj.value("axisRefIndex", rec.topoRefs.size());
+        for (const auto& ref : std::span(rec.topoRefs).first(std::min(profileCount, rec.topoRefs.size()))) {
             if (ref.kind != SubshapeKind::Face && ref.kind != SubshapeKind::Edge) continue;
             if (findDatumByTag(ref.bodyFeatureTag)) continue;
             auto picked = extractSubshapeAsBody(ref);
@@ -1628,65 +1633,16 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
                     axOrigin = p1;
                     axDir = (p2 - p1).normalized();
                 }
-            } else if (rec.topoRefs.size() >= 2) {
-                // Two planar faces -> intersection axis; otherwise two points/vertices -> point-to-point axis
-                bool resolvedPlaneInter = false;
-                if (rec.topoRefs[0].kind == SubshapeKind::Face && rec.topoRefs[1].kind == SubshapeKind::Face) {
-                    const BrepBody* b1 = resolveBodyForRef(rec.topoRefs[0]);
-                    const BrepBody* b2 = resolveBodyForRef(rec.topoRefs[1]);
-                    if (b1 && b2) {
-                        const int f1 = b1->resolveFaceRef(rec.topoRefs[0]);
-                        const int f2 = b2->resolveFaceRef(rec.topoRefs[1]);
-                        if (f1 >= 1 && f2 >= 1) {
-                            const auto fi1 = b1->inspectFace(f1);
-                            const auto fi2 = b2->inspectFace(f2);
-                            const Vec3 crossDir = fi1.outwardNormal.cross(fi2.outwardNormal);
-                            if (crossDir.lengthSq() > 1e-8) {
-                                const Vec3 mid = (fi1.centroid + fi2.centroid) * 0.5;
-                                const double bDot = fi1.outwardNormal.dot(fi2.outwardNormal);
-                                const double det = 1.0 - bDot * bDot;
-                                const double r1 = (fi1.centroid - mid).dot(fi1.outwardNormal);
-                                const double r2 = (fi2.centroid - mid).dot(fi2.outwardNormal);
-                                axOrigin = mid + fi1.outwardNormal * ((r1 - bDot * r2) / det) +
-                                           fi2.outwardNormal * ((r2 - bDot * r1) / det);
-                                axDir = crossDir.normalized();
-                                resolvedPlaneInter = true;
-                            }
-                        }
-                    }
+            } else if (!rec.topoRefs.empty()) {
+                if (use) for (const auto& ref : rec.topoRefs)
+                    if (ref.sceneBodyTag) use->read.insert(ref.sceneBodyTag);
+                const auto axis = datumAxisFromRefs(*this, rec.topoRefs);
+                if (!axis.valid) {
+                    markError(ErrorCode::InvalidInput, "基准轴参考无效，请选择方向、两个不同点或两个相交平面");
+                    break;
                 }
-                if (!resolvedPlaneInter) {
-                    Vec3 p1{}, p2{};
-                    if (extractPointFromRef(rec.topoRefs[0], p1) && extractPointFromRef(rec.topoRefs[1], p2) &&
-                        (p2 - p1).lengthSq() > 1e-12) {
-                        axOrigin = p1;
-                        axDir = (p2 - p1).normalized();
-                    }
-                }
-            } else if (rec.topoRefs.size() == 1) {
-                const TopoRef& r = rec.topoRefs[0];
-                if (const BrepBody* b = resolveBodyForRef(r)) {
-                    if (r.kind == SubshapeKind::Face) {
-                        const int fIdx = b->resolveFaceRef(r);
-                        if (fIdx >= 1) {
-                            const auto fi = b->inspectFace(fIdx);
-                            axOrigin = fi.localFrame.origin;
-                            axDir = fi.localFrame.zAxis;
-                        }
-                    } else if (r.kind == SubshapeKind::Edge) {
-                        const int eIdx = b->resolveEdgeRef(r);
-                        if (eIdx >= 1) {
-                            const auto ei = b->inspectEdge(eIdx);
-                            if (ei.kind == AnalyticCurveKind::Circle || ei.kind == AnalyticCurveKind::Ellipse) {
-                                axOrigin = ei.centerPt;
-                                axDir = ei.axisDir;
-                            } else {
-                                axOrigin = ei.midPt;
-                                axDir = ei.midTangent;
-                            }
-                        }
-                    }
-                }
+                axOrigin = axis.anchorWorld;
+                axDir = axis.unitDir;
             }
 
             d.csys = buildOrthonormalCsys(axOrigin, axDir);
@@ -1700,8 +1656,17 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
 
         case FeatureKind::Sketch: {
             if (!rec.ownedSketch) rec.ownedSketch = std::make_shared<Sketch>();
-            // Re-attach sketch plane dynamically if hosted on an upstream B-Rep planar face or DatumPlane!
-            if (rec.ownedSketch->attachment().attachedToFace) {
+            if (pj.contains("sketchPlacement")) {
+                if (use) for (const auto& ref : rec.topoRefs)
+                    if (ref.sceneBodyTag) use->read.insert(ref.sceneBodyTag);
+                const auto placement = evaluateSketchPlacement(*this, pj.at("sketchPlacement"), rec.topoRefs);
+                if (!placement.ok()) {
+                    markError(placement.code, placement.message);
+                    break;
+                }
+                rec.ownedSketch->attachment() = *placement.value;
+            } else if (rec.ownedSketch->attachment().attachedToFace) {
+                // Legacy sketches stored only a face reference and a resolved frame.
                 const TopoRef& hostRef = rec.ownedSketch->attachment().hostFaceRef;
                 int hostIdx = findBodyIndexByTag(hostRef.sceneBodyTag);
                 if (hostIdx < 0) hostIdx = findTargetSolidIndex(hostRef.bodyFeatureTag);
@@ -1716,6 +1681,9 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
                 } else if (const auto* dtm = findDatumByTag(hostRef.bodyFeatureTag)) {
                     rec.ownedSketch->setPlane(dtm->csys);
                 }
+            } else if (const auto* datum = findDatumByTag(rec.ownedSketch->attachment().hostFaceRef.bodyFeatureTag);
+                       datum && datum->kind == FeatureKind::DatumPlane) {
+                rec.ownedSketch->setPlane(datum->csys);
             }
             const auto solved = SketchSolverAndTools::solve(*rec.ownedSketch, &expressions_);
             if (!solved.converged || solved.state == SketchDofState::OverConstrained) {
@@ -1856,6 +1824,23 @@ ErrorCode PartDocument::regenerateWithBodyUses(std::string* errorSummaryOut, std
             RevolveParams rp;
             rp.axisOrigin = jsonToVec3(pj.value("axisOrigin", json::array()), {0.0, 0.0, 0.0});
             rp.axisDirection = jsonToVec3(pj.value("axisDirection", json::array()), {0.0, 1.0, 0.0}).normalized();
+            if (pj.contains("axisRefIndex")) {
+                const auto first = pj.at("axisRefIndex").get<size_t>();
+                if (first >= rec.topoRefs.size()) {
+                    markError(ErrorCode::InvalidInput, "旋转轴参考已丢失");
+                    break;
+                }
+                const auto refs = std::span(rec.topoRefs).subspan(first);
+                if (use) for (const auto& ref : refs)
+                    if (ref.sceneBodyTag) use->read.insert(ref.sceneBodyTag);
+                const auto axis = referenceDirection(*this, refs);
+                if (!axis.valid) {
+                    markError(ErrorCode::InvalidInput, "旋转轴参考已失效，请重新选择");
+                    break;
+                }
+                rp.axisOrigin = axis.anchorWorld;
+                rp.axisDirection = axis.unitDir;
+            }
             rp.startAngleDeg = evalParamExpr(pj, "startAngleDeg", expressions_, 0.0);
             rp.endAngleDeg = evalParamExpr(pj, "endAngleDeg", expressions_, 360.0);
             rp.booleanMode = parseBooleanMode(pj, BooleanMode::None);

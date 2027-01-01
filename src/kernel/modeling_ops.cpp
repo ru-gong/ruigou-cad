@@ -2588,7 +2588,19 @@ Result<BrepBody> ModelingOps::make3DTextOrEmboss(const TextEmbossParams& p, cons
         font.setItalic(p.italic);
         QPainterPath path;
         path.addText(0, 0, font, QString::fromUtf8(p.text.c_str()));
-        const auto polygons = path.toSubpathPolygons();
+        // Some fonts draw a glyph as overlapping strokes. Flatten at the usual
+        // resolution first, then align coincident edges before merging the fill.
+        QPainterPath outlines;
+        outlines.setFillRule(Qt::WindingFill);
+        constexpr double subpixels = 1024.0;
+        for (auto loop : path.toSubpathPolygons()) {
+            for (auto& point : loop) {
+                point.rx() = std::round(point.x() * subpixels) / subpixels;
+                point.ry() = std::round(point.y() * subpixels) / subpixels;
+            }
+            outlines.addPolygon(loop);
+        }
+        const auto polygons = outlines.simplified().toSubpathPolygons();
         const double capHeight = QFontMetricsF(font).capHeight();
         if (polygons.empty() || capHeight <= 0) throw std::invalid_argument("Text has no drawable contours");
         const double scale = p.fontHeightMm / capHeight, mid = path.boundingRect().center().x();
