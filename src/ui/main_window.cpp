@@ -13,6 +13,7 @@
 #include "ugnx/ui/main_window.h"
 
 #include "ugnx/core/standards_db.h"
+#include "ugnx/feature/sketch_placement.h"
 #include "ugnx/kernel/analysis_ops.h"
 #include "ugnx/kernel/cad_exchange.h"
 #include "ugnx/kernel/creo_bridge.h"
@@ -470,16 +471,8 @@ void addParent(FeatureRecord& feature, SafeTag tag) {
         feature.parentTags.push_back(tag);
 }
 
-std::optional<CoordinateSystem> pickedPlane(const PartDocument& doc, const TopoRef& ref) {
-    for (const auto& datum : doc.activeDatums())
-        if (datum.featureTag == ref.bodyFeatureTag && datum.kind == FeatureKind::DatumPlane) return datum.csys;
-    const auto* body = doc.findBody(ref.sceneBodyTag ? ref.sceneBodyTag : ref.bodyFeatureTag);
-    if (!body || ref.kind != SubshapeKind::Face) return {};
-    int index = body->brep.resolveFaceRef(ref);
-    if (index < 1 || index > body->brep.faceCount()) return {};
-    const auto face = body->brep.inspectFace(index);
-    if (face.kind != AnalyticSurfaceKind::Plane) return {};
-    return face.localFrame;
+bool isSketchPlacement(const QString& command) {
+    return command == "UG_SKETCH_CREATE" || command == "UG_SKETCH_REATTACH";
 }
 
 bool sameRefIdentity(const TopoRef& a, const TopoRef& b) {
@@ -522,6 +515,7 @@ struct WindowTransientState {
     CoordinateSystem priorSectionPlane = CoordinateSystem::worldZX();
     CoordinateSystem csysBaseFrame = CoordinateSystem::worldXY();
     RigidTransform csysAxisAdjust = RigidTransform::identity();
+    std::optional<bool> priorSketchDatumVisibility;
     bool csysSyncingGuard = false;
     bool csysPriorWcsVisible = false;
     CoordinateSystem csysPriorWcsFrame = CoordinateSystem::worldXY();
@@ -543,6 +537,110 @@ const SceneBodyObject* referencedBody(const PartDocument& part, const TopoRef& r
     if (!ref.bodyFeatureTag) return nullptr;
     for (const auto& b : part.activeBodies()) if (b.ownerFeatureTag == ref.bodyFeatureTag) return &b;
     return part.findBody(ref.bodyFeatureTag);
+}
+
+// Resolve against the live document without editing it. Preview and commit use
+// the same inputs, and replay stores expressions alongside persistent picks.
+struct SketchPlacementInput {
+    json params = json::object();
+    std::vector<TopoRef> refs;
+    Result<SketchPlaneAttachment> result;
+    QString summary;
+};
+
+SketchPlacementInput sketchPlacementFromPanel(const BlockUiDialogPanel* panel, const PartDocument& doc) {
+    SketchPlacementInput input;
+    auto& p = input.params;
+    auto& refs = input.refs;
+    const bool create = panel->activeCommandId() == "UG_SKETCH_CREATE";
+    const bool path = create && panel->enumIndex("sketchType") == 1;
+    const int mode = panel->enumIndex(create ? "planeMethod" : "planePreset");
+    if (path) {
+        refs = panel->collectorRefs("pathEdge");
+        p["pathPercent"] = panel->textValue("pathPercent").toStdString();
+        input.summary = "路径法向平面";
+    } else {
+        const auto selected = panel->collectorRefs(create ? "hostPlane" : "hostFace");
+        if ((create && mode == 0 && !selected.empty()) || (!create && mode == 3)) {
+            refs = selected;
+            input.summary = "已选择基准平面";
+        } else {
+            SafeTag baseTag = kNullTag;
+            CoordinateSystem base;
+            if (create) {
+                for (const auto& d : doc.activeDatums()) if (d.kind == FeatureKind::DatumCsys) {
+                    baseTag = d.featureTag;
+                    base = d.csys;
+                    break;
+                }
+            }
+            const int index = create ? std::max(0, mode - 1) : mode;
+            refs.push_back(datumPlaneRef(doc, baseTag, principalPlane(base, index)));
+            input.summary = create && !mode ? "默认 XC-YC 基准平面，可点选实体平面或基准面" :
+                index == 0 ? "XC-YC 基准平面" : index == 1 ? "YC-ZC 基准平面" : "XC-ZC 基准平面";
+        }
+    }
+    if (!refs.empty()) {
+        p["flipNormal"] = panel->boolValue(path ? "pathFlipNormal" : "flipNormal");
+        p["flipRefAxis"] = panel->boolValue("flipRefAxis");
+        p["vertical"] = panel->enumIndex("refAxisMode") == 1;
+        const auto direction = panel->collectorRefs("refDirection");
+        for (size_t i = 0; i < direction.size(); ++i) {
+            p[i ? "directionEndRef" : "directionRef"] = refs.size();
+            if (direction[i].isDirectionPoint())
+                p[i ? "directionEndSnap" : "directionStartSnap"] = direction[i].pointSnap;
+            refs.push_back(direction[i]);
+        }
+        if (create) {
+            for (auto key : {"inPlaneAngleDeg", "originOffsetU", "originOffsetV"})
+                p[key] = panel->textValue(key).toStdString();
+            const auto origin = panel->collectorRefs("originRef");
+            if (panel->enumIndex("originMode") == 1 && !origin.empty()) {
+                p["originRef"] = refs.size();
+                refs.push_back(origin.front());
+            }
+        }
+    }
+    for (auto& ref : refs) {
+        if (const auto* body = referencedBody(doc, ref)) {
+            ref.bodyFeatureTag = body->ownerFeatureTag;
+            ref.sceneBodyTag = body->bodyTag;
+        }
+    }
+    // Store snap intent so a moved/resized edge carries its origin with it.
+    if (p.contains("originRef") && refs.back().kind == SubshapeKind::Edge && refs.back().hasExactPickPoint) {
+        const auto& ref = refs.back();
+        if (const auto* body = referencedBody(doc, ref)) {
+            const int i = body->brep.resolveEdgeRef(ref);
+            if (i > 0 && i <= body->brep.edgeCount()) {
+                const auto edge = body->brep.inspectEdge(i);
+                auto at = [&](const Vec3& point) { return (point - ref.exactPickPoint).lengthSq() < 1e-12; };
+                if (at(edge.startPt)) p["originSnap"] = "start";
+                else if (at(edge.endPt)) p["originSnap"] = "end";
+                else if (at(edge.midPt)) p["originSnap"] = "mid";
+                else if ((edge.kind == AnalyticCurveKind::Circle || edge.kind == AnalyticCurveKind::Ellipse) &&
+                         at(edge.centerPt)) p["originSnap"] = "center";
+            }
+        }
+    }
+    std::string directionSummary;
+    input.result = evaluateSketchPlacement(doc, p, refs, &directionSummary);
+    if (input.result.ok() && input.result.value->attachedToFace) input.summary = "已选择实体平面";
+    if (!directionSummary.empty()) input.summary += " · " + QString::fromStdString(directionSummary);
+    if (!create) {
+        const auto* sketch = doc.findFeature(selectedFeature(panel, "sketchIdx"));
+        if (!sketch || !sketch->ownedSketch)
+            input.result = Result<SketchPlaneAttachment>::failure(ErrorCode::InvalidInput, "请选择已有草图");
+        else for (const auto& ref : refs) {
+            if (!ref.bodyFeatureTag) continue;
+            const auto* parent = doc.findFeature(ref.bodyFeatureTag);
+            if (!parent || parent->timestampOrder >= sketch->timestampOrder) {
+                input.result = Result<SketchPlaneAttachment>::failure(ErrorCode::InvalidInput, "支承面和方向参考必须来自草图之前的特征");
+                break;
+            }
+        }
+    }
+    return input;
 }
 
 struct AnalysisTarget {
@@ -667,6 +765,29 @@ Vec3 contextualPickPoint(const TopoRef& ref, const AssemblyDocument* assembly, c
             return xf.applyPoint(assembly->displayWorldTransform(*c).inverse().applyPoint(ref.exactPickPoint));
     }
     return ref.exactPickPoint;
+}
+
+// Each point may belong to a different occurrence. Keep both anchors in
+// design space (or in the active work part) before subtracting them.
+ResolvedVector3D contextualDirection(std::span<const TopoRef> refs, const PartDocument& part,
+                                     const AssemblyDocument* assembly, AppWorkbench workbench) {
+    if (refs.empty() || refs.size() > 2) return {};
+    UgVectorSpec spec;
+    for (size_t i = 0; i < refs.size(); ++i) {
+        auto ref = refs[i];
+        const auto* owner = &part;
+        if (ref.componentInstanceTag) {
+            const auto* c = assembly ? assembly->findComponent(ref.componentInstanceTag) : nullptr;
+            if (!c || !c->part || assembly->isEffectivelySuppressed(*c)) return {};
+            owner = c->part.get();
+        }
+        const auto xf = csysContextTransform(ref, assembly, workbench);
+        if (ref.hasExactPickPoint) ref.exactPickPoint = contextualPickPoint(ref, assembly, xf);
+        auto entity = resolveDirectionEntity(*owner, ref, xf);
+        if (!entity) return {};
+        (i ? spec.secondaryRef : spec.primaryRef) = std::move(entity);
+    }
+    return AnalysisOps::resolveVector(spec);
 }
 
 bool extractCsysPoint(
@@ -929,7 +1050,7 @@ CoordinateSystem solveDatumCsysFromPanel(
     const PartDocument& partDoc,
     const AssemblyDocument* assyDoc,
     AppWorkbench currentWb,
-    QString* statusOut = nullptr) {
+    QString* statusOut = nullptr, QString* directionError = nullptr) {
     const int method = panel->enumIndex("csysMethod");
     const double offZ = panel->evalDouble("offsetZMm", partDoc.expressions(), 0.0);
     const double rotZ = panel->evalDouble("rotZDeg", partDoc.expressions(), 0.0);
@@ -953,15 +1074,14 @@ CoordinateSystem solveDatumCsysFromPanel(
         Vec3 origin = base.origin;
         Vec3 zDir = base.zAxis;
         Vec3 xHint = base.xAxis;
-        bool hasZ = false;
-        if (!zRefs.empty()) {
-            CoordinateSystem zf;
-            if (extractCsysPlaneOrAxis(zRefs.front(), partDoc, assyDoc, currentWb, zf)) {
-                origin = zf.origin;
-                zDir = zf.zAxis;
-                xHint = zf.xAxis;
-                hasZ = true;
-            }
+        const auto z = contextualDirection(zRefs, partDoc, assyDoc, currentWb);
+        if (z.valid) {
+            origin = z.anchorWorld;
+            zDir = z.unitDir;
+            // Retain the natural horizontal axis for a plane when no hint was supplied.
+            CoordinateSystem natural;
+            if (zRefs.size() == 1 && extractCsysPlaneOrAxis(zRefs.front(), partDoc, assyDoc, currentWb, natural))
+                xHint = natural.xAxis;
         }
         if (!oRefs.empty()) {
             Vec3 pickedPt;
@@ -969,24 +1089,20 @@ CoordinateSystem solveDatumCsysFromPanel(
                 origin = pickedPt;
             }
         }
-        if (!xRefs.empty()) {
-            Vec3 lo, ld, ls, le;
-            if (xRefs.front().kind == SubshapeKind::Edge &&
-                extractCsysLine(xRefs.front(), partDoc, assyDoc, currentWb, lo, ld, ls, le)) {
-                if ((ls - origin).lengthSq() > (le - origin).lengthSq() + 1e-6) ld = -ld;
-                xHint = ld;
-            } else {
-                CoordinateSystem xf;
-                if (extractCsysPlaneOrAxis(xRefs.front(), partDoc, assyDoc, currentWb, xf)) {
-                    xHint = ( std::abs(xf.zAxis.dot(zDir)) < 0.98 ) ? xf.zAxis : xf.xAxis;
-                }
-            }
+        const auto x = contextualDirection(xRefs, partDoc, assyDoc, currentWb);
+        if (directionError) {
+            if (panel->pendingDirection()) *directionError = "已选参考起点，请继续选择第 2 个点以建立方向向量";
+            else if (!z.valid) *directionError = "请选择面、圆、边、基准轴或两点确定 ZC 法向";
+            else if (!xRefs.empty() && !x.valid) *directionError = "请选择有效的 XC 参考方向";
+            else if (x.valid && x.unitDir.cross(zDir).lengthSq() <= 1e-8)
+                *directionError = "XC 参考方向与 ZC 法向平行，请重新选择";
         }
+        if (x.valid) xHint = x.unitDir;
         base = makeOrthonormalCsysFromOriginAndZ(origin, zDir, xHint);
         if (statusOut) {
-            *statusOut = hasZ
+            *statusOut = z.valid
                 ? QStringLiteral("已按点与法向构建右手正交坐标系")
-                : QStringLiteral("请点选一个平面、圆柱面或边以确定 ZC 法向");
+                : QStringLiteral("请选择面、圆、边、基准轴或两点确定 ZC 法向");
         }
         return finalizeOrthonormalCsys(base, st.csysAxisAdjust, offZ, rotZ);
     }
@@ -1308,7 +1424,7 @@ bool isNonFeatureInteractivePanelCmd(const QString& cid) {
            cid == QStringLiteral("UG_ANALYZE_DEVIATION") ||
            cid == QStringLiteral("UG_SKETCH_CONSTRAINT") ||
            cid == QStringLiteral("UG_SKETCH_OFFSET") ||
-           cid == "UG_SKETCH_PATTERN" || cid == "UG_SKETCH_MOVE_CURVE" || cid == "UG_SKETCH_REATTACH" ||
+           cid == "UG_SKETCH_PATTERN" || cid == "UG_SKETCH_MOVE_CURVE" || isSketchPlacement(cid) ||
            cid == QStringLiteral("UG_ASSY_ADD_COMPONENT") ||
            cid == QStringLiteral("UG_ASSY_MOVE_COMPONENT") ||
            cid == QStringLiteral("UG_ASSY_MATE_TOUCH") ||
@@ -1576,7 +1692,6 @@ MainWindow::MainWindow(QWidget* parent, std::string recentRegistryPath)
       assyDoc_(std::make_shared<AssemblyDocument>("transmission_assy")),
       recentRegistryPath_(std::move(recentRegistryPath)) {
     setAcceptDrops(true);
-    setWindowTitle(QStringLiteral("睿构三维 CAD %1 — 本地三维设计制造一体化平台").arg(brand::version()));
     menuBar()->setNativeMenuBar(false);
     resize(1600, 960);
 
@@ -1853,14 +1968,22 @@ void MainWindow::setupClassicMenuBar() {
     });
 
     auto* modules = menuBar()->addMenu("应用模块(&M)");
-    modules->addAction("开始门户", this, [this] { switchWorkbench(AppWorkbench::Gateway); });
-    modules->addAction("三维建模", this, [this] { switchWorkbench(AppWorkbench::Modeling); });
-    modules->addAction("草图任务", this, [this] { executeCommand("UG_SKETCH_CREATE"); });
-    modules->addAction("曲面造型", this, [this] { switchWorkbench(AppWorkbench::ShapeStudio); });
-    modules->addAction("钣金设计", this, [this] { switchWorkbench(AppWorkbench::SheetMetal); });
-    modules->addAction("装配设计", this, [this] { switchWorkbench(AppWorkbench::Assemblies); });
-    modules->addAction("PMI与工程分析", this, [this] { switchWorkbench(AppWorkbench::PmiAnalysis); });
-    modules->addAction("二维工程制图", this, [this] { switchWorkbench(AppWorkbench::Drafting); });
+    for (const auto& cmd : CommandRegistry::allCommands()) {
+        if (!cmd.applicationTarget) continue;
+        auto* action = actions.at(cmd.id);
+        action->setCheckable(true);
+        action->setToolTip(cmd.tooltipZh);
+        applicationActions_.emplace(*cmd.applicationTarget, action);
+        modules->addAction(action);
+    }
+    modules->addSeparator();
+    auto* sketch = modules->addAction("草图任务");
+    connect(sketch, &QAction::triggered, this, [this, sketch] {
+        sketch->setChecked(false); // The task is checked only after confirming placement.
+        executeCommand("UG_SKETCH_CREATE");
+    });
+    sketch->setCheckable(true);
+    applicationActions_.emplace(AppWorkbench::SketchTask, sketch);
 
     auto* draft = menuBar()->addMenu("制图(&D)");
     addFamily(draft, "UG_DRAFT_");
@@ -1950,7 +2073,23 @@ QString MainWindow::documentPath(int index) const {
     return QString::fromStdString(currentWorkspacePath_);
 }
 
+void MainWindow::updateWindowTitleForContext() {
+    const auto prefix = QStringLiteral("睿构三维 CAD %1").arg(brand::version());
+    if (currentWorkbench_ == AppWorkbench::Gateway ||
+        activeDocTabIndex_ < 0 || activeDocTabIndex_ >= documentTabCount()) {
+        setWindowTitle(prefix + QStringLiteral(" — 本地三维设计制造一体化平台"));
+        return;
+    }
+
+    QString module = currentWorkbench_ == AppWorkbench::SketchTask
+        ? QStringLiteral("草图") : applicationActions_.at(currentWorkbench_)->text();
+    if (parentPartDoc_) module += QStringLiteral(" (原位工作部件)");
+    const auto& name = parentPartDoc_ ? partDoc_->partName() : docTabs_[activeDocTabIndex_].title;
+    setWindowTitle(QStringLiteral("%1 — %2 - [%3]").arg(prefix, module, QString::fromStdString(name)));
+}
+
 void MainWindow::refreshDocTabDecorations() {
+    updateWindowTitleForContext();
     const auto pal = ds::palette(themeMode_);
     std::map<QString, int> occurrences;
     for (int i = 0; i < documentTabCount(); ++i) {
@@ -2735,37 +2874,6 @@ void MainWindow::setupTopChromeAndRibbon() {
     ribbonTabs_ = new RibbonBar(this);
     ribbonTabs_->setFixedHeight(ds::size::ribbonH);
     connect(ribbonTabs_, &RibbonBar::commandTriggered, this, &MainWindow::executeCommand);
-    topChromeWidget_ = new QWidget(ribbonTabs_);
-    topChromeWidget_->setObjectName("WorkbenchSegments");
-    auto* segments = compactRow(topChromeWidget_);
-
-    struct WbTab { AppWorkbench wb; const char* zh; CadIconId icon; };
-    const std::vector<WbTab> wbList = {
-        {AppWorkbench::Gateway, "开始", CadIconId::AppGateway},
-        {AppWorkbench::Modeling, "建模", CadIconId::AppModeling},
-        {AppWorkbench::SketchTask, "草图任务", CadIconId::AppSketch},
-        {AppWorkbench::ShapeStudio, "曲面造型", CadIconId::AppSurface},
-        {AppWorkbench::SheetMetal, "钣金", CadIconId::AppSheetMetal},
-        {AppWorkbench::Assemblies, "装配", CadIconId::AppAssembly},
-        {AppWorkbench::PmiAnalysis, "PMI与分析", CadIconId::AppPmi},
-        {AppWorkbench::Drafting, "工程制图", CadIconId::AppDrafting},
-    };
-    for (const auto& item : wbList) {
-        auto* b = new QToolButton(topChromeWidget_);
-        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        setShellIcon(b, item.icon, dark);
-        b->setIconSize(QSize(16, 16));
-        b->setText(QString::fromUtf8(item.zh));
-        b->setToolTip(b->text());
-        b->setAutoRaise(true);
-        b->setFixedHeight(24);
-        b->setCheckable(true);
-        b->setProperty("ugWorkbench", static_cast<int>(item.wb));
-        connect(b, &QToolButton::clicked, this, [this, w = item.wb]() { switchWorkbench(w); });
-        segments->addWidget(b);
-    }
-    ribbonTabs_->setCornerWidget(topChromeWidget_, Qt::TopRightCorner);
-    ribbonTabs_->installEventFilter(this);
 
     auto* right = new QWidget(menuBar());
     right->setStyleSheet("QToolButton {padding:0;} QLineEdit {min-height:0;padding:0 4px;}");
@@ -2790,21 +2898,24 @@ void MainWindow::setupTopChromeAndRibbon() {
 
     finder_ = new CommandFinderPopup(commandFinderEdit_, this);
     cheatSheet_ = new ShortcutCheatSheet(this);
-    auto chooseWorkbench = [this](const QString& id) {
-        if (const auto* cmd = CommandRegistry::findById(id)) {
+    auto chooseWorkbench = [this](const QString& id, bool revealOnly = false) {
+        const auto* cmd = CommandRegistry::findById(id);
+        if (cmd && !cmd->applicationTarget && (revealOnly || id != "UG_SKETCH_CREATE")) {
             const auto wb = CommandSearchEngine::preferredWorkbench(*cmd, currentWorkbench_);
             if (wb != currentWorkbench_ && wb != AppWorkbench::Gateway) switchWorkbench(wb);
         }
+        return cmd;
     };
     connect(finder_, &CommandFinderPopup::commandChosen, this, [this, chooseWorkbench](const QString& id) {
-        chooseWorkbench(id);
+        const auto* cmd = chooseWorkbench(id);
         executeCommand(id);
-        ribbonTabs_->revealCommand(id, !suppressPromptsForTests_);
+        // An application switch should leave the user on the primary working tab.
+        if (cmd && !cmd->applicationTarget) ribbonTabs_->revealCommand(id, !suppressPromptsForTests_);
         finder_->noteCommandUsed(id);
         commandFinderEdit_->clear();
     });
     connect(finder_, &CommandFinderPopup::revealRequested, this, [this, chooseWorkbench](const QString& id) {
-        chooseWorkbench(id);
+        chooseWorkbench(id, true);
         ribbonTabs_->revealCommand(id, !suppressPromptsForTests_);
     });
     connect(cheatSheet_, &ShortcutCheatSheet::commandChosen, this, [this, chooseWorkbench](const QString& id) {
@@ -2888,15 +2999,18 @@ void MainWindow::showEvent(QShowEvent* event) {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == viewport3D_ && event->type() == QEvent::KeyPress &&
+        isSketchPlacement(blockUiPanel_->activeCommandId())) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && !key->isAutoRepeat()) {
+            onBlockUiCommit(false);
+            return true;
+        }
+    }
     if (watched == viewport3D_ && event->type() == QEvent::MouseButtonPress &&
         viewport3D_->assemblyMoveComponentTag() && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
         if (const auto* c = assyDoc_->findComponent(viewport3D_->assemblyMoveComponentTag()))
             winState(this).dragStartLocal = c->transform;
-    }
-    if (watched == ribbonTabs_ && event->type() == QEvent::Resize) {
-        const bool compact = static_cast<QResizeEvent*>(event)->size().width() < 1500;
-        for (auto* button : topChromeWidget_->findChildren<QToolButton*>())
-            button->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
     }
     if (event->type() == QEvent::MouseButtonRelease &&
         watched->objectName() == "RgStatusMark" &&
@@ -2997,7 +3111,8 @@ void MainWindow::setupSelectionBar() {
     auto* vecCombo = new QComboBox(selectionBar_);
     vecCombo->setToolTip("矢量方向构造器：用于拉伸、拔模、阵列与剖切法向控制");
     vecCombo->addItems({"+ZC", "-ZC", "+XC", "-XC", "+YC", "-YC", "所选面法向/边方向"});
-    connect(vecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+    auto selectVector = [this](int idx) {
+        const auto previous = activeVectorDir_;
         switch (idx) {
         case 0: activeVectorDir_ = {0.0, 0.0, 1.0}; break;
         case 1: activeVectorDir_ = {0.0, 0.0, -1.0}; break;
@@ -3008,32 +3123,24 @@ void MainWindow::setupSelectionBar() {
         case 6: {
             std::vector<TopoRef> refs = viewport3D_ ? viewport3D_->currentSelection() : std::vector<TopoRef>{};
             if (refs.empty() && blockUiPanel_) refs = blockUiPanel_->slotRefsByIndex(0);
-            if (!refs.empty()) {
-                const auto ctx = resolveEntityContext(refs.front(), *partDoc_, assyDoc_.get(), currentWorkbench_);
-                if (ctx.body && refs.front().kind == SubshapeKind::Face) {
-                    const int fIdx = ctx.body->resolveFaceRef(refs.front());
-                    if (fIdx >= 1) {
-                        activeVectorDir_ = ctx.worldXf.applyVector(ctx.body->inspectFace(fIdx).outwardNormal).normalized();
-                        break;
-                    }
-                } else if (ctx.body && refs.front().kind == SubshapeKind::Edge) {
-                    const int eIdx = ctx.body->resolveEdgeRef(refs.front());
-                    if (eIdx >= 1) {
-                        activeVectorDir_ = ctx.worldXf.applyVector(ctx.body->inspectEdge(eIdx).midTangent).normalized();
-                        break;
-                    }
-                }
-                if (refs.front().direction.lengthSq() > 1e-8) {
-                    activeVectorDir_ = refs.front().direction.normalized();
-                }
+            const auto v = contextualDirection(refs, *partDoc_, assyDoc_.get(), currentWorkbench_);
+            if (v.valid) {
+                activeVectorDir_ = v.unitDir;
+                setStatusPrompt(QString::fromStdString(v.summaryZh));
+            } else {
+                setStatusPrompt("请选择面、圆、边、基准轴或两个不同的点确定矢量");
             }
             break;
         }
         default: break;
         }
-        if (blockUiPanel_ && blockUiPanel_->isCommandActive()) {
+        if ((activeVectorDir_ - previous).lengthSq() > 1e-16 && blockUiPanel_ && blockUiPanel_->isCommandActive())
             onBlockUiPreviewChanged();
-        }
+    };
+    connect(vecCombo, &QComboBox::currentIndexChanged, this, selectVector);
+    // Re-selecting the same entry should consume a newer viewport selection too.
+    connect(vecCombo, &QComboBox::activated, this, [selectVector](int index) {
+        if (index == 6) selectVector(index);
     });
     h->addWidget(vecCombo);
 
@@ -3117,6 +3224,62 @@ void MainWindow::setDisplayStyle(RenderStyleMode mode) {
     viewport3D_->setRenderStyle(mode);
 }
 
+void MainWindow::acceptCollectorPick(const TopoRef& ref, bool multi) {
+    auto* panel = blockUiPanel_;
+    auto* col = panel->activeCollector();
+    if (!col || !panel->isCommandActive()) return;
+    const auto& command = panel->activeCommandId();
+    const auto& key = col->slotKey();
+    if (col->isAdaptiveDirection()) {
+        if (col->pendingSecondPoint() && ref.isDirectionPoint()) {
+            const TopoRef pair[]{col->selectedRefs().front(), ref};
+            if (!contextualDirection(pair, *partDoc_, assyDoc_.get(), currentWorkbench_).valid) {
+                panel->setStatusBanner("两点重合，请选择另一个不同的点作为终点", true);
+                return;
+            }
+        }
+        col->addOrToggleRef(ref);
+    } else if (isSketchPlacement(command)) {
+        if (key == "originRef") {
+            if (ref.kind == SubshapeKind::Vertex || ref.kind == SubshapeKind::Edge)
+                col->setSelectedRefs({ref});
+            return;
+        }
+        col->setSelectedRefs({ref});
+        const bool valid = key == "pathEdge"
+            ? evaluateSketchPlacement(*partDoc_, json{{"pathPercent", "0"}}, {ref}).ok()
+            : pickedPlane(*partDoc_, ref).has_value();
+        if (valid) panel->activateCollector("refDirection");
+    } else if (command == "UG_DATUM_AXIS") {
+        const auto first = panel->collectorRefs("ref1");
+        const bool secondPoint = key == "ref2" && !first.empty() && first.front().isDirectionPoint() && ref.isDirectionPoint();
+        const bool secondPlane = key == "ref2" && !first.empty() && !first.front().isDirectionPoint() &&
+                                 !ref.isDirectionPoint() && pickedPlane(*partDoc_, first.front()) && pickedPlane(*partDoc_, ref);
+        if (secondPoint || secondPlane) {
+            const TopoRef pair[]{first.front(), ref};
+            if (!datumAxisFromRefs(*partDoc_, pair).valid) {
+                panel->setStatusBanner(secondPoint ? "两点重合，请选择另一个不同的点作为终点" : "两平面平行，请选择相交平面", true);
+                return;
+            }
+            col->setSelectedRefs({ref});
+            panel->activateCollector("ref1");
+        } else {
+            if (!panel->collectorRefs("ref2").empty()) {
+                panel->activateCollector("ref2");
+                panel->activeCollector()->clearRefs();
+            }
+            panel->activateCollector("ref1");
+            panel->activeCollector()->setSelectedRefs({ref});
+            if (ref.isDirectionPoint() || pickedPlane(*partDoc_, ref)) panel->activateCollector("ref2");
+        }
+    } else if (panel == measurePanel_ && col->allowMultiple() && !multi) {
+        auto selected = col->selectedRefs();
+        std::erase_if(selected, [&](const auto& prior) { return sameRefIdentity(prior, ref); });
+        selected.push_back(ref);
+        col->setSelectedRefs(selected);
+    } else col->addOrToggleRef(ref);
+}
+
 void MainWindow::setupCentralWorkspace() {
     centralStack_ = new QStackedWidget(this);
 
@@ -3196,8 +3359,10 @@ void MainWindow::setupCentralWorkspace() {
     connect(measurePanel_, &BlockUiDialogPanel::okRequested, this, [this] { onBlockUiCommit(false); });
     connect(measurePanel_, &BlockUiDialogPanel::applyRequested, this, [this] { onBlockUiCommit(true); });
     connect(measurePanel_, &BlockUiDialogPanel::cancelRequested, this, &MainWindow::onBlockUiCancel);
-    connect(measurePanel_, &BlockUiDialogPanel::constructSlotsUpdated, viewport3D_, &Viewport3D::setConstructionHighlights);
-    connect(featurePanel_, &BlockUiDialogPanel::constructSlotsUpdated, viewport3D_, &Viewport3D::setConstructionHighlights);
+    for (auto* panel : {measurePanel_, featurePanel_}) {
+        connect(panel, &BlockUiDialogPanel::constructSlotsUpdated, viewport3D_, &Viewport3D::setConstructionHighlights);
+        connect(panel, &BlockUiDialogPanel::directionSelectionChanged, viewport3D_, &Viewport3D::setCurrentSelection);
+    }
     connect(measurePanel_, &BlockUiDialogPanel::collectorSlotsUpdated, viewport3D_, &Viewport3D::setDualSlotHighlights);
     connect(viewport3D_, &Viewport3D::importCancelRequested, this, &MainWindow::cancelPendingImport);
     connect(viewport3D_, &Viewport3D::importErrorDetailsRequested, this, [this](const QString& error) {
@@ -3210,15 +3375,17 @@ void MainWindow::setupCentralWorkspace() {
         // The viewport handles picked sketch entities before it emits this signal.
         if (!viewport3D_->isInSketchTask()) executeCommand("UG_EDIT_DELETE");
     });
+    connect(viewport3D_, &Viewport3D::datumDisplayVisibilityChanged, this, [this] {
+        // A manual change during placement supersedes our temporary visibility.
+        winState(this).priorSketchDatumVisibility.reset();
+    });
+    connect(blockUiPanel_, &BlockUiDialogPanel::collectorActivatedEx, this, [this](const QString& key) {
+        if (isSketchPlacement(blockUiPanel_->activeCommandId())) viewport3D_->setSketchPlacementCollector(key);
+    });
     connect(viewport3D_, &Viewport3D::datumPlanePicked, this, [this](SafeTag tag, const CoordinateSystem& frame) {
-        TopoRef ref;
-        ref.bodyFeatureTag = tag;
-        ref.kind = SubshapeKind::Face;
-        ref.direction = frame.zAxis;
-        ref.exactPickPoint = frame.origin;
-        ref.hasExactPickPoint = true;
+        const auto ref = datumPlaneRef(*partDoc_, tag, frame);
         viewport3D_->setCurrentSelection({ref});
-        if (auto* col = blockUiPanel_->activeCollector()) col->addOrToggleRef(ref);
+        acceptCollectorPick(ref);
     });
     connect(viewport3D_, &Viewport3D::sketchRegionPicked, this, [this](SafeTag tag, int id, bool additive) {
         auto* panel = blockUiPanel_;
@@ -3281,6 +3448,12 @@ void MainWindow::setupCentralWorkspace() {
         if (auto* collector = blockUiPanel_->activeCollector()) collector->clearRefs();
     });
     auto showCue = [this](const StepCueState& cue) {
+        const auto& command = blockUiPanel_->activeCommandId();
+        const auto* col = blockUiPanel_->activeCollector();
+        const bool profile = command == "UG_MODELING_EXTRUDED_FEATURE" || command == "UG_MODELING_REVOLVED_FEATURE";
+        viewport3D_->setModelSketchRegionPickingAllowed(command.isEmpty() ||
+            (profile && (!col || col->slotKey() == "profile3DRefs")));
+        viewport3D_->setAdaptiveDirectionPicking(col && (col->isAdaptiveDirection() || command == "UG_DATUM_AXIS"));
         viewport3D_->setCursorPrompt(cue.stepIndex > 0 && !cue.ready
             ? QStringLiteral("%1 (%2/%3)").arg(cue.instruction).arg(cue.stepIndex).arg(cue.stepCount) : QString());
         QStringList parts;
@@ -3382,15 +3555,7 @@ void MainWindow::setupCentralWorkspace() {
     connect(viewport3D_, &Viewport3D::entityPicked, this, [this, syncPickOwner](const TopoRef& ref, bool multi) {
         if (viewport3D_->isDispatchingBoxPicks()) return;
         syncPickOwner(ref);
-        if (!blockUiPanel_->isCommandActive()) return;
-        if (auto* col = blockUiPanel_->activeCollector()) {
-            if (blockUiPanel_==measurePanel_ && col->allowMultiple() && !multi) {
-                auto selected=col->selectedRefs();
-                std::erase_if(selected,[&](const auto& prior){return sameRefIdentity(prior,ref);});
-                selected.push_back(ref);
-                col->setSelectedRefs(selected);
-            } else col->addOrToggleRef(ref);
-        }
+        acceptCollectorPick(ref, multi);
     });
 
     // Rubber-Band Box Selection -> Multi-Collectors!
@@ -3405,6 +3570,14 @@ void MainWindow::setupCentralWorkspace() {
         auto* col = blockUiPanel_->activeCollector();
         if (!col) return;
 
+        if (col->isAdaptiveDirection() || isSketchPlacement(blockUiPanel_->activeCommandId()) ||
+            blockUiPanel_->activeCommandId() == "UG_DATUM_AXIS") {
+            acceptCollectorPick(refs.front());
+            if (refs.size() == 2 && refs[0].isDirectionPoint() && refs[1].isDirectionPoint() &&
+                (col->pendingSecondPoint() || blockUiPanel_->activeCommandId() == "UG_DATUM_AXIS"))
+                acceptCollectorPick(refs[1]);
+            return;
+        }
         std::vector<TopoRef> matching;
         for (const auto& r : refs) {
             if (col->expectedKind() == SubshapeKind::Solid || r.kind == col->expectedKind()) {
@@ -3820,6 +3993,18 @@ void MainWindow::setupLeftResourceBar() {
                 col->addOrToggleRef(ref);
                 return;
             }
+            if (f && f->kind == FeatureKind::DatumAxis && col && (col->isAdaptiveDirection() || command == "UG_DATUM_AXIS")) {
+                for (const auto& d : partDoc_->activeDatums()) if (d.featureTag == f->tag) {
+                    TopoRef ref;
+                    ref.bodyFeatureTag = d.featureTag;
+                    ref.kind = SubshapeKind::Edge;
+                    ref.transientIndex = 0;
+                    ref.direction = d.csys.zAxis;
+                    viewport3D_->setCurrentSelection({ref});
+                    acceptCollectorPick(ref);
+                    return;
+                }
+            }
             if (f && f->kind == FeatureKind::DatumPlane) {
                 for (const auto& d : partDoc_->activeDatums()) if (d.featureTag == f->tag) {
                     emit viewport3D_->datumPlanePicked(d.featureTag, d.csys);
@@ -3840,7 +4025,17 @@ void MainWindow::setupLeftResourceBar() {
             if (blockUiPanel_->isCommandActive() && blockUiPanel_->activeCollector()) {
                 const auto ek = blockUiPanel_->activeCollector()->expectedKind();
                 const auto key = blockUiPanel_->activeCollector()->slotKey();
-                if ((b->isCurve && (key == "path" || ek == SubshapeKind::Edge)) ||
+                if (b->isCurve && ((isSketchPlacement(blockUiPanel_->activeCommandId()) && ek == SubshapeKind::Edge) ||
+                                   blockUiPanel_->activeCollector()->isAdaptiveDirection() || blockUiPanel_->activeCommandId() == "UG_DATUM_AXIS")) {
+                    if (b->brep.edgeCount() != 1) {
+                        blockUiPanel_->setStatusBanner("请在视口选择曲线上的一条边", true);
+                        return;
+                    }
+                    ref = b->brep.makeEdgeRef(1, b->ownerFeatureTag);
+                    ref.sceneBodyTag = b->bodyTag;
+                    viewport3D_->setCurrentSelection({ref});
+                    acceptCollectorPick(ref);
+                } else if ((b->isCurve && (key == "path" || ek == SubshapeKind::Edge)) ||
                     (b->isSheet && key == "second" && blockUiPanel_->activeCommandId() == "UG_ADM_REPLACE_FACE") ||
                     key == "source" || key == "tool" ||
                     ek == SubshapeKind::Solid || ek == SubshapeKind::Shell ||
@@ -4357,8 +4552,6 @@ void MainWindow::applyShellTheme() {
     if (brand->sizeHint().width() > 78) brand->setIcon(QIcon());
     brand->setToolTip(BrandArt::capsuleToolTipHtml(p.dark));
     brand->setFixedWidth(std::max(78, brand->sizeHint().width()));
-    topChromeWidget_->setStyleSheet(QStringLiteral("QToolButton {padding:0 4px;border:0;border-radius:3px;}"
-        "QToolButton:checked {background:%1;color:%2;}").arg(p.accentSubtle.name(), p.accentText.name()));
     selectionBar_->setStyleSheet(QStringLiteral("QLabel {color:%1;font-size:8pt;} QComboBox {min-height:0;padding:0 16px 0 4px;}")
         .arg(p.textSecondary.name()));
     for (auto* title : resourceTabs_->findChildren<QLabel*>("NavigatorTitle"))
@@ -4431,6 +4624,8 @@ void MainWindow::applyShellTheme() {
 // Workbench Switching & Multi-Body Navigator Refresh
 // ============================================================================
 void MainWindow::switchWorkbench(AppWorkbench wb) {
+    if (blockUiPanel_ && isSketchPlacement(blockUiPanel_->activeCommandId())) onBlockUiCancel();
+    if (viewport3D_) viewport3D_->clearSketchPlacementPreview();
     bool editInAssembly = parentPartDoc_ && wb != AppWorkbench::Assemblies &&
                           wb != AppWorkbench::Gateway && wb != AppWorkbench::Drafting;
     if (parentPartDoc_ && !editInAssembly) {
@@ -4519,12 +4714,11 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
     for (auto* widget : sketchSelectionControls_)
         widget->setVisible(wb != AppWorkbench::Drafting);
 
-    for (auto* btn : topChromeWidget_->findChildren<QToolButton*>()) {
-        if (btn->property("ugWorkbench").isValid()) {
-            btn->setChecked(btn->property("ugWorkbench").toInt() == static_cast<int>(wb));
-        }
+    for (const auto& [target, action] : applicationActions_) {
+        action->setChecked(target == wb);
+        action->setEnabled(wb != AppWorkbench::SketchTask);
     }
-
+    updateWindowTitleForContext();
     rebuildRibbonForWorkbench(wb);
     updateMenuBarForWidth();
 
@@ -4574,26 +4768,6 @@ void MainWindow::switchWorkbench(AppWorkbench wb) {
 
 void MainWindow::refreshAllNavigatorsAndViewport(bool fitCamera) {
     const bool dark = (themeMode_ == ThemeMode::HorizonDark);
-    // Datum-hosted sketches have no B-Rep face. Follow the datum frame before displaying its descendants.
-    for (const auto& feature : partDoc_->features()) {
-        if (!feature.ownedSketch) continue;
-        const auto& attachment = feature.ownedSketch->attachment();
-        const auto tag = attachment.hostFaceRef.bodyFeatureTag;
-        if (attachment.attachedToFace || !tag) continue;
-        for (const auto& datum : partDoc_->activeDatums()) {
-            if (datum.featureTag != tag || datum.kind != FeatureKind::DatumPlane) continue;
-            const auto& frame = attachment.frame;
-            if ((frame.origin - datum.csys.origin).lengthSq() > 1e-18 ||
-                (frame.xAxis - datum.csys.xAxis).lengthSq() > 1e-18 ||
-                (frame.zAxis - datum.csys.zAxis).lengthSq() > 1e-18) {
-                feature.ownedSketch->setPlane(datum.csys);
-                regeneratePart();
-                updateDrawingSheetsForPart();
-            }
-            break;
-        }
-    }
-
     // 1. Refresh Part Navigator Tree: Solid Bodies [N] + Sheet & Curve Bodies [M] + History
     partNavTree_->blockSignals(true);
     partNavTree_->clear();
@@ -5557,7 +5731,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     winState(this).savedAssyTransforms.clear();
 
     // PMI and sketch panels currently write live annotations or geometry during preview.
-    const bool readOnlyPreview = (isNonFeatureInteractivePanelCmd(commandId) &&
+    const bool readOnlyPreview = isSketchPlacement(commandId) || (isNonFeatureInteractivePanelCmd(commandId) &&
         !commandId.startsWith("UG_SKETCH_") && !commandId.startsWith("UG_PMI_")) ||
         commandId == QStringLiteral("UG_DATUM_CSYS");
     previewUndoMark_ = readOnlyPreview ? 0 :
@@ -5570,7 +5744,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     }
 
     const auto* cmd = CommandRegistry::findById(commandId);
-    const QString title = cmd ? cmd->titleZh : commandId;
+    const QString title = commandId == "UG_SKETCH_CREATE" ? QStringLiteral("创建草图") : cmd ? cmd->titleZh : commandId;
     blockUiPanel_->beginCommand(commandId, title, editFeatureTag);
     blockUiPanel_->setExpressionContext(&partDoc_->expressions());
     blockUiPanel_->setVisible(true);
@@ -5738,16 +5912,95 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
         blockUiPanel_->setStatusBanner(pattern ? "选择草图曲线，留空时阵列全部非构造曲线" : "点击要移动或旋转的草图曲线");
         return;
     }
-    if (commandId == "UG_SKETCH_REATTACH") {
-        auto* g = blockUiPanel_->addBlockGroup("草图支承平面");
-        featureSelector(blockUiPanel_, g, "sketchIdx", "已有草图", *partDoc_, editFeatureTag, false);
-        auto* mode = blockUiPanel_->addEnumCombo(g, "planePreset", "新平面", {"XY", "YZ", "ZX", "所选平面或基准面"});
-        auto* col = blockUiPanel_->addCollector(g, "hostFace", "选择上游平面或基准面", SubshapeKind::Face, false);
-        connect(col, &SelectionCollectorWidget::selectionModified, col, [mode, col] {
-            if (!col->selectedRefs().empty()) mode->setCurrentIndex(3);
+    if (isSketchPlacement(commandId)) {
+        if (!viewport3D_->isDatumDisplayVisible()) {
+            viewport3D_->setDatumDisplayVisible(true);
+            winState(this).priorSketchDatumVisibility = false;
+        }
+        auto* panel = blockUiPanel_;
+        const bool create = commandId == "UG_SKETCH_CREATE";
+        const QString hostKey = create ? "hostPlane" : "hostFace";
+        auto* g = panel->addBlockGroup(create ? "草图类型" : "草图支承平面");
+        QComboBox* type = nullptr;
+        QComboBox* mode = nullptr;
+        if (create) {
+            type = panel->addEnumCombo(g, "sketchType", "类型", {"在平面上", "基于路径"});
+            type->setObjectName("sketchType");
+            g = panel->addBlockGroup("草图平面", "planeGroup");
+            mode = panel->addEnumCombo(g, "planeMethod", "平面方法",
+                {"自动判断", "XC-YC 平面 (顶)", "YC-ZC 平面 (右)", "XC-ZC 平面 (前)"});
+            mode->setObjectName("planeMethod");
+            panel->setFooterButton(BlockUiDialogPanel::FooterButton::Apply, "应用", "确认放置并进入草图绘制");
+        } else {
+            featureSelector(panel, g, "sketchIdx", "已有草图", *partDoc_, editFeatureTag, false);
+            mode = panel->addEnumCombo(g, "planePreset", "新平面", {"XY", "YZ", "ZX", "所选平面或基准面"});
+        }
+        auto* host = panel->addCollector(g, hostKey, "选择平面或基准面", SubshapeKind::Face, false);
+        panel->setCollectorOptional(hostKey, true);
+        const int pickedMode = create ? 0 : 3;
+        connect(host, &SelectionCollectorWidget::selectionModified, mode, [mode, host, pickedMode] {
+            if (!host->selectedRefs().empty()) mode->setCurrentIndex(pickedMode);
         });
-        if (!preSelection.empty() && pickedPlane(*partDoc_, preSelection.front())) col->setSelectedRefs({preSelection.front()});
-        blockUiPanel_->setStatusBanner("选择新的草图平面，确定后重新生成下游特征");
+        connect(mode, &QComboBox::currentIndexChanged, host, [this, host, pickedMode, hostKey](int index) {
+            if (index == pickedMode) return;
+            const QSignalBlocker guard(host);
+            host->clearRefs();
+            viewport3D_->clearSelection();
+            blockUiPanel_->activateCollector(hostKey);
+            onBlockUiPreviewChanged();
+        });
+        panel->addToggle(g, "flipNormal", "反向平面法向")->setObjectName("flipNormal");
+        if (create) {
+            auto* path = panel->addBlockGroup("路径位置", "pathGroup");
+            panel->addCollector(path, "pathEdge", "选择路径曲线或三维边", SubshapeKind::Edge, false,
+                                SlotRole::Primary, 0);
+            auto* percent = panel->addExpressionField(path, "pathPercent", "弧长位置", "0", "%");
+            percent->setObjectName("pathPercent");
+            static_cast<ExpressionSpinEdit*>(percent)->setRange(0, 100);
+            panel->addToggle(path, "pathFlipNormal", "反向路径法向")->setObjectName("pathFlipNormal");
+        }
+        auto* axes = panel->addBlockGroup(create ? "草图方向与原点" : "草图方向");
+        panel->addEnumCombo(axes, "refAxisMode", "参考方向轴",
+            {"水平参考 (X 轴)", "竖直参考 (Y 轴)"})->setObjectName("refAxisMode");
+        auto* direction = panel->addCollector(axes, "refDirection", "参考方向 (面 / 圆 / 边 / 轴 / 两点，可选)",
+                                               SubshapeKind::Edge, false, SlotRole::Secondary, 1);
+        direction->setAdaptiveDirection(true);
+        panel->setCollectorSelectionFilter("refDirection", SelectionFilterKind::NoFilter);
+        panel->setCollectorOptional("refDirection", true);
+        panel->addToggle(axes, "flipRefAxis", "反向参考轴")->setObjectName("flipRefAxis");
+        if (create) {
+            panel->addExpressionField(axes, "inPlaneAngleDeg", "平面内旋转角", "0", "°")->setObjectName("inPlaneAngleDeg");
+            auto* origin = panel->addEnumCombo(axes, "originMode", "原点位置", {"平面默认原点", "指定点 / 顶点圆心"});
+            origin->setObjectName("originMode");
+            panel->addCollector(axes, "originRef", "选择原点参考 (顶点或圆弧边)", SubshapeKind::Vertex, false);
+            panel->setCollectorOptional("originRef", true);
+            panel->addExpressionField(axes, "originOffsetU", "原点偏置 U", "0", "mm")->setObjectName("originOffsetU");
+            panel->addExpressionField(axes, "originOffsetV", "原点偏置 V", "0", "mm")->setObjectName("originOffsetV");
+
+            auto showType = [panel](int index) {
+                panel->beginBatchUpdate();
+                panel->setGroupVisible("planeGroup", index == 0);
+                panel->setGroupVisible("pathGroup", index == 1);
+                panel->endBatchUpdate();
+                panel->activateCollector(index == 0 ? "hostPlane" : "pathEdge");
+            };
+            connect(type, &QComboBox::currentIndexChanged, type, showType);
+            connect(origin, &QComboBox::currentIndexChanged, origin, [panel](int index) {
+                panel->setFieldRowVisible("originRef", index == 1);
+                if (index == 1) panel->activateCollector("originRef");
+            });
+            auto reset = [panel, showType] {
+                panel->setFieldRowVisible("originRef", false);
+                showType(0);
+            };
+            connect(panel, &BlockUiDialogPanel::resetRequested, type, reset);
+            reset();
+        }
+        if (!preSelection.empty() && pickedPlane(*partDoc_, preSelection.front()))
+            host->setSelectedRefs({preSelection.front()});
+        panel->activateCollector(host->selectedRefs().empty() ? hostKey : QStringLiteral("refDirection"));
+        viewport3D_->setFocus();
+        onBlockUiPreviewChanged();
         return;
     }
 
@@ -5866,6 +6119,8 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
             else
                 configureShapePanel(*kind, existingPj, editFeatureTag ? existingRefs : preSelection);
         }
+        // Panel construction suppressed the activation signals. Apply the final pickup mode now.
+        if (auto* active = blockUiPanel_->activeCollector()) blockUiPanel_->activateCollector(active->slotKey());
         viewport3D_->setDualSlotHighlights(blockUiPanel_->slotRefsByIndex(0), blockUiPanel_->slotRefsByIndex(1));
         const auto* primary = partDoc_->primarySolidBody();
         if (primary && primary->brep.faceCount() > 200)
@@ -6177,11 +6432,31 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
     }
     else if (commandId == "UG_DATUM_AXIS") {
         auto* g = blockUiPanel_->addBlockGroup("参数化基准轴 (Datum Axis)");
-        auto* c1 = blockUiPanel_->addCollector(g, "ref1", "圆柱孔壁 / 圆边 / 平面1 / 起点 (橙色)", SubshapeKind::Face, false);
-        auto* c2 = blockUiPanel_->addCollector(g, "ref2", "相交平面2 / 终点 (竹青色，可选)", SubshapeKind::Face, false);
-        if (!preSelection.empty()) c1->setSelectedRefs({preSelection.front()});
-        (void)c2;
-        blockUiPanel_->addEnumCombo(g, "axisPreset", "默认轴向", {"ZC 轴", "XC 轴", "YC 轴", "当前工具栏矢量方向"}, 0);
+        auto* c1 = blockUiPanel_->addCollector(g, "ref1", "面 / 圆 / 边 / 基准轴 / 起点", SubshapeKind::Face, false);
+        auto* c2 = blockUiPanel_->addCollector(g, "ref2", "相交平面或终点 (可选)", SubshapeKind::Face, false);
+        connect(c1, &SelectionCollectorWidget::selectionModified, c2, [c1,c2] {
+            if (c1->selectedRefs().empty()) c2->clearRefs();
+        });
+        blockUiPanel_->setCollectorOptional("ref1", true); // A preset alone also defines an axis.
+        for (auto key : {"ref1", "ref2"}) blockUiPanel_->setCollectorSelectionFilter(key, SelectionFilterKind::NoFilter);
+        blockUiPanel_->setExtraReadyGate([this, c1, c2]() -> std::optional<QString> {
+            if (c1->selectedRefs().empty()) return {};
+            auto refs = c1->selectedRefs();
+            if (!c2->selectedRefs().empty()) refs.push_back(c2->selectedRefs().front());
+            if (refs.size() == 1 && refs.front().isDirectionPoint()) return "已选参考起点，请继续选择第 2 个点以建立方向向量";
+            if (!datumAxisFromRefs(*partDoc_, refs).valid) return "请选择两个不同点或两个相交平面";
+            return {};
+        });
+        const auto& initial = editFeatureTag ? existingRefs : preSelection;
+        if (!initial.empty()) acceptCollectorPick(initial.front());
+        if (initial.size() == 2 && blockUiPanel_->activeCollector() == c2) acceptCollectorPick(initial.back());
+        auto* preset = blockUiPanel_->addEnumCombo(g, "axisPreset", "默认轴向",
+            {"ZC 轴", "XC 轴", "YC 轴", "当前工具栏矢量方向"}, 0);
+        connect(preset, &QComboBox::currentIndexChanged, c1, [this, c1, c2] {
+            c2->clearRefs();
+            c1->clearRefs();
+            blockUiPanel_->activateCollector("ref1");
+        });
     }
     else if (commandId == "UG_DATUM_CSYS") {
         auto& st = winState(this);
@@ -6223,7 +6498,10 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
 
         int defaultMethod = 0;
         if (editFeatureTag == kNullTag) {
-            if (preSelection.size() == 2 &&
+            if ((preSelection.size() == 1 || preSelection.size() == 2) &&
+                std::ranges::all_of(preSelection, [](const auto& r){ return r.isDirectionPoint(); })) {
+                defaultMethod = 1;
+            } else if (preSelection.size() == 2 &&
                 preSelection[0].kind == SubshapeKind::Edge &&
                 preSelection[1].kind == SubshapeKind::Edge) {
                 defaultMethod = 2;
@@ -6258,12 +6536,14 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
             defaultMethod);
 
         auto* gRefs = blockUiPanel_->addBlockGroup("几何参考拾取", "csysRefsGroup");
-        auto* cZ = blockUiPanel_->addCollector(gRefs, "csysZRef", "ZC 法向 (平面 / 圆柱面 / 边)", SubshapeKind::Face, false, SlotRole::Primary, 0);
+        auto* cZ = blockUiPanel_->addCollector(gRefs, "csysZRef", "ZC 法向 (自适应：面法向 / 回转轴 / 圆法向 / 边 / 两点)", SubshapeKind::Face, false, SlotRole::Primary, 0);
+        cZ->setAdaptiveDirection(true);
         blockUiPanel_->setCollectorSelectionFilter("csysZRef", SelectionFilterKind::NoFilter);
         auto* cOrig = blockUiPanel_->addCollector(gRefs, "csysOriginRef", "原点位置 (点/圆心，可选)", SubshapeKind::Vertex, false, SlotRole::Construct, 2);
         blockUiPanel_->setCollectorOptional("csysOriginRef", true);
         blockUiPanel_->setCollectorSelectionFilter("csysOriginRef", SelectionFilterKind::NoFilter);
-        auto* cXHint = blockUiPanel_->addCollector(gRefs, "csysXHintRef", "XC 参考方向 (边/面，可选)", SubshapeKind::Edge, false, SlotRole::Secondary, 1);
+        auto* cXHint = blockUiPanel_->addCollector(gRefs, "csysXHintRef", "XC 参考方向 (自适应：面法向 / 圆法向 / 边 / 两点，可选)", SubshapeKind::Edge, false, SlotRole::Secondary, 1);
+        cXHint->setAdaptiveDirection(true);
         blockUiPanel_->setCollectorOptional("csysXHintRef", true);
         blockUiPanel_->setCollectorSelectionFilter("csysXHintRef", SelectionFilterKind::NoFilter);
 
@@ -6288,7 +6568,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
 
         {
             QSignalBlocker initBlk(blockUiPanel_);
-            if (defaultMethod == 1 && !preSelection.empty()) cZ->setSelectedRefs({preSelection[0]});
+            if (defaultMethod == 1 && !preSelection.empty()) cZ->setSelectedRefs(preSelection);
             else if (defaultMethod == 2 && preSelection.size() >= 2) {
                 cL1->setSelectedRefs({preSelection[0]});
                 cL2->setSelectedRefs({preSelection[1]});
@@ -6425,7 +6705,7 @@ void MainWindow::openBlockUiForCommand(const QString& commandId, SafeTag editFea
             blockUiPanel_->setFieldRowVisible("oz", m == 0);
             blockUiPanel_->endBatchUpdate();
 
-            if (m == 1) blockUiPanel_->activateCollector(cZ->selectedRefs().empty() ? "csysZRef" : "csysOriginRef");
+            if (m == 1) blockUiPanel_->activateCollector(cZ->selectedRefs().empty() || cZ->pendingSecondPoint() ? "csysZRef" : "csysOriginRef");
             else if (m == 2) blockUiPanel_->activateCollector(cL1->selectedRefs().empty() ? "csysLine1Ref" : "csysLine2Ref");
             else if (m == 3) blockUiPanel_->activateCollector("csysTriRefs");
             else if (m == 4) blockUiPanel_->activateCollector(cP0->selectedRefs().empty() ? "csysPt0Ref" : (cP1->selectedRefs().empty() ? "csysPt1Ref" : "csysPt2Ref"));
@@ -7449,7 +7729,11 @@ void MainWindow::configureModelingPanel(FeatureKind kind, const json& pj, const 
         if (!editing) for (auto [tag, id] : picked) if (tag == skTag) ids << QString::number(id);
         auto* regions = panel->addTextField(g, "sketchRegionIds", QStringLiteral("草图区域编号"), ids.join(','));
         regions->setPlaceholderText("留空使用整个草图，Ctrl 点选多个区域");
-        std::vector<TopoRef> profile, stop;
+        std::vector<TopoRef> profile, stop, axisRefs;
+        if (!extrude && editing && pj.contains("axisRefIndex")) {
+            const auto first = std::min(pj.at("axisRefIndex").get<size_t>(), refs.size());
+            axisRefs.assign(refs.begin() + first, refs.end());
+        }
         bool stopInRefs = false;
         if (editing && extrude && pj.value("limitType", 0) == 4) {
             int faceIndex = pj.value("untilFaceIndex", 0);
@@ -7469,7 +7753,7 @@ void MainWindow::configureModelingPanel(FeatureKind kind, const json& pj, const 
             }
         }
         if ((!editing && ids.empty()) || pj.value("usePicked3DProfile", false)) {
-            for (auto it = refs.begin(); it != refs.end() - (stopInRefs ? 1 : 0); ++it)
+            for (auto it = refs.begin(); it != refs.end() - (stopInRefs ? 1 : 0) - axisRefs.size(); ++it)
                 if (it->kind == SubshapeKind::Face || it->kind == SubshapeKind::Edge) profile.push_back(*it);
         }
         auto* col = collector("profile3DRefs", "三维平面或边环 (可选)", SubshapeKind::Face, true, profile);
@@ -7506,7 +7790,25 @@ void MainWindow::configureModelingPanel(FeatureKind kind, const json& pj, const 
         } else {
             const Vec3 defaultAxis = sketches->currentData().isValid() || !profile.empty() ? Vec3{0,1,0} : Vec3{0,0,1};
             const auto axis = jsonVec3(pj.value("axisDirection", json::array()), defaultAxis);
-            combo("axisPreset", "旋转轴", {"YC 轴", "XC 轴", "ZC 轴"}, axis.x == 1 ? 1 : axis.z == 1 ? 2 : 0);
+            auto* preset = combo("axisPreset", "旋转轴", {"YC 轴", "XC 轴", "ZC 轴", "自定义参考轴 (视口自适应拾取)"},
+                                 axis.x == 1 ? 1 : axis.z == 1 ? 2 : 0);
+            auto* axisCol = collector("axisRef", "参考轴 (面 / 圆柱孔 / 圆 / 边 / 两点)", SubshapeKind::Edge, false, {});
+            axisCol->setAdaptiveDirection(true);
+            panel->setCollectorSelectionFilter("axisRef", SelectionFilterKind::NoFilter);
+            axisCol->setSelectedRefs(axisRefs);
+            auto chooseAxis = [panel, axisCol](int index) {
+                panel->setCollectorOptional("axisRef", index != 3);
+                if (index != 3) axisCol->clearRefs();
+                panel->activateCollector(index == 3 ? "axisRef" : "profile3DRefs");
+            };
+            connect(preset, &QComboBox::currentIndexChanged, axisCol, chooseAxis);
+            connect(axisCol, &SelectionCollectorWidget::selectionModified, preset, [preset, axisCol] {
+                if (!axisCol->selectedRefs().empty()) preset->setCurrentIndex(3);
+            });
+            connect(panel, &BlockUiDialogPanel::resetRequested, preset, [preset, chooseAxis] {
+                chooseAxis(preset->currentIndex());
+            });
+            chooseAxis(preset->currentIndex());
             field("endAngleDeg", "旋转角度", "360", "°");
         }
         combo("booleanMode", "布尔运算", {"无 (新建独立体)", "求和", "求差", "求交"},
@@ -7845,8 +8147,22 @@ Result<BrepBody> MainWindow::evaluateModelingPanel(FeatureKind kind, FeatureReco
         } else {
             number("endAngleDeg");
             const auto axis = index("axisPreset");
-            const Vec3 dir = axis == 1 ? Vec3{1,0,0} : axis == 2 ? Vec3{0,0,1} : Vec3{0,1,0};
-            pj["axisDirection"] = vec3Arr(dir);
+            if (axis == 3) {
+                const auto selected = refs("axisRef");
+                if (selected.size() == 1 && selected.front().isDirectionPoint())
+                    return invalid("已选参考起点，请继续选择第 2 个点以建立方向向量");
+                const auto resolved = referenceDirection(inputs, selected);
+                if (!resolved.valid) return invalid("请选择面、圆、边、基准轴或两个不同的点作为旋转轴");
+                pj["axisRefIndex"] = rec.topoRefs.size();
+                append(selected);
+                pj["axisOrigin"] = vec3Arr(resolved.anchorWorld);
+                pj["axisDirection"] = vec3Arr(resolved.unitDir);
+            } else {
+                if (pj.contains("axisRefIndex")) pj.erase("axisOrigin");
+                pj.erase("axisRefIndex");
+                const Vec3 dir = axis == 1 ? Vec3{1,0,0} : axis == 2 ? Vec3{0,0,1} : Vec3{0,1,0};
+                pj["axisDirection"] = vec3Arr(dir);
+            }
         }
         if (boolean || limit == 2 || limit == 3) {
             auto* host = picked3D ? hostFor(profile.front()) : inputs.primarySolidBody();
@@ -8093,7 +8409,7 @@ Result<BrepBody> MainWindow::evaluateModelingPanel(FeatureKind kind, FeatureReco
     // Use the same regeneration code for preview and commit, including feature material deltas and topology naming.
     // A new, standalone swept tool with its own default section has no host geometry.
     const int limit=pj.value("limitType",0);
-    const bool standalone=!outRecord && !editing && input && input->kind==FeatureKind::Sketch &&
+    const bool standalone=!outRecord && !editing && input && input->kind==FeatureKind::Sketch && !pj.contains("axisRefIndex") &&
         (kind==FeatureKind::Revolve || (kind==FeatureKind::Extrude && limit<=1));
     PartDocument preview=standalone ? PartDocument("preview") : isolatedModelingHistory(*partDoc_);
     if (standalone) preview.expressions()=partDoc_->expressions();
@@ -8150,7 +8466,7 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
         cid == "UG_SMD_CLOSED_CORNER") return evaluateSheetMetalPanel(cid, outRecord);
     FeatureRecord rec;
     rec.tag = blockUiPanel_->editingFeatureTag();
-    if (!rec.tag && (outRecord || cid != "UG_EDIT_MOVE_OBJECT")) rec.tag = partDoc_->allocateTag();
+    if (!rec.tag && (outRecord || (cid != "UG_EDIT_MOVE_OBJECT" && cid != "UG_DATUM_AXIS"))) rec.tag = partDoc_->allocateTag();
 
     const SceneBodyObject* targetObj = partDoc_->primarySolidBody();
     const BrepBody* targetBrep = targetObj ? &targetObj->brep : nullptr;
@@ -8838,33 +9154,16 @@ Result<BrepBody> MainWindow::evaluateCurrentBlockUiPreview(FeatureRecord* outRec
 
         const auto r1 = blockUiPanel_->collectorRefs("ref1");
         const auto r2 = blockUiPanel_->collectorRefs("ref2");
-        if (!r1.empty() && !r2.empty() && targetBrep) {
-            if (r1.front().kind == SubshapeKind::Face && r2.front().kind == SubshapeKind::Face) {
-                const auto fi1 = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r1.front())));
-                const auto fi2 = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r2.front())));
-                const Vec3 crossDir = fi1.outwardNormal.cross(fi2.outwardNormal);
-                if (crossDir.lengthSq() > 1e-6) {
-                    dir = crossDir.normalized();
-                    origin = (fi1.centroid + fi2.centroid) * 0.5;
-                }
-            } else {
-                const Vec3 pA = r1.front().hasExactPickPoint ? r1.front().exactPickPoint : r1.front().centroid;
-                const Vec3 pB = r2.front().hasExactPickPoint ? r2.front().exactPickPoint : r2.front().centroid;
-                if ((pB - pA).lengthSq() > 1e-6) {
-                    origin = pA;
-                    dir = (pB - pA).normalized();
-                }
-            }
-        } else if (!r1.empty() && targetBrep) {
-            if (r1.front().kind == SubshapeKind::Face) {
-                const auto fi = targetBrep->inspectFace(std::max(1, targetBrep->resolveFaceRef(r1.front())));
-                origin = fi.localFrame.origin;
-                dir = fi.localFrame.zAxis.normalized();
-            } else if (r1.front().kind == SubshapeKind::Edge) {
-                const auto ei = targetBrep->inspectEdge(std::max(1, targetBrep->resolveEdgeRef(r1.front())));
-                origin = (ei.kind == AnalyticCurveKind::Circle) ? ei.centerPt : ei.midPt;
-                dir = (ei.kind == AnalyticCurveKind::Circle) ? ei.axisDir.normalized() : ei.midTangent.normalized();
-            }
+        if (!r1.empty()) {
+            rec.topoRefs = r1;
+            if (!r2.empty()) rec.topoRefs.push_back(r2.front());
+            for (const auto& r : rec.topoRefs) addParent(rec, r.bodyFeatureTag);
+            const auto axis = datumAxisFromRefs(*partDoc_, rec.topoRefs);
+            if (!axis.valid) return Result<BrepBody>::failure(ErrorCode::InvalidInput,
+                r1.front().isDirectionPoint() ? "已选参考起点，请继续选择第 2 个点以建立方向向量" :
+                                               "请选择有效方向或两个相交平面");
+            origin = axis.anchorWorld;
+            dir = axis.unitDir;
         }
         const CoordinateSystem csys = makeOrthonormalCsysFromOriginAndZ(origin, dir);
         rec.paramsJson = csysJson(csys).dump();
@@ -9598,11 +9897,42 @@ void MainWindow::updateEngineeringDiagnostic(const QString& id) {
     panel->setInfoBoxHtml("diagnostic", reports.join("<hr>"));
 }
 
+void MainWindow::endSketchPlacement() {
+    viewport3D_->clearSketchPlacementPreview();
+    viewport3D_->setSketchPlacementCollector({});
+    viewport3D_->setDualSlotHighlights({}, {});
+    if (const auto prior = std::exchange(winState(this).priorSketchDatumVisibility, std::nullopt))
+        viewport3D_->setDatumDisplayVisible(*prior);
+}
+
 void MainWindow::onBlockUiPreviewChanged() {
     if (!blockUiPanel_ || !blockUiPanel_->isCommandActive()) return;
     const QString cid = blockUiPanel_->activeCommandId();
     const SceneBodyObject* targetObj = partDoc_->primarySolidBody();
     const BrepBody* targetBrep = targetObj ? &targetObj->brep : nullptr;
+
+    if (isSketchPlacement(cid)) {
+        const auto input = sketchPlacementFromPanel(blockUiPanel_, *partDoc_);
+        const QString error = input.result.ok() ? QString{} : QString::fromStdString(input.result.message);
+        blockUiPanel_->setExtraReadyGate([error]() -> std::optional<QString> {
+            if (!error.isEmpty()) return error;
+            return {};
+        });
+        if (!input.result.ok()) {
+            viewport3D_->clearSketchPlacementPreview();
+            blockUiPanel_->setReadyCue("请检查草图放置条件", "[Esc] 取消");
+            blockUiPanel_->setStatusBanner(QString::fromStdString(input.result.message), true);
+            return;
+        }
+        viewport3D_->setSketchPlacementPreview(input.result.value->frame);
+        viewport3D_->setDualSlotHighlights(blockUiPanel_->collectorRefs(cid == "UG_SKETCH_REATTACH" ?
+            "hostFace" : blockUiPanel_->enumIndex("sketchType") ? "pathEdge" : "hostPlane"),
+            blockUiPanel_->collectorRefs("refDirection"));
+        const QString hint = cid == "UG_SKETCH_CREATE" ? "点击【确定】进入草图绘制" : "点击【确定】更新草图及下游特征";
+        blockUiPanel_->setReadyCue(input.summary, hint);
+        blockUiPanel_->setStatusBanner(input.summary + " · " + hint);
+        return;
+    }
 
     if (isEngineeringDiagnostic(cid)) {
         updateEngineeringDiagnostic(cid);
@@ -10008,9 +10338,19 @@ void MainWindow::onBlockUiPreviewChanged() {
     // 8b. Multi-Method Datum CSYS Live Triad Preview + Dynamic 3D Handle Sync
     if (cid == "UG_DATUM_CSYS") {
         viewport3D_->clearPreviewBody();
-        QString statusNote;
+        QString statusNote, directionError;
         const CoordinateSystem solved = solveDatumCsysFromPanel(
-            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_, &statusNote);
+            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_, &statusNote, &directionError);
+        blockUiPanel_->setExtraReadyGate([directionError]() -> std::optional<QString> {
+            if (!directionError.isEmpty()) return directionError;
+            return {};
+        });
+        if (!directionError.isEmpty()) {
+            viewport3D_->clearPreviewCsys();
+            viewport3D_->setWcsDynamicsActive(false);
+            blockUiPanel_->setStatusBanner(directionError, !blockUiPanel_->collectorRefs("csysZRef").empty());
+            return;
+        }
         SafeTag previewEditTag = blockUiPanel_->editingFeatureTag();
         if (previewEditTag == kNullTag && currentWorkbench_ != AppWorkbench::Assemblies &&
             blockUiPanel_->enumIndex("csysTarget") == 0) {
@@ -10073,7 +10413,8 @@ void MainWindow::onBlockUiPreviewChanged() {
             (cid == "UG_MODELING_SUBTRACT");
         if (editsSheetMetalLive(cid)) viewport3D_->clearPreviewBody();
         else viewport3D_->setPreviewBody(*res.value, isSub);
-        if (previewFailed_) blockUiPanel_->setStatusBanner({});
+        if (previewFailed_ || cid == "UG_DATUM_AXIS" || cid == "UG_MODELING_REVOLVED_FEATURE")
+            blockUiPanel_->setStatusBanner({});
     } else {
         viewport3D_->clearPreviewBody();
         blockUiPanel_->setStatusBanner(QString::fromStdString(res.message), true);
@@ -10084,43 +10425,32 @@ void MainWindow::onBlockUiPreviewChanged() {
 bool MainWindow::applySketchPanel(const QString& command) {
     auto fail = [this](const QString& message) { blockUiPanel_->setStatusBanner(message, true); return false; };
     if (command == "UG_SKETCH_REATTACH") {
+        const auto input = sketchPlacementFromPanel(blockUiPanel_, *partDoc_);
+        if (!input.result.ok()) return fail(QString::fromStdString(input.result.message));
         auto* feature = partDoc_->findFeature(selectedFeature(blockUiPanel_, "sketchIdx"));
-        if (!feature || !feature->ownedSketch) return fail("请选择已有草图");
-        const int preset = blockUiPanel_->enumIndex("planePreset");
-        SketchPlaneAttachment attachment;
-        attachment.frame = preset == 1 ? CoordinateSystem::worldYZ() :
-                           preset == 2 ? CoordinateSystem::worldZX() : CoordinateSystem::worldXY();
-        if (preset == 3) {
-            const auto refs = blockUiPanel_->collectorRefs("hostFace");
-            if (refs.empty()) return fail("请选择平面或基准面");
-            const auto plane = pickedPlane(*partDoc_, refs.front());
-            const auto host = partDoc_->findFeature(refs.front().bodyFeatureTag ? refs.front().bodyFeatureTag : refs.front().sceneBodyTag);
-            if (!plane || !host || host->timestampOrder >= feature->timestampOrder)
-                return fail("支承面必须来自草图之前的平面特征");
-            attachment = {host->kind != FeatureKind::DatumPlane, refs.front(), *plane};
-            attachment.hostFaceRef.bodyFeatureTag = host->tag;
-        }
-        const auto old = feature->ownedSketch->attachment();
-        const auto parents = feature->parentTags;
+        const auto before = partDoc_->serializeForUndoMark();
+        auto params = json::parse(feature->paramsJson, nullptr, false);
+        if (!params.is_object()) params = json::object();
         const auto oldRefs = feature->topoRefs;
-        partDoc_->pushUndoMark("重附着草图");
-        if (old.attachedToFace || old.hostFaceRef.bodyFeatureTag) {
-            std::erase(feature->parentTags, old.hostFaceRef.bodyFeatureTag);
-            std::erase_if(feature->topoRefs, [&](const TopoRef& ref) { return sameRefIdentity(ref, old.hostFaceRef); });
+        const auto parents = feature->parentTags;
+        const auto& oldHost = feature->ownedSketch->attachment().hostFaceRef;
+        if (params.contains("sketchPlacement")) {
+            for (const auto& ref : oldRefs) std::erase(feature->parentTags, ref.bodyFeatureTag);
+            feature->topoRefs.clear();
+        } else if (oldHost.bodyFeatureTag) {
+            std::erase(feature->parentTags, oldHost.bodyFeatureTag);
+            std::erase_if(feature->topoRefs, [&](const TopoRef& ref) { return sameRefIdentity(ref, oldHost); });
         }
-        feature->ownedSketch->attachment() = attachment;
-        if (attachment.hostFaceRef.bodyFeatureTag) {
-            addParent(*feature, attachment.hostFaceRef.bodyFeatureTag);
-            feature->topoRefs.push_back(attachment.hostFaceRef);
-        }
+        params["sketchPlacement"] = input.params;
+        feature->topoRefs.insert(feature->topoRefs.begin(), input.refs.begin(), input.refs.end());
+        for (const auto& ref : input.refs) addParent(*feature, ref.bodyFeatureTag);
         std::string error;
-        if (regeneratePart(&error) != ErrorCode::Ok) {
-            feature->ownedSketch->attachment() = old;
+        if (partDoc_->updateFeatureAtomic(feature->tag, params.dump(), &error) != ErrorCode::Ok) {
             feature->parentTags = parents;
             feature->topoRefs = oldRefs;
-            regeneratePart();
             return fail(QString::fromStdString(error));
         }
+        partDoc_->undoManager().setMark(UndoVisibility::VisibleToUser, "重附着草图", before);
         updateDrawingSheetsForPart();
         return true;
     }
@@ -10280,6 +10610,11 @@ void MainWindow::discardPreviewMark() {
 
 void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     const QString committedCmd = blockUiPanel_->activeCommandId();
+    if (auto* pending = blockUiPanel_->pendingDirection()) {
+        blockUiPanel_->activateCollector(pending->slotKey());
+        blockUiPanel_->setStatusBanner("已选第 1 个参考点，请继续选择第 2 个点建立方向向量（或清除参考方向）", true);
+        return;
+    }
     if (committedCmd == "UG_ANALYZE_MEASURE") {
         if (keepDialogOpen) measureController_->apply();
         else measureController_->end();
@@ -10303,8 +10638,13 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     const SafeTag editingTag = blockUiPanel_->editingFeatureTag();
 
     if (committedCmd == "UG_DATUM_CSYS") {
+        QString directionError;
         const CoordinateSystem solved = solveDatumCsysFromPanel(
-            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_);
+            blockUiPanel_, winState(this), *partDoc_, assyDoc_.get(), currentWorkbench_, nullptr, &directionError);
+        if (!directionError.isEmpty()) {
+            blockUiPanel_->setStatusBanner(directionError, true);
+            return;
+        }
         const int targetMode = blockUiPanel_->enumIndex("csysTarget");
         viewport3D_->clearPreviewCsys();
         viewport3D_->setWcsDynamicsActive(false);
@@ -10333,6 +10673,10 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
             const std::string pj = json{{"csys", csysJson(solved)}}.dump();
             partDoc_->undoManager().recordAction("UG_DATUM_CSYS", pj);
             partDoc_->setPrimaryDatumCsysFrame(solved);
+            if (std::ranges::any_of(partDoc_->features(), [](const auto& f) { return f.ownedSketch != nullptr; })) {
+                regeneratePart();
+                updateDrawingSheetsForPart();
+            }
             viewport3D_->setWcsFrame(solved);
             markTabDirty(activeDocTabIndex_);
         } else if (targetMode == 1) {
@@ -10372,6 +10716,40 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
         return;
     }
 
+    if (committedCmd == "UG_SKETCH_CREATE") {
+        const auto input = sketchPlacementFromPanel(blockUiPanel_, *partDoc_);
+        if (!input.result.ok()) {
+            viewport3D_->clearSketchPlacementPreview();
+            blockUiPanel_->setStatusBanner(QString::fromStdString(input.result.message), true);
+            return;
+        }
+        endSketchPlacement();
+        viewport3D_->clearSelection();
+        partDoc_->pushUndoMark("创建草图");
+        FeatureRecord sketch;
+        sketch.tag = partDoc_->allocateTag();
+        sketch.kind = FeatureKind::Sketch;
+        sketch.name = QString("草图 (%1)").arg(partDoc_->features().size()).toStdString();
+        sketch.ownedSketch = std::make_shared<Sketch>(input.result.value->frame);
+        sketch.ownedSketch->attachment() = *input.result.value;
+        sketch.paramsJson = json{{"sketchPlacement", input.params}}.dump();
+        sketch.topoRefs = input.refs;
+        for (const auto& ref : sketch.topoRefs) addParent(sketch, ref.bodyFeatureTag);
+        const SafeTag newTag = partDoc_->addFeature(std::move(sketch), false);
+        markTabDirty(activeDocTabIndex_);
+
+        // Apply has the same one-shot transition as OK for a new sketch.
+        blockUiPanel_->clearPanel();
+        blockUiPanel_->setVisible(false);
+        viewport3D_->setCursorPrompt({});
+        switchWorkbench(AppWorkbench::SketchTask);
+        viewport3D_->enterSketchTask(partDoc_->findFeature(newTag)->ownedSketch.get(), newTag);
+        viewport3D_->setSketchTool(SketchInteractiveTool::ProfileContinuous);
+        refreshAllNavigatorsAndViewport(false);
+        setStatusPrompt("已进入草图任务环境 — 可直接绘制轮廓，完成后点击左上角【完成草图】");
+        return;
+    }
+
     // Handle Non-Feature Interactive Panels on Commit (OK / Apply)
     if (isNonFeatureInteractivePanelCmd(committedCmd)) {
         if (isAssemblyDesignPanel(committedCmd)) {
@@ -10386,6 +10764,7 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
         } else if (committedCmd == "UG_SKETCH_PATTERN" || committedCmd == "UG_SKETCH_MOVE_CURVE" ||
             committedCmd == "UG_SKETCH_REATTACH") {
             if (!applySketchPanel(committedCmd)) return;
+            if (committedCmd == "UG_SKETCH_REATTACH") endSketchPlacement();
             if (viewport3D_->isInSketchTask() && !keepDialogOpen)
                 viewport3D_->setSketchTool(SketchInteractiveTool::SelectAndDrag);
         }
@@ -10553,8 +10932,8 @@ void MainWindow::onBlockUiCommit(bool keepDialogOpen) {
     } else if (editingTag != kNullTag) {
         auto* existing = partDoc_->findFeature(editingTag);
         if (!existing) return reject("编辑的特征已失效");
-        if (panelKind) existing->parentTags = builtRec.parentTags;
-        if (panelKind || !builtRec.topoRefs.empty()) existing->topoRefs = builtRec.topoRefs;
+        if (panelKind || committedCmd == "UG_DATUM_AXIS") existing->parentTags = builtRec.parentTags;
+        if (panelKind || committedCmd == "UG_DATUM_AXIS" || !builtRec.topoRefs.empty()) existing->topoRefs = builtRec.topoRefs;
         if (builtRec.ownedSheetMetal) existing->ownedSheetMetal = builtRec.ownedSheetMetal;
         if (partDoc_->updateFeatureAtomic(editingTag, parameters, &error) != ErrorCode::Ok) return reject(error);
     } else {
@@ -10610,6 +10989,7 @@ void MainWindow::onBlockUiCancel() {
     poleBodyTag_ = kNullTag;
     modelingEditInputs_.reset();
     const QString cancelledCmd = blockUiPanel_->activeCommandId();
+    if (isSketchPlacement(cancelledCmd)) endSketchPlacement();
     if (modelingPanelKind(cancelledCmd)) viewport3D_->clearSelectedSketchRegions();
     viewport3D_->setPartMoveBodyTag(kNullTag);
 
@@ -12169,6 +12549,13 @@ void MainWindow::openDocumentPath(const QString& path, bool importIntoPart) {
 
 bool MainWindow::executeCommandHandled(const QString& rawCommandId) {
     const QString commandId = rawCommandId.trimmed().toUpper();
+    // Switching applications is navigation and must not mark the destination document dirty.
+    if (commandId.startsWith("UG_APP_")) {
+        const auto* cmd = CommandRegistry::findById(commandId);
+        if (!cmd || !cmd->applicationTarget || currentWorkbench_ == AppWorkbench::SketchTask) return false;
+        switchWorkbench(*cmd->applicationTarget);
+        return true;
+    }
     if (pendingImport_ && (pendingImport_->target.lock()==partDoc_ || centralStack_->currentWidget()==importPage_) &&
         mutatesPartDuringImport(commandId)) {
         setStatusPrompt("导入进行中，完成后可用");
@@ -12198,6 +12585,25 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
         commandId.startsWith("UG_DATUM_") || commandId.startsWith("UG_CURVE_") || commandId == "UG_EDIT_MOVE_OBJECT";
     const bool repeatable = partCommand || commandId.startsWith("UG_DRAFT_");
     auto rememberCommand = qScopeGuard([&] { if (repeatable) lastRepeatableCommandId_ = commandId; });
+    if (commandId == "UG_SKETCH_CREATE") {
+        // Capture before switching applications: activating a work part clears
+        // the assembly selection, even though its face indices are part-local.
+        auto selected = viewport3D_->currentSelection();
+        const auto sourcePart = partDoc_;
+        if (blockUiPanel_->isCommandActive()) onBlockUiCancel();
+        if (currentWorkbench_ == AppWorkbench::SketchTask) switchWorkbench(previous3DWorkbench_);
+        if (currentWorkbench_ == AppWorkbench::Gateway || currentWorkbench_ == AppWorkbench::Drafting ||
+            currentWorkbench_ == AppWorkbench::Assemblies) switchWorkbench(AppWorkbench::Modeling);
+        if (!selected.empty() && selected.front().componentInstanceTag) {
+            if (parentPartDoc_ && selected.front().componentInstanceTag == assyDoc_->activeWorkComponentTag()) {
+                selected.resize(1);
+                selected.front().componentInstanceTag = kNullTag;
+            } else selected.clear();
+        } else if (sourcePart != partDoc_) selected.clear();
+        viewport3D_->setCurrentSelection(selected);
+        openBlockUiForCommand(commandId, kNullTag);
+        return true;
+    }
     if (blockUiPanel_->isCommandActive() && (repeatable || commandId.startsWith("UG_ASSY_") || commandId.startsWith("UG_REUSE_")))
         onBlockUiCancel();
     const bool allowAssemblyDatumCsys = (commandId == "UG_DATUM_CSYS" && currentWorkbench_ == AppWorkbench::Assemblies);
@@ -12621,39 +13027,6 @@ bool MainWindow::dispatchCommand(const QString& commandId) {
     if (commandId == "UG_DEMO_DRAWING")    { buildNationalStandardDrawingShowcase(); return true; }
 
     // --- 3. Sketch Task Environment (All 18 Commands) ---
-    if (commandId == "UG_SKETCH_CREATE") {
-        partDoc_->pushUndoMark("创建草图");
-        FeatureRecord skRec;
-        skRec.tag = partDoc_->allocateTag();
-        skRec.kind = FeatureKind::Sketch;
-        skRec.name = QString("草图 (%1)").arg(partDoc_->features().size()).toStdString();
-        skRec.ownedSketch = std::make_shared<Sketch>(CoordinateSystem::worldXY());
-
-        if (!viewport3D_->currentSelection().empty()) {
-            const auto& ref = viewport3D_->currentSelection().front();
-            if (ref.kind == SubshapeKind::Face) {
-                if (const auto* bObj = resolvePartBodyForRef(*partDoc_, ref)) {
-                    const int fIdx = bObj->brep.resolveFaceRef(ref);
-                    if (fIdx >= 1) {
-                        const auto fi = bObj->brep.inspectFace(fIdx);
-                        if (fi.kind == AnalyticSurfaceKind::Plane) {
-                            skRec.ownedSketch->attachment().attachedToFace = true;
-                            skRec.ownedSketch->attachment().hostFaceRef = ref;
-                            skRec.ownedSketch->setPlane(fi.localFrame);
-                        }
-                    }
-                }
-            }
-        }
-        const SafeTag newTag = partDoc_->addFeature(std::move(skRec), false);
-        auto* added = partDoc_->findFeature(newTag);
-        switchWorkbench(AppWorkbench::SketchTask);
-        viewport3D_->enterSketchTask(added->ownedSketch.get(), newTag);
-        viewport3D_->setSketchTool(SketchInteractiveTool::ProfileContinuous);
-        refreshAllNavigatorsAndViewport(false);
-        setStatusPrompt("草图任务已激活 — 支持光标动态尺寸输入框 (Tab切换/Enter确认) 与三维背景边捕捉");
-        return true;
-    }
     if (commandId == "UG_SKETCH_FINISH") {
         switchWorkbench(previous3DWorkbench_);
         refreshAllNavigatorsAndViewport(false);

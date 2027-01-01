@@ -45,6 +45,11 @@ public:
     [[nodiscard]] bool isActiveSlot() const noexcept { return active_; }
 
     void setActiveSlot(bool active);
+    void setAdaptiveDirection(bool enabled);
+    [[nodiscard]] bool isAdaptiveDirection() const noexcept { return adaptiveDirection_; }
+    [[nodiscard]] bool pendingSecondPoint() const noexcept {
+        return adaptiveDirection_ && refs_.size() == 1 && refs_.front().isDirectionPoint();
+    }
     void setSlotColorIndex(int index); // Orange, cyan, then dashed amber.
     [[nodiscard]] int slotColorIndex() const noexcept { return slotColorIndex_; }
     void setSelectedRefs(const std::vector<TopoRef>& refs);
@@ -55,6 +60,7 @@ public:
 signals:
     void activated(const QString& slotKey);
     void selectionModified();
+    void pickRejected(const QString& reason);
     void singlePickSatisfied(const QString& slotKey);
 
 protected:
@@ -81,6 +87,7 @@ private:
     QString promptLabel_;
     SubshapeKind expectedKind_;
     bool allowMultiple_ = true;
+    bool adaptiveDirection_ = false;
     bool active_ = false;
     int slotColorIndex_ = 0;
     int ownerColorIndex_ = -1;
@@ -110,7 +117,7 @@ public:
     // Collapsible Accordion Group Builder
     QVBoxLayout* addBlockGroup(const QString& groupTitle);
     QVBoxLayout* addBlockGroup(const QString& groupTitle, const QString& groupKey);
-    void beginBatchUpdate() { ++batchUpdateDepth_; }
+    void beginBatchUpdate();
     void endBatchUpdate();
     void setGroupVisible(const QString& groupKey, bool visible);
     void setGroupExpanded(const QString& groupKey, bool expanded);
@@ -194,6 +201,7 @@ public:
     [[nodiscard]] SelectionCollectorWidget* activeCollector() const noexcept { return activeCollector_; }
     void activateCollector(const QString& key);
     void advanceToNextUnfilledCollector();
+    [[nodiscard]] SelectionCollectorWidget* pendingDirection() const;
 
     void setStatusBanner(const QString& message, bool isError = false);
 
@@ -221,6 +229,7 @@ signals:
     void resetRequested();
     void collectorActivatedEx(const QString& key, SubshapeKind kind, SelectionFilterKind filter);
     void constructSlotsUpdated(const std::vector<TopoRef>& amberRefs);
+    void directionSelectionChanged(const std::vector<TopoRef>& refs);
     void groupVisibilityChanged(const QString& groupKey, bool visible);
     void cancelRequested();
     void stepCueChanged(const StepCueState& cue);

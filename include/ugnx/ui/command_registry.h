@@ -5,6 +5,7 @@
 #include <QKeySequence>
 #include <QString>
 #include <QStringList>
+#include <optional>
 #include <vector>
 
 namespace ugnx::ui {
@@ -35,6 +36,7 @@ struct CommandDef {
     QString ribbonGroupEn;
     QStringList searchKeywords;
     std::vector<AppWorkbench> workbenches; // Empty = available in all 3D workbenches
+    std::optional<AppWorkbench> applicationTarget; // Only application-switching commands have a target.
 
     [[nodiscard]] QString title(UiLanguage lang) const { return lang == UiLanguage::ZhCN ? titleZh : titleEn; }
     [[nodiscard]] QString tab(UiLanguage lang) const { return lang == UiLanguage::ZhCN ? ribbonTabZh : ribbonTabEn; }

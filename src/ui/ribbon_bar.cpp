@@ -13,7 +13,9 @@
 #include <QPropertyAnimation>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QStyleOptionTab>
 #include <QStylePainter>
+#include <QTabBar>
 #include <QTimer>
 #include <QWheelEvent>
 #include <algorithm>
@@ -45,6 +47,7 @@ const QHash<QString, QString> kShortLabels{
     {QStringLiteral("深沟球轴承 GB276"), QStringLiteral("深沟轴承\nGB276")},
     {QStringLiteral("通过曲线组曲面"), QStringLiteral("通过曲线\n组曲面")},
     {QStringLiteral("曲率与梳分析"), QStringLiteral("曲率梳\n分析")},
+    {"Sheet Metal", "Sheet\nMetal"}, {"Shape Studio", "Shape\nStudio"},
     {"Gearbox Housing Demo", "Gearbox\nDemo"}, {"Sheet Metal Enclosure Demo", "Enclosure\nDemo"},
     {"Gear Assembly Demo", "Gear Assy\nDemo"}, {"GB Standard Drawing Demo", "GB Drawing\nDemo"},
     {"Geometric Constraints", "Geometry\nConstraint"}, {"3D Studio Spline", "3D Studio\nSpline"},
@@ -61,7 +64,9 @@ const QHash<QString, QString> kShortLabels{
     {"Geometric Face Relations", "Face Relations"}, {"Synchronous Linear Dimension", "Sync Linear Dim."},
     {"Synchronous Angular Dimension", "Sync Angular Dim."}, {"Synchronous Radial Dimension", "Sync Radial Dim."},
     {"3D Line / Arc / Circle / Point Set", "3D Curves & Points"}, {"Law Curve x(t),y(t),z(t)", "Law Curve"},
-    {"Composite / Isoparametric Curve", "Composite / Isocurve"}, {"Sheet Metal Preferences", "Sheet Metal Prefs."},
+    {"Wrap / Unwrap Curve", "Wrap / Unwrap"}, {"Composite / Isoparametric Curve", "Composite/Isocurve"},
+    {"Create Sub-Assembly", "New Subassembly"}, {"Bend Sequence Table", "Bend Sequence"},
+    {"Sheet Metal Preferences", "Sheet Metal Prefs."},
     {"Closed & Break Corner", "Close / Break Corner"}, {"Convert to Sheet Metal", "To Sheet Metal"},
     {"Make Work Part / Return", "Make Work Part"}, {"Inter-part Geometry Linker", "Geometry Linker"},
     {"Show Degrees of Freedom", "Show DOF"}, {"Kinematic Motion / Gear Coupler", "Motion & Gear Mesh"},
@@ -129,6 +134,8 @@ QString largeRibbonLabel(const QString& title, const QFontMetrics& fm) {
 }
 
 QString commandToolTip(const CommandDef& cmd, UiLanguage lang, const ds::UiPalette& p) {
+    // Application switches are immediate and already include their shortcut in the description.
+    if (cmd.applicationTarget) return cmd.tooltipZh;
     const QString keycap = cmd.shortcut.isEmpty() ? QString{} :
         QStringLiteral("<span style='border:1px solid %1;background:%2;color:%3;padding:0 5px'>%4</span>")
             .arg(ds::css(p.keycapBorder), ds::css(p.keycapBg), ds::css(p.keycapText), cmd.shortcut.toHtmlEscaped());
@@ -176,6 +183,10 @@ public:
     }
 
     void fitLabel(QString label) {
+        // Keep a single, indivisible name such as "Assemblies" inside the large button's padding.
+        if (kind_ == Large && !label.contains(QLatin1Char('\n')) &&
+            fontMetrics().horizontalAdvance(label) + 12 > ds::size::ribbonLargeMaxW)
+            setStyleSheet(QStringLiteral("font-size:%1pt;").arg(ds::type::caption));
         setText(label);
         const auto natural = sizeHint();
         if (kind_ == Small && natural.width() > ds::size::ribbonSmallMaxW) {
@@ -266,7 +277,8 @@ void flashButton(QWidget* target, ThemeMode mode) {
 
 class RibbonGroup final : public QFrame {
 public:
-    RibbonGroup(const QList<const CommandDef*>& commands, UiLanguage lang, RibbonBar* ribbon, QWidget* parent)
+    RibbonGroup(const QList<const CommandDef*>& commands, AppWorkbench wb, UiLanguage lang,
+                RibbonBar* ribbon, QWidget* parent)
         : QFrame(parent), commands_(commands), lang_(lang) {
         setObjectName(QStringLiteral("RibbonGroupFrame"));
         auto* layout = new QVBoxLayout(this);
@@ -304,6 +316,15 @@ public:
             auto* action = menu->addAction(entry);
             action->setObjectName(cmd->id);
             action->setData(cmd->id);
+            if (cmd->applicationTarget == wb) {
+                // The workbench owns this state, including a second click on the active module.
+                button->setCheckable(true);
+                button->setChecked(true);
+                action->setCheckable(true);
+                action->setChecked(true);
+                connect(button, &QToolButton::clicked, button, [button] { button->setChecked(true); });
+                connect(action, &QAction::triggered, action, [action] { action->setChecked(true); });
+            }
             auto trigger = [ribbon, cmd] { emit ribbon->commandTriggered(cmd->id); };
             connect(action, &QAction::triggered, ribbon, trigger);
             connect(button, &QToolButton::clicked, ribbon, trigger);
@@ -410,7 +431,7 @@ public:
         scroll_->setEasingCurve(QEasingCurve::OutCubic);
     }
 
-    void addGroup(const QList<const CommandDef*>& cmds, UiLanguage lang, RibbonBar* ribbon) {
+    void addGroup(const QList<const CommandDef*>& cmds, AppWorkbench wb, UiLanguage lang, RibbonBar* ribbon) {
         if (!groups_.empty()) {
             auto* line = new QFrame(page_);
             line->setFixedWidth(1);
@@ -418,7 +439,7 @@ public:
             layout_->insertWidget(layout_->count() - 1, line);
             dividers_.push_back(line);
         }
-        auto* group = new RibbonGroup(cmds, lang, ribbon, page_);
+        auto* group = new RibbonGroup(cmds, wb, lang, ribbon, page_);
         groups_.push_back(group);
         layout_->insertWidget(layout_->count() - 1, group);
     }
@@ -526,16 +547,43 @@ private:
     QList<QFrame*> dividers_;
 };
 
-QString preferredTab(AppWorkbench wb) {
+class RibbonTabBar final : public QTabBar {
+public:
+    using QTabBar::QTabBar;
+protected:
+    QSize tabSizeHint(int index) const override {
+        auto size = QTabBar::tabSizeHint(index);
+        const auto ampersands = tabText(index).count(QLatin1Char('&'));
+        if (ampersands) size.rwidth() += ampersands * fontMetrics().horizontalAdvance(QLatin1Char('&'));
+        return size;
+    }
+
+    void initStyleOption(QStyleOptionTab* option, int index) const override {
+        QTabBar::initStyleOption(option, index);
+        // Tab titles use literal ampersands, not menu mnemonics. Keep tabText() unchanged.
+        option->text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+    }
+};
+
+// Registry keys are language-independent here. View and Application follow all working tabs.
+QStringList workingTabOrder(AppWorkbench wb) {
     switch (wb) {
-    case AppWorkbench::Gateway: return QStringLiteral("样板工程");
-    case AppWorkbench::Modeling: return QStringLiteral("主页");
-    case AppWorkbench::SketchTask: return QStringLiteral("草图");
-    case AppWorkbench::ShapeStudio: return QStringLiteral("曲线与曲面");
-    case AppWorkbench::SheetMetal: return QStringLiteral("钣金");
-    case AppWorkbench::Assemblies: return QStringLiteral("装配");
-    case AppWorkbench::PmiAnalysis: return QStringLiteral("工具与分析");
-    case AppWorkbench::Drafting: return QStringLiteral("制图");
+    case AppWorkbench::Gateway:
+        return {"文件", "样板工程"};
+    case AppWorkbench::Modeling:
+        return {"主页", "同步建模", "高级特征", "曲线与曲面", "装配", "工具与分析", "三维标注 PMI"};
+    case AppWorkbench::SketchTask:
+        return {"草图", "草图工具", "工具与分析"};
+    case AppWorkbench::ShapeStudio:
+        return {"曲线与曲面", "主页", "同步建模", "装配", "工具与分析"};
+    case AppWorkbench::SheetMetal:
+        return {"钣金", "主页", "同步建模", "装配", "工具与分析"};
+    case AppWorkbench::Assemblies:
+        return {"装配", "工具与分析", "三维标注 PMI"};
+    case AppWorkbench::PmiAnalysis:
+        return {"三维标注 PMI", "工具与分析", "主页", "装配"};
+    case AppWorkbench::Drafting:
+        return {"制图"};
     }
     return {};
 }
@@ -545,6 +593,10 @@ QString preferredTab(AppWorkbench wb) {
 RibbonBar::RibbonBar(QWidget* parent) : QTabWidget(parent) {
     setObjectName(QStringLiteral("UgRibbonTabs"));
     setFixedHeight(ds::size::ribbonH);
+    setTabBar(new RibbonTabBar(this));
+    tabBar()->setDrawBase(false);
+    tabBar()->setExpanding(false);
+    setElideMode(Qt::ElideNone);
 }
 
 void RibbonBar::rebuild(AppWorkbench wb, UiLanguage lang, ThemeMode mode) {
@@ -555,27 +607,34 @@ void RibbonBar::rebuild(AppWorkbench wb, UiLanguage lang, ThemeMode mode) {
         page->deleteLater();
     }
 
-    QStringList tabs;
+    QList<const CommandDef*> tabs;
     QHash<QString, QStringList> groups;
     QHash<QString, QHash<QString, QList<const CommandDef*>>> commands;
-    QString preferred;
-    const auto wanted = preferredTab(wb);
     for (const auto* cmd : CommandRegistry::commandsForWorkbench(wb)) {
-        const auto tab = cmd->tab(lang), group = cmd->group(lang);
-        if (!commands.contains(tab)) tabs.append(tab);
+        const auto& tab = cmd->ribbonTabZh;
+        const auto& group = cmd->ribbonGroupZh;
+        if (!commands.contains(tab)) tabs.append(cmd);
         if (!commands[tab].contains(group)) groups[tab].append(group);
         commands[tab][group].append(cmd);
-        if (cmd->ribbonTabZh == wanted) preferred = tab;
     }
-    for (const auto& tab : tabs) {
+    const auto order = workingTabOrder(wb);
+    const auto rank = [&order](const CommandDef* cmd) {
+        const auto& tab = cmd->ribbonTabZh;
+        if (tab == QStringLiteral("视图")) return order.size() + 1;
+        if (tab == QStringLiteral("应用模块")) return order.size() + 2;
+        const auto index = order.indexOf(tab);
+        return index >= 0 ? index : order.size();
+    };
+    std::stable_sort(tabs.begin(), tabs.end(), [&rank](auto* a, auto* b) { return rank(a) < rank(b); });
+    for (const auto* first : tabs) {
+        const auto& tab = first->ribbonTabZh;
         auto* page = new RibbonScroller(this);
-        for (const auto& group : groups[tab]) page->addGroup(commands[tab][group], lang, this);
+        for (const auto& group : groups[tab]) page->addGroup(commands[tab][group], wb, lang, this);
         page->setThemeMode(mode);
-        addTab(page, tab);
+        addTab(page, first->tab(lang));
+        if (wb == AppWorkbench::Gateway && tab == QStringLiteral("样板工程")) setCurrentWidget(page);
         page->applyFit(width());
     }
-    const int index = int(tabs.indexOf(preferred));
-    if (index >= 0) setCurrentIndex(index);
 }
 
 QToolButton* RibbonBar::buttonForCommand(const QString& id) const {

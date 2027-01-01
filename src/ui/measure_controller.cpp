@@ -1,4 +1,5 @@
 #include "ugnx/ui/measure_controller.h"
+#include "ugnx/feature/sketch_placement.h"
 #include "ugnx/ui/main_window.h"
 #include "ugnx/ui/vector_icons.h"
 #include <BRepAdaptor_Surface.hxx>
@@ -326,6 +327,8 @@ void MeasureController::end() {
         panel_->setExpressionContext(nullptr);
     }
     viewport_->setSelectionFilter(savedFilter_);
+    viewport_->setAdaptiveDirectionPicking(false);
+    viewport_->setModelSketchRegionPickingAllowed(true);
     viewport_->setFaceSelectionRule(savedFaceRule_);
     viewport_->setEdgeChainIntent(savedChain_);
     viewport_->setPointSnapMode(savedSnap_);
@@ -455,6 +458,8 @@ void MeasureController::configureInputs() {
 
 void MeasureController::syncPicking() {
     const auto* col=panel_->activeCollector();
+    viewport_->setAdaptiveDirectionPicking(col && col->isAdaptiveDirection());
+    viewport_->setModelSketchRegionPickingAllowed(false);
     viewport_->setSelectionFilter(col?filters_.value(col->slotKey(),F::NoFilter):F::NoFilter);
     viewport_->setFaceSelectionRule(mode_==M::Face && col && col->slotKey()=="face.faces"
         ? FaceSelectionRule(panel_->enumIndex("face.rule")) : FaceSelectionRule::SingleFace);
@@ -463,8 +468,10 @@ void MeasureController::syncPicking() {
     viewport_->setEdgeChainIntent(mode_==M::Curve ? chains[panel_->enumIndex("curve.chain")] : chains[0]);
     static constexpr PointSnapMode modes[]{PointSnapMode::AutoInfer,PointSnapMode::FacePoint,PointSnapMode::ArcCenter,
         PointSnapMode::Endpoint,PointSnapMode::Midpoint,PointSnapMode::Quadrant};
-    viewport_->setPointSnapMode(modes[mode_==M::Point ? panel_->enumIndex("point.snap") :
-                                     mode_==M::Distance ? panel_->enumIndex("dist.snap") : 0]);
+    // A toolbar snap selected for P1 must still be active for P2.
+    if (!col || !col->isAdaptiveDirection())
+        viewport_->setPointSnapMode(modes[mode_==M::Point ? panel_->enumIndex("point.snap") :
+                                         mode_==M::Distance ? panel_->enumIndex("dist.snap") : 0]);
 }
 
 std::optional<ResolvedEntityInput> MeasureController::resolve(const TopoRef& ref) const {
@@ -483,15 +490,9 @@ std::optional<ResolvedEntityInput> MeasureController::resolve(const TopoRef& ref
             e.ref.exactPickPoint=designXf.applyPoint(displayXf.inverse().applyPoint(ref.exactPickPoint));
         }
     }
-    if (!ref.sceneBodyTag && ref.bodyFeatureTag) {
-        for (const auto& d:part->activeDatums()) if (d.featureTag==ref.bodyFeatureTag) {
-            e.isDatumPlane=true;
-            e.datumFrame={e.worldXf.applyPoint(d.csys.origin),e.worldXf.applyVector(d.csys.xAxis),
-                          e.worldXf.applyVector(d.csys.yAxis),e.worldXf.applyVector(d.csys.zAxis)};
-            e.displayName=d.name;
-            return e;
-        }
-    }
+    if (!ref.sceneBodyTag && (ref.transientIndex<=0 ||
+        (!ref.bodyFeatureTag && ref.isDirectionPoint() && ref.hasExactPickPoint)))
+        return resolveDirectionEntity(*part,e.ref,e.worldXf);
     const auto* b=part->findBody(ref.sceneBodyTag);
     if (!b && ref.bodyFeatureTag) {
         for (const auto& candidate:part->activeBodies())
@@ -530,7 +531,12 @@ ResolvedVector3D MeasureController::evaluateVector(const QString& key) {
     std::optional<Vec3> base;
     QString warning;
     switch (w->method()) {
-    case VectorMethod::Inferred: spec.primaryRef=pick("ref"); break;
+    case VectorMethod::Inferred: {
+        const auto& refs=collectors_[key+".ref"]->selectedRefs();
+        if (!refs.empty()) spec.primaryRef=resolve(refs.front());
+        if (refs.size()==2) spec.secondaryRef=resolve(refs.back());
+        break;
+    }
     case VectorMethod::FaceNormal: spec.primaryRef=pick("normFace"); break;
     case VectorMethod::EdgeOrAxis: spec.primaryRef=pick("edgeAxis"); break;
     case VectorMethod::TwoPoints: spec.primaryRef=pick("p1"); spec.secondaryRef=pick("p2"); break;
@@ -564,21 +570,16 @@ ResolvedVector3D MeasureController::evaluateVector(const QString& key) {
     }
     default: break;
     }
-    if (spec.primaryRef && spec.primaryRef->body) {
-        const auto& e=*spec.primaryRef;
-        if (w->method()==VectorMethod::Inferred && e.ref.kind==K::Face &&
-            e.body->inspectFaceFast(e.body->resolveFaceRef(e.ref)).kind==AnalyticSurfaceKind::Revolution)
-            spec.method=UgVectorMethod::CurveOrAxis;
-        if (w->method()==VectorMethod::EdgeOrAxis && e.ref.kind==K::Edge &&
-            e.body->inspectEdge(e.body->resolveEdgeRef(e.ref)).kind==AnalyticCurveKind::Circle)
-            spec.method=UgVectorMethod::Inferred;
-    }
+    if (w->method()==VectorMethod::EdgeOrAxis && spec.primaryRef && spec.primaryRef->ref.kind==K::Edge)
+        spec.method=UgVectorMethod::Inferred;
     auto v=AnalysisOps::resolveVector(spec,viewport_->wcsFrame());
     if (base) v.anchorWorld=*base;
     VectorResult ui;
     ui.valid=v.valid; ui.dir=v.unitDir; ui.base=v.anchorWorld;
     ui.method=w->method(); ui.reversed=spec.reversed;
     ui.inferredAsZh=QString::fromStdString(v.summaryZh);
+    if (w->method()==VectorMethod::Inferred && collectors_[key+".ref"]->pendingSecondPoint())
+        ui.inferredAsZh="已选起点，请继续选择第 2 个点建立矢量";
     if (!v.valid && spec.primaryRef && spec.secondaryRef) ui.errorZh="无法建立矢量";
     const auto& previous=w->result();
     const bool picked=!previous.valid && ui.valid && w->isExpanded() &&

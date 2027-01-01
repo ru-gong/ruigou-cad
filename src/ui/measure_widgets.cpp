@@ -43,7 +43,7 @@ constexpr Segment modes[] = {
     {"point", CadIconId::SketchPoint, "点位", "测量点 / 极值"}
 };
 constexpr Segment methods[] = {
-    {"inferred", CadIconId::VcInferred, "智能推理", "智能推理：单击面取法向、单击边取方向、单击圆柱取轴线"},
+    {"inferred", CadIconId::VcInferred, "自动判断", "自动判断面法向、回转轴、圆或椭圆法向、边方向，或依次选择两点"},
     {"twoPoints", CadIconId::VcTwoPoints, "两点（起点 → 终点）", "两点：起点 → 终点"},
     {"pointFace", CadIconId::VcPointFace, "通过点与参考面", "点和面：过点取面法向 / 点到面垂向"},
     {"faceNormal", CadIconId::VcFaceNormal, "拾取点 UV 局部法向", "面法向：拾取点处局部法向（支持自由曲面）"},
@@ -348,13 +348,14 @@ VectorConstructorWidget::VectorConstructorWidget(BlockUiDialogPanel* host, const
         const QString subKey = key + QLatin1Char('.') + QLatin1String(suffix);
         auto* col = host->addCollector(static_cast<QVBoxLayout*>(pages_[index]->layout()), subKey,
                                        prompt, kind, false, SlotRole::Construct, 2);
+        if (method == M::Inferred) col->setAdaptiveDirection(true);
         host->setCollectorOwnerStripe(subKey, ownerColorIndex);
         host->setCuePrefixForCollector(subKey, title + QStringLiteral(" · "));
         host->setCollectorSelectionFilter(subKey, filter);
         collectors_[index].append(col);
         connect(col,&SelectionCollectorWidget::selectionModified,this,[this] { emit inputsChanged(key_); });
     };
-    addPick(M::Inferred,"ref",QStringLiteral("矢量参考对象"),K::Face,F::NoFilter);
+    addPick(M::Inferred,"ref",QStringLiteral("面、边、轴或两点"),K::Face,F::NoFilter);
     addPick(M::TwoPoints,"p1",QStringLiteral("起点"),K::Vertex,F::VertexPoint);
     addPick(M::TwoPoints,"p2",QStringLiteral("终点"),K::Vertex,F::VertexPoint);
     addPick(M::PointAndFace,"pt",QStringLiteral("通过点"),K::Vertex,F::VertexPoint);
@@ -645,7 +646,7 @@ void VectorConstructorWidget::updateResultDisplay() {
     const auto& segment = methods[static_cast<int>(method())];
     QString description = QString::fromUtf8(segment.caption);
     if (method() == VectorMethod::Inferred && !result_.inferredAsZh.isEmpty())
-        description = QStringLiteral("推断为：") + result_.inferredAsZh;
+        description = result_.valid ? QStringLiteral("推断为：") + result_.inferredAsZh : result_.inferredAsZh;
     description_->setText(description);
     const QString value = result_.valid ? QStringLiteral("v = ") + vectorText(result_.dir,4) :
         result_.errorZh.isEmpty() ? QStringLiteral("v = ( — , — , — )") : result_.errorZh;

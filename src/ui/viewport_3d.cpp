@@ -2,6 +2,7 @@
 #include "ugnx/ui/viewport_3d.h"
 #include "../scene_bounds.h"
 
+#include "ugnx/feature/sketch_placement.h"
 #include "ugnx/ui/block_ui_panel.h"
 #include "ugnx/ui/command_registry.h"
 #include "ugnx/ui/ui_design_tokens.h"
@@ -188,6 +189,10 @@ QMatrix4x4 rigidTransformToMatrix(const RigidTransform& xf) {
         0.0f, 0.0f, 0.0f, 1.0f);
 }
 
+double datumAxisLength(double cameraDistance) {
+    return std::clamp(cameraDistance * 0.14, 18.0, 65.0);
+}
+
 double distancePointToSegment2D(const QPointF& p, const QPointF& a, const QPointF& b) {
     const QPointF ab = b - a;
     const double lenSq = ab.x() * ab.x() + ab.y() * ab.y();
@@ -235,7 +240,9 @@ bool sameTopoRefIdentity(const TopoRef& a, const TopoRef& b) {
            a.sceneBodyTag == b.sceneBodyTag &&
            a.bodyFeatureTag == b.bodyFeatureTag &&
            a.kind == b.kind &&
-           a.transientIndex == b.transientIndex;
+           a.transientIndex == b.transientIndex &&
+           a.pointSnap == b.pointSnap &&
+           (a.pointSnap != "exact" || (a.exactPickPoint - b.exactPickPoint).lengthSq() <= 1e-12);
 }
 
 bool refMatchesBodyOwner(const TopoRef& r, SafeTag compInstTag, SafeTag bodyTag, SafeTag featTag) {
@@ -365,7 +372,7 @@ void visitSectionComponents(const AssemblyDocument& assembly, Visitor visit) {
     static constexpr std::array palette{
         ColorRgba::fromRgb8(0xE0, 0x7A, 0x5F), ColorRgba::fromRgb8(0x8C, 0x6A, 0x0E),
         ColorRgba::fromRgb8(0x81, 0xB2, 0x9A), ColorRgba::fromRgb8(0xF2, 0xCC, 0x8F),
-        ColorRgba::fromRgb8(0x9B, 0x5D, 0xE5), ColorRgba::fromRgb8(0x2F, 0x85, 0x5A),
+        ColorRgba::fromRgb8(0xAD, 0x5D, 0x86), ColorRgba::fromRgb8(0x2F, 0x85, 0x5A),
         ColorRgba::fromRgb8(0xF1, 0x5B, 0xB5), ColorRgba::fromRgb8(0x78, 0x75, 0x6E)
     };
     const auto& steel = MaterialLibrary::defaultMaterial();
@@ -1992,8 +1999,6 @@ void Viewport3D::setThemeMode(ThemeMode mode) {
     if (themeMode_ != mode && contextAssyDoc_) sectionCapDirty_ = true;
     themeMode_ = mode;
     hudPalette_ = ds::palette(themeMode_);
-    // Keep the viewport's Z axis amber in both live overlays and captures.
-    hudPalette_.axisZ = hudPalette_.warning;
     const auto& pal = hudPalette_;
     const auto inputStyle = QStringLiteral(
         "QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; padding: 1px 5px; }"
@@ -2199,6 +2204,62 @@ void Viewport3D::clearPreviewCsys() {
     previewCsys_.reset();
     previewCsysEditingTag_ = kNullTag;
     update();
+}
+
+void Viewport3D::setSketchPlacementPreview(const std::optional<CoordinateSystem>& frame) {
+    if (!frame && !sketchPlacementPreview_) return;
+    sketchPlacementPreview_ = frame;
+    ++hudRevision_;
+    update();
+}
+
+void Viewport3D::clearSketchPlacementPreview() {
+    setSketchPlacementPreview(std::nullopt);
+}
+
+void Viewport3D::setSketchPlacementCollector(const QString& key) {
+    auto target = SketchPickTarget::None;
+    if (key == "hostPlane" || key == "hostFace") target = SketchPickTarget::Plane;
+    else if (key == "pathEdge") target = SketchPickTarget::Path;
+    else if (key == "refDirection") target = SketchPickTarget::Direction;
+    else if (key == "originRef") target = SketchPickTarget::Origin;
+    if (sketchPickTarget_ == target) return;
+    sketchPickTarget_ = target;
+    clearHover();
+}
+
+void Viewport3D::setAdaptiveDirectionPicking(bool enabled) {
+    if (adaptiveDirectionPicking_ == enabled) return;
+    adaptiveDirectionPicking_ = enabled;
+    clearHover();
+}
+
+void Viewport3D::setModelSketchRegionPickingAllowed(bool allowed) {
+    if (modelSketchRegionPickingAllowed_ == allowed) return;
+    modelSketchRegionPickingAllowed_ = allowed;
+    clearHover();
+}
+
+bool Viewport3D::pickingDirection() const noexcept {
+    return sketchPickTarget_ == SketchPickTarget::Direction ||
+           (sketchPickTarget_ == SketchPickTarget::None && adaptiveDirectionPicking_);
+}
+
+// A collector narrows picking without changing the user's selection-bar setting.
+SelectionFilterKind Viewport3D::effectiveSelectionFilter() const noexcept {
+    switch (sketchPickTarget_) {
+    case SketchPickTarget::Plane:
+        return selectionFilter_ == SelectionFilterKind::DatumOnly ? selectionFilter_ : SelectionFilterKind::FaceOnly;
+    case SketchPickTarget::Path: return SelectionFilterKind::EdgeOnly;
+    case SketchPickTarget::Origin: return SelectionFilterKind::VertexPoint;
+    case SketchPickTarget::None:
+        if (!adaptiveDirectionPicking_) return selectionFilter_;
+        [[fallthrough]];
+    case SketchPickTarget::Direction:
+        // Datum-only remains an explicit way to reach a plane obscured by a solid.
+        return selectionFilter_ == SelectionFilterKind::DatumOnly ? selectionFilter_ : SelectionFilterKind::NoFilter;
+    }
+    return selectionFilter_;
 }
 
 void Viewport3D::setPartMoveBodyTag(SafeTag tag) {
@@ -2636,6 +2697,7 @@ QColor Viewport3D::regionColor(RegionKey key) const {
 }
 
 bool Viewport3D::profileCommandActive() const {
+    if (!modelSketchRegionPickingAllowed_ || pickingDirection()) return false;
     const auto* panel = window()->findChild<BlockUiDialogPanel*>();
     return panel && panel->isVisible() && (panel->activeCommandId() == QStringLiteral("UG_MODELING_EXTRUDED_FEATURE") ||
                                           panel->activeCommandId() == QStringLiteral("UG_MODELING_REVOLVED_FEATURE"));
@@ -2677,9 +2739,11 @@ void Viewport3D::refreshModelSketchCache() {
 }
 
 std::optional<Viewport3D::RegionKey> Viewport3D::modelSketchRegionAt(const QPoint& pos) {
+    if (!modelSketchRegionPickingAllowed_ || adaptiveDirectionPicking_ || sketchPickTarget_ != SketchPickTarget::None)
+        return {};
     if (!sketchDisplayVisible_ || !partDoc_ || assyDoc_ || activeSketch_) return {};
     const bool through = profileCommandActive();
-    if (!through && selectionFilter_ != SelectionFilterKind::NoFilter) return {};
+    if (!through && effectiveSelectionFilter() != SelectionFilterKind::NoFilter) return {};
     refreshModelSketchCache();
     const auto ray = screenToWorldRay(pos);
     const auto clip = sectionClip(*this);
@@ -2920,7 +2984,7 @@ std::optional<std::uint64_t> Viewport3D::hudSignature(qreal dpr) const {
         draggingSketchDimId_ || draggingSketchPointId_ || !strokePointsUV_.empty()) return {};
 
     std::uint64_t h = qHashMulti(0, hudRevision_, renderWidth(), renderHeight(), dpr,
-        int(themeMode_), int(renderStyle_), orthographic_, sectionEnabled_, datumDisplayVisible_,
+        int(themeMode_), int(renderStyle_), orthographic_, sectionEnabled_, datumDisplayVisible_, pickingDirection(),
         sketchDisplayVisible_, hudToolbarVisible_, wcsDynamicsActive_, isWcsVisible(), hoveredPinId_,
         bool(assyDoc_), bool(partDoc_), contextWorkCompTag_, cursorPrompt_, cubeHoverPos_.value_or(QPoint(-1,-1)));
     auto add = [&](std::uint64_t v) { hashCombineU64(h, v); };
@@ -2965,6 +3029,8 @@ std::optional<std::uint64_t> Viewport3D::hudSignature(qreal dpr) const {
         }
     }
     if (!activeSketch_ && datumDisplayVisible_) {
+        if (!hoveredDatumAxis_.isNull()) add(qHashMulti(0, hoveredDatumAxis_.x1(), hoveredDatumAxis_.y1(),
+                                                       hoveredDatumAxis_.x2(), hoveredDatumAxis_.y2()));
         if (assyDoc_) frame(assyDoc_->referenceCsys());
         else if (partDoc_) {
             add(partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums));
@@ -3172,7 +3238,8 @@ void Viewport3D::paintGL() {
         };
         auto collect = [&](const std::vector<TopoRef>& refs, int color) {
             for (const auto& ref : refs) {
-                if (refMatchesBodyOwner(ref, comp, body, feature)) add(ref.kind, ref.transientIndex, color);
+                if (ref.pointSnap.empty() && refMatchesBodyOwner(ref, comp, body, feature))
+                    add(ref.kind, ref.transientIndex, color);
             }
         };
         collect(slot1OrangeRefs_, 1);
@@ -4156,7 +4223,9 @@ void Viewport3D::drawGeometryDefectOverlay(QPainter& painter) {
 
 bool Viewport3D::hasVertexHighlights() const {
     auto hasVertices = [](const auto& refs) {
-        return std::any_of(refs.begin(), refs.end(), [](const TopoRef& ref) { return ref.kind == SubshapeKind::Vertex; });
+        return std::any_of(refs.begin(), refs.end(), [](const TopoRef& ref) {
+            return ref.isDirectionPoint();
+        });
     };
     return hasVertices(selectedRefs_) || hasVertices(slot1OrangeRefs_) ||
            hasVertices(slot2Refs_) || hasVertices(constructionRefs_);
@@ -4169,6 +4238,7 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
     // 1. Origin Datum CSYS + Active Datum Planes / Axes
     if (!isInSketchTask()) {
         drawDatumCsysOverlay(painter);
+        drawSketchPlacementPreview(painter);
     }
 
     // 2. Interactive 2D Sketch Canvas (when in Sketch Task)
@@ -4184,9 +4254,9 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
             auto drawVertexSet = [&](const std::vector<TopoRef>& refs, const QColor& col) {
                 for (const auto& r : refs) {
                     if (!refMatchesBodyOwner(r, compTag, b.bodyTag, b.ownerFeatureTag)) continue;
-                    if (r.kind != SubshapeKind::Vertex) continue;
+                    if (!r.isDirectionPoint()) continue;
                     Vec3 wp = r.hasExactPickPoint ? r.exactPickPoint : xf.applyPoint(r.centroid);
-                    if (!b.brep.isNull() &&
+                    if (r.kind == SubshapeKind::Vertex && !b.brep.isNull() &&
                         r.transientIndex >= 1 && r.transientIndex <= b.brep.vertexCount()) {
                         wp = xf.applyPoint(b.brep.vertexPoint(r.transientIndex));
                     }
@@ -4199,11 +4269,8 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
                 }
             };
 
-            if (!slot1OrangeRefs_.empty()) {
-                drawVertexSet(slot1OrangeRefs_, pal.slot1);
-            } else {
-                drawVertexSet(selectedRefs_, pal.slot1);
-            }
+            drawVertexSet(selectedRefs_, pal.slot1);
+            drawVertexSet(slot1OrangeRefs_, pal.slot1);
             drawVertexSet(constructionRefs_, pal.axisZ);
             if (!slot2Refs_.empty()) {
                 drawVertexSet(slot2Refs_, pal.slot2);
@@ -4530,6 +4597,56 @@ void Viewport3D::drawOverlayHudAndSketch(QPainter& painter) {
     drawCursorBadge(painter, snapLabel);
 }
 
+void Viewport3D::drawSketchPlacementPreview(QPainter& painter) {
+    if (!sketchPlacementPreview_ || isInSketchTask()) return;
+    const auto& frame = *sketchPlacementPreview_;
+    const auto& pal = hudPalette_;
+    bool visible = false;
+    const auto center = worldToScreen(frame.origin, &visible);
+    if (!visible) return;
+    const double halfSize = std::clamp(camDistance_ * 0.18, 24.0, 110.0);
+    const auto project = [&](double u, double v) {
+        return worldToScreen(frame.origin + frame.xAxis * (u * halfSize) + frame.yAxis * (v * halfSize));
+    };
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    QColor fill = pal.slot1;
+    fill.setAlpha(28);
+    painter.setBrush(fill);
+    painter.setPen(QPen(pal.slot1, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPolygon(QPolygonF{project(-1, -1), project(1, -1), project(1, 1), project(-1, 1)});
+    QColor grid = pal.slot1;
+    grid.setAlpha(95);
+    painter.setPen(QPen(grid, 0.9));
+    for (double t : {-0.5, 0.0, 0.5}) {
+        painter.drawLine(project(t, -1), project(t, 1));
+        painter.drawLine(project(-1, t), project(1, t));
+    }
+
+    const double arrowLen = halfSize * 0.72;
+    painter.setFont(ds::uiFont(ds::type::caption, QFont::DemiBold));
+    const auto axis = [&](const Vec3& dir, const QColor& color, const QString& label) {
+        const auto tip = worldToScreen(frame.origin + dir * arrowLen);
+        const double length = QLineF(center, tip).length();
+        drawHudArrow(painter, center, tip, pal.hudShadow, 5.0, 10.0);
+        drawHudArrow(painter, center, tip, color, 2.8, 8.0);
+        const auto offset = length > 1.0 ? (tip - center) * (18.0 / length) : QPointF(15, -14);
+        QRectF tag = QFontMetricsF(painter.font()).boundingRect(label).adjusted(-4, -2, 4, 2);
+        tag.moveCenter(tip + offset);
+        painter.setPen(QPen(color, 1.0));
+        painter.setBrush(pal.hudBg);
+        painter.drawRoundedRect(tag, 3, 3);
+        painter.drawText(tag, Qt::AlignCenter, label);
+    };
+    axis(frame.xAxis, pal.axisX, QStringLiteral("XH"));
+    axis(frame.yAxis, pal.slot2, QStringLiteral("YV"));
+    axis(frame.zAxis, pal.slot1, QStringLiteral("ZN"));
+    painter.setPen(QPen(pal.hudBg, 1.5));
+    painter.setBrush(pal.hudText);
+    painter.drawEllipse(center, 4.0, 4.0);
+    painter.restore();
+}
+
 void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
     const auto& pal = hudPalette_;
     if (!datumDisplayVisible_ && !previewCsys_.has_value()) return;
@@ -4569,6 +4686,8 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
             painter.drawPolygon(poly);
         }
 
+        // Keep the source axes available when a direction is being chosen.
+        if (!pickingDirection() && sketchPlacementPreview_ && (sketchPlacementPreview_->origin - csys.origin).lengthSq() < 1e-8) return;
         if ((wcsDynamicsActive_ || partMoveBodyTag_ != kNullTag) && !isPreview) return;
         if (isPreview && wcsDynamicsActive_) return;
         const QPointF sX = worldToScreen(csys.origin + csys.xAxis * halfSz);
@@ -4593,17 +4712,17 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
         painter.setPen(pal.axisZ); painter.drawText(sZ + QPointF(4, -4), QStringLiteral("ZC"));
     };
 
-    const double adaptiveAxisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
+    const double adaptiveAxisLen = datumAxisLength(camDistance_);
     if (datumDisplayVisible_) {
         if (assyDoc_ != nullptr) {
-            if (!previewCsys_.has_value()) {
+            if (pickingDirection() || !previewCsys_.has_value()) {
                 renderCsys(assyDoc_->referenceCsys(), adaptiveAxisLen, false);
             }
         } else if (partDoc_ && !partDoc_->activeDatums().empty()) {
             for (const auto& d : partDoc_->activeDatums()) {
                 if (partDoc_ && d.featureTag != kNullTag && !partDoc_->layers().isObjectVisible(d.featureTag)) continue;
                 if (d.kind == FeatureKind::DatumCsys) {
-                    if (previewCsys_.has_value() &&
+                    if (!pickingDirection() && previewCsys_.has_value() &&
                         (previewCsysEditingTag_ == d.featureTag || previewCsysEditingTag_ == kNullTag)) {
                         continue;
                     }
@@ -4633,7 +4752,7 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
             }
         }
         } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
-            if (!previewCsys_.has_value()) {
+            if (pickingDirection() || !previewCsys_.has_value()) {
                 renderCsys(CoordinateSystem::worldXY(), adaptiveAxisLen, false);
             }
         }
@@ -4641,6 +4760,8 @@ void Viewport3D::drawDatumCsysOverlay(QPainter& painter) {
     if (previewCsys_.has_value()) {
         renderCsys(*previewCsys_, adaptiveAxisLen * 1.15, true);
     }
+    if (datumDisplayVisible_ && !hoveredDatumAxis_.isNull() && !capturingImage_)
+        drawHudArrow(painter, hoveredDatumAxis_.p1(), hoveredDatumAxis_.p2(), pal.preselect, 3.1, 7.2);
 }
 
 void Viewport3D::drawWcsTriadHud(QPainter& painter) {
@@ -5770,6 +5891,8 @@ std::optional<CoordinateSystem> Viewport3D::triadFrame(TriadTarget target) const
     CoordinateSystem cs;
     switch (target) {
     case TriadTarget::Wcs:
+        if (!wcsDynamicsActive_ && sketchPlacementPreview_ &&
+            (sketchPlacementPreview_->origin - wcsFrame().origin).lengthSq() < 1e-8) break;
         if (isWcsVisible()) return wcsFrame();
         break;
     case TriadTarget::Part:
@@ -6601,6 +6724,25 @@ const SceneBodyObject* resolveHitSceneBody(
 
 Vec3 Viewport3D::visibleSnapPoint(const BrepBody& body, const PickHit& hit, const RigidTransform& xf,
                                   std::string* badge) const {
+    // In automatic direction mode an edge is a curve, even at its midpoint.
+    // Keep the actual point for local tangents and surface normals.
+    if (pickingDirection() && pointSnapMode_ == PointSnapMode::AutoInfer && hit.kind != SubshapeKind::Vertex) {
+        const auto point = Tessellator::snapPointOnHit(body, hit, PointSnapMode::FacePoint, xf);
+        return keepsPoint(sectionClip(*this), point) ? point : hit.hitPoint;
+    }
+    // Picking a rim as an origin requests its center, even on circles much wider
+    // than the snap tolerance. Explicit point-snap modes still take precedence.
+    if (sketchPickTarget_ == SketchPickTarget::Origin && pointSnapMode_ == PointSnapMode::AutoInfer &&
+        hit.kind == SubshapeKind::Edge && hit.subshapeIndex >= 1 && hit.subshapeIndex <= body.edgeCount()) {
+        const auto edge = body.inspectEdge(hit.subshapeIndex);
+        if (edge.kind == AnalyticCurveKind::Circle || edge.kind == AnalyticCurveKind::Ellipse) {
+            const auto center = xf.applyPoint(edge.centerPt);
+            if (keepsPoint(sectionClip(*this), center)) {
+                if (badge) *badge = "圆心";
+                return center;
+            }
+        }
+    }
     const Vec3 snapped = Tessellator::snapPointOnHit(body, hit, pointSnapMode_, xf, badge);
     // Automatic endpoint/center inference in the kernel also has a model-space
     // tolerance. Do not jump many pixels away from a magnified micro-feature.
@@ -6636,8 +6778,31 @@ TopoRef Viewport3D::pickRef(const PickHit& hit, SubshapeKind kindOverride, int i
             ref.centroid = worldXf.applyPoint(sb->brep.boundingBox().center());
         }
 
-        ref.exactPickPoint = visibleSnapPoint(sb->brep, hit, worldXf);
+        std::string badge;
+        ref.exactPickPoint = visibleSnapPoint(sb->brep, hit, worldXf, &badge);
         ref.hasExactPickPoint = true;
+        // Store explicit snap intent separately from the edge's persistent
+        // identity. A clipped snap falling back to the raw hit has no badge.
+        // Idle selections can become the toolbar vector as well. Leave
+        // references for other commands (e.g. a revolved profile) unchanged.
+        const bool idleSelection = sketchPickTarget_ == SketchPickTarget::None &&
+                                   modelSketchRegionPickingAllowed_ && !profileCommandActive();
+        if ((pickingDirection() || idleSelection) && !badge.empty() && pointSnapMode_ != PointSnapMode::AutoInfer) {
+            if (kindOverride == SubshapeKind::Edge) {
+                const bool round = ref.curveKind == AnalyticCurveKind::Circle || ref.curveKind == AnalyticCurveKind::Ellipse;
+                if (pointSnapMode_ == PointSnapMode::Endpoint || (pointSnapMode_ == PointSnapMode::Quadrant && !round)) {
+                    const auto edge = sb->brep.inspectEdge(idxOverride);
+                    const auto local = worldXf.inverse().applyPoint(ref.exactPickPoint);
+                    ref.pointSnap = (local - edge.startPt).lengthSq() <= (local - edge.endPt).lengthSq() ? "start" : "end";
+                } else if (pointSnapMode_ == PointSnapMode::ArcCenter) ref.pointSnap = round ? "center" : "mid";
+                else if (pointSnapMode_ == PointSnapMode::Midpoint) ref.pointSnap = "mid";
+                else ref.pointSnap = "exact";
+            } else if (kindOverride == SubshapeKind::Face &&
+                       (pointSnapMode_ == PointSnapMode::FacePoint ||
+                        (pointSnapMode_ == PointSnapMode::ArcCenter && badge == "圆心"))) {
+                ref.pointSnap = "exact";
+            }
+        }
     } else {
         ref.exactPickPoint = hit.hitPoint;
         ref.hasExactPickPoint = true;
@@ -6733,7 +6898,7 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
     const bool camera = purpose == PickPurpose::Camera;
     const bool projection = purpose == PickPurpose::SketchProjection;
     const bool activation = purpose == PickPurpose::Activation;
-    const auto filter = camera || projection || activation ? SelectionFilterKind::NoFilter : selectionFilter_;
+    const auto filter = camera || projection || activation ? SelectionFilterKind::NoFilter : effectiveSelectionFilter();
     if (filter == SelectionFilterKind::DatumOnly) return {};
 
     const auto* work = contextWorkComponent(partDoc_, assyDoc_, contextAssyDoc_, contextWorkCompTag_);
@@ -6747,7 +6912,8 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
     const double radius = worldPickRadiusMm();
     const bool allowFaces = filter == SelectionFilterKind::NoFilter || filter == SelectionFilterKind::FaceOnly ||
                             filter == SelectionFilterKind::SolidBody;
-    const bool allowEdges = filter == SelectionFilterKind::NoFilter || filter == SelectionFilterKind::EdgeOnly;
+    const bool allowEdges = filter == SelectionFilterKind::NoFilter || filter == SelectionFilterKind::EdgeOnly ||
+                            sketchPickTarget_ == SketchPickTarget::Origin;
     const bool allowVerts = !camera && !projection &&
         (filter == SelectionFilterKind::NoFilter || filter == SelectionFilterKind::VertexPoint);
     const bool checkOcclusion = (allowEdges || allowVerts) && !camera && !projection &&
@@ -6827,13 +6993,17 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
     if (checkPeerOcclusion) {
         std::erase_if(hits, [&](const PickHit& h) { return h.distanceAlongRay > peerOpaqueDepth + bias; });
     }
+    const bool direction = !camera && !projection && !activation && pickingDirection();
     auto depth = [&](const PickHit& h) {
+        // Pixel rounding can place a connected edge slightly closer than its
+        // vertex. Restore vertex priority after visibility/occlusion testing.
+        if (direction && h.kind == SubshapeKind::Vertex) return h.distanceAlongRay - 2 * bias;
         return h.distanceAlongRay - (detail(h) ? bias : 0.0);
     };
     std::stable_sort(hits.begin(), hits.end(), [&](const PickHit& a, const PickHit& b) {
         return depth(a) < depth(b);
     });
-    if (camera || projection || activation ||
+    if (camera || projection || activation || direction ||
         (filter != SelectionFilterKind::NoFilter && filter != SelectionFilterKind::SolidBody)) return hits;
     std::vector<PickHit> bodies;
     std::set<std::pair<SafeTag, SafeTag>> seen;
@@ -6847,7 +7017,7 @@ std::vector<PickHit> Viewport3D::hitsAt(const QPoint& pos, PickPurpose purpose) 
         candidate.displayLabel = b->name + (b->isSheet ? " - 片体" : " - 实体");
         bodies.push_back(std::move(candidate));
     }
-    if (selectionFilter_ == SelectionFilterKind::SolidBody) return bodies;
+    if (filter == SelectionFilterKind::SolidBody) return bodies;
     hits.insert(hits.end(), bodies.begin(), bodies.end());
     return hits;
 }
@@ -7076,7 +7246,10 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
-    if (event->buttons() == Qt::LeftButton && event->modifiers() == Qt::NoModifier && !liveArrowAt(pos).isEmpty()) {
+    // While constructing a second vector, allow picking the first arrow's
+    // anchor or the geometry beneath its shaft as the next reference.
+    if (!pickingDirection() && event->buttons() == Qt::LeftButton &&
+        event->modifiers() == Qt::NoModifier && !liveArrowAt(pos).isEmpty()) {
         // Both releases in a double-click must bypass model selection, which could replace this live overlay.
         cancelledButtons_.setFlag(Qt::LeftButton);
         event->accept();
@@ -7191,7 +7364,7 @@ void Viewport3D::mousePressEvent(QMouseEvent* event) {
     }
 
     // 3. 3D Manipulator Arrow Drag Start
-    if (hitTestManipulator(pos)) {
+    if (!pickingDirection() && hitTestManipulator(pos)) {
         draggingManipulator_ = true;
         manipDragStartVal_ = manipulator_.currentValue;
         setCursor(Qt::SizeVerCursor);
@@ -7930,6 +8103,7 @@ void Viewport3D::mouseMoveEvent(QMouseEvent* event) {
             boxSelecting_ = true;
             boxCurrentPos_ = pos;
             hoverHit_.reset();
+            hoveredDatumAxis_ = {};
             hoverSnapBadge_.clear();
             update();
             return;
@@ -7943,7 +8117,7 @@ void Viewport3D::updateModelHover(const QPoint& pos) {
     // Hover Pre-Highlighting & Exact 3D Point Snap in 3D Mode (Part & Assembly!)
     std::optional<PickHit> nextHover;
     std::string nextBadge;
-    if (selectionFilter_ != SelectionFilterKind::DatumOnly && (partDoc_ != nullptr || assyDoc_ != nullptr)) {
+    if (effectiveSelectionFilter() != SelectionFilterKind::DatumOnly && (partDoc_ != nullptr || assyDoc_ != nullptr)) {
         auto hits = hitsAt(pos);
         if (!hits.empty()) {
             nextHover = hits.front();
@@ -7956,9 +8130,14 @@ void Viewport3D::updateModelHover(const QPoint& pos) {
         }
     }
 
+    QLineF nextAxis;
+    if ((!nextHover || nextHover->kind == SubshapeKind::Face) && datumAxisAt(pos, &nextAxis)) {
+        nextHover.reset();
+        nextBadge.clear();
+    }
     const auto nextRegion = modelSketchRegionAt(pos);
     if (nextRegion) { nextHover.reset(); nextBadge.clear(); }
-    const bool targetChanged = nextHover.has_value() != hoverHit_.has_value() ||
+    const bool targetChanged = nextAxis != hoveredDatumAxis_ || nextHover.has_value() != hoverHit_.has_value() ||
         (nextHover && hoverHit_ && (nextHover->componentInstanceTag != hoverHit_->componentInstanceTag ||
          nextHover->objectTag != hoverHit_->objectTag || nextHover->kind != hoverHit_->kind ||
          nextHover->subshapeIndex != hoverHit_->subshapeIndex));
@@ -7967,6 +8146,7 @@ void Viewport3D::updateModelHover(const QPoint& pos) {
     if (targetChanged || regionChanged) resetCursorBadge();
     const bool changed = targetChanged || regionChanged || nextBadge != hoverSnapBadge_ ||
         (nextHover && hoverHit_ && (nextHover->hitPoint - hoverHit_->hitPoint).lengthSq() > 1e-4);
+    hoveredDatumAxis_ = nextAxis;
     hoverHit_ = std::move(nextHover);
     hoverSnapBadge_ = std::move(nextBadge);
     armCursorBadge();
@@ -8034,7 +8214,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
             const auto hits = hitsAt(pos);
             if (!hits.empty()) {
                 top = hits.front();
-                if (selectionFilter_ == SelectionFilterKind::SolidBody) {
+                if (effectiveSelectionFilter() == SelectionFilterKind::SolidBody) {
                     top->kind = SubshapeKind::Solid;
                     top->subshapeIndex = 1;
                 }
@@ -8228,6 +8408,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
     // 2. 3D Rubber-Band Box Selection Completion (drag > 4x4 px)
     if (boxSelecting_ && (boxDx > 4 && boxDy > 4)) {
         boxSelecting_ = false;
+        const auto filter = effectiveSelectionFilter();
 
         std::vector<TopoRef> boxedRefs;
         auto pushUniqueRef = [&](const TopoRef& r) {
@@ -8262,7 +8443,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
                 }
             };
 
-            if (selectionFilter_ == SelectionFilterKind::SolidBody) {
+            if (filter == SelectionFilterKind::SolidBody) {
                 BoxState state;
                 testTriangles([&](int) -> BoxState& { return state; });
                 if (state.selected(insideWindow)) {
@@ -8276,7 +8457,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
                 return;
             }
 
-            if (selectionFilter_ == SelectionFilterKind::VertexPoint && !b.brep.isNull()) {
+            if (filter == SelectionFilterKind::VertexPoint && !b.brep.isNull()) {
                 const int nv = b.brep.vertexCount();
                 for (int vi = 1; vi <= nv; ++vi) {
                     BoxState state;
@@ -8287,11 +8468,10 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
             }
 
             // Edges (EdgeOnly or NoFilter)
-            if (selectionFilter_ == SelectionFilterKind::EdgeOnly ||
-                selectionFilter_ == SelectionFilterKind::NoFilter) {
+            if (filter == SelectionFilterKind::EdgeOnly || filter == SelectionFilterKind::NoFilter) {
                 for (const auto& ep : b.mesh.edges) {
                     if (ep.points.empty() || ep.edgeIndex < 1) continue;
-                    if (ep.isSeam && selectionFilter_ != SelectionFilterKind::EdgeOnly) continue;
+                    if (ep.isSeam && filter != SelectionFilterKind::EdgeOnly) continue;
 
                     BoxState state;
                     if (ep.points.size() == 1) testPrimitive(state, {xf.applyPoint(ep.points.front())});
@@ -8313,8 +8493,7 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
             }
 
             // Faces (FaceOnly or NoFilter)
-            if (selectionFilter_ == SelectionFilterKind::FaceOnly ||
-                selectionFilter_ == SelectionFilterKind::NoFilter) {
+            if (filter == SelectionFilterKind::FaceOnly || filter == SelectionFilterKind::NoFilter) {
                 std::map<int, BoxState> faceStates;
                 testTriangles([&](int fi) -> BoxState& { return faceStates[fi]; });
                 for (const auto& [fi, state] : faceStates) {
@@ -8399,16 +8578,22 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
             selectSketchRegion(*region, ctrlHeld);
             return;
         }
-        if (!ctrlHeld && !selectedSketchRegions_.empty()) clearSelectedSketchRegions();
+        if (modelSketchRegionPickingAllowed_ && !ctrlHeld && !selectedSketchRegions_.empty()) clearSelectedSketchRegions();
     }
     const auto allHits = hitsAt(pos);
 
     if (!allHits.empty()) {
         const PickHit& hit = allHits.front();
+        // Respect visible vertex and edge hits. A drawn datum arrow can be
+        // picked over a face, but the translucent quads must not mask it.
+        if (singleClick && pickingDirection() && hit.kind == SubshapeKind::Face && tryPickDatum(pos, ctrlHeld, true)) {
+            update();
+            return;
+        }
         SafeTag owner = hit.objectTag;
         const auto* body = resolveHitSceneBody(partDoc_, assyDoc_, hit, nullptr, &owner);
         std::vector<int> indices;
-        if (body && !body->brep.isNull()) {
+        if (sketchPickTarget_ == SketchPickTarget::None && !adaptiveDirectionPicking_ && body && !body->brep.isNull()) {
             if (hit.kind == SubshapeKind::Face && faceSelectionRule_ != FaceSelectionRule::SingleFace) {
                 indices = body->brep.selectFacesByRule(faceSelectionRule_, hit.subshapeIndex);
             } else if (hit.kind == SubshapeKind::Edge) {
@@ -8473,66 +8658,109 @@ void Viewport3D::mouseReleaseEvent(QMouseEvent* event) {
         }
     }
 
-    // 4. Datum Plane Picking Fallback (Active Custom Datum Planes + World XY/YZ/ZX)
-    if (datumDisplayVisible_ && assyDoc_ == nullptr) {
-        if (partDoc_ && !partDoc_->activeDatums().empty()) {
-            for (const auto& d : partDoc_->activeDatums()) {
-                if (d.kind != FeatureKind::DatumPlane || !partDoc_->layers().isObjectSelectable(d.featureTag)) continue;
-                const double s = d.displayHalfSizeMm;
-                QPolygonF pl;
-                pl << worldToScreen(d.csys.origin - d.csys.xAxis * s - d.csys.yAxis * s)
-                   << worldToScreen(d.csys.origin + d.csys.xAxis * s - d.csys.yAxis * s)
-                   << worldToScreen(d.csys.origin + d.csys.xAxis * s + d.csys.yAxis * s)
-                   << worldToScreen(d.csys.origin - d.csys.xAxis * s + d.csys.yAxis * s);
-                if (pl.containsPoint(pos, Qt::OddEvenFill)) {
-                    emit datumPlanePicked(d.featureTag, d.csys);
-                    emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromStdString(d.name)));
-                    update();
-                    QOpenGLWidget::mouseReleaseEvent(event);
-                    return;
-                }
-            }
-        }
-
-        const double plSz = std::clamp(camDistance_ * 0.14, 18.0, 65.0) * 0.62;
-        std::vector<std::pair<SafeTag, CoordinateSystem>> csysCandidates;
-        if (partDoc_ && !partDoc_->activeDatums().empty()) {
-            for (const auto& d : partDoc_->activeDatums()) {
-                if (d.kind == FeatureKind::DatumCsys && partDoc_->layers().isObjectSelectable(d.featureTag)) {
-                    csysCandidates.emplace_back(d.featureTag, d.csys);
-                }
-            }
-        } else if (!partDoc_ || partDoc_->layers().isLayerVisible(LayerManager::kLayerDatums)) {
-            csysCandidates.emplace_back(kNullTag, CoordinateSystem::worldXY());
-        }
-        for (const auto& [dTag, cs] : csysCandidates) {
-            const std::array<std::pair<CoordinateSystem, const char*>, 3> planes{{
-                {{cs.origin, cs.xAxis, cs.yAxis, cs.zAxis}, "基准平面 XY"},
-                {{cs.origin, cs.yAxis, cs.zAxis, cs.xAxis}, "基准平面 YZ"},
-                {{cs.origin, cs.zAxis, cs.xAxis, cs.yAxis}, "基准平面 ZX"},
-            }};
-            for (const auto& [pl, name] : planes) {
-                QPolygonF quad;
-                quad << worldToScreen(pl.origin)
-                     << worldToScreen(pl.origin + pl.xAxis * plSz)
-                     << worldToScreen(pl.origin + pl.xAxis * plSz + pl.yAxis * plSz)
-                     << worldToScreen(pl.origin + pl.yAxis * plSz);
-                if (quad.containsPoint(pos, Qt::OddEvenFill)) {
-                    emit datumPlanePicked(dTag, pl);
-                    emit statusPromptRequested(QStringLiteral("已选择 %1").arg(QString::fromUtf8(name)));
-                    update();
-                    QOpenGLWidget::mouseReleaseEvent(event);
-                    return;
-                }
-            }
-        }
-    }
-
-    if (!ctrlOrShiftHeld) {
-        clearSelection();
-    }
+    const bool datumPicked = singleClick && tryPickDatum(pos, ctrlHeld);
+    if (!datumPicked && !ctrlOrShiftHeld) clearSelection();
     update();
     QOpenGLWidget::mouseReleaseEvent(event);
+}
+
+std::optional<TopoRef> Viewport3D::datumAxisAt(const QPoint& pos, QLineF* projected) const {
+    if (!datumDisplayVisible_ || !pickingDirection()) return {};
+    std::optional<TopoRef> best;
+    double nearest = 6.4;
+    auto consider = [&](SafeTag tag, int index, Vec3 origin, Vec3 direction, double from, double to) {
+        bool v0 = false, v1 = false;
+        const auto p0 = worldToScreen(origin + direction * from, &v0);
+        const auto p1 = worldToScreen(origin + direction * to, &v1);
+        if (!v0 || !v1 || QLineF(p0, p1).length() < 1.0) return;
+        const auto distance = distancePointToSegment2D(pos, p0, p1);
+        if (distance > nearest) return;
+        nearest = distance;
+        auto& ref = best.emplace();
+        ref.bodyFeatureTag = tag;
+        ref.kind = SubshapeKind::Edge;
+        ref.transientIndex = index;
+        ref.direction = direction;
+        ref.exactPickPoint = origin;
+        ref.hasExactPickPoint = true;
+        if (projected) *projected = QLineF(p0, p1);
+    };
+    auto csys = [&](SafeTag tag, const CoordinateSystem& frame) {
+        if (wcsDynamicsActive_ || partMoveBodyTag_) return;
+        // Negative indices distinguish the three drawn positive axes from
+        // ordinary B-rep edges and preserve the axis choice if the CSYS moves.
+        const double len = datumAxisLength(camDistance_);
+        consider(tag, -1, frame.origin, frame.xAxis, 0, len);
+        consider(tag, -2, frame.origin, frame.yAxis, 0, len);
+        consider(tag, -3, frame.origin, frame.zAxis, 0, len);
+    };
+    if (assyDoc_) csys(kNullTag, assyDoc_->referenceCsys());
+    else if (partDoc_ && !partDoc_->activeDatums().empty()) {
+        for (const auto& d : partDoc_->activeDatums()) {
+            if (!partDoc_->layers().isObjectSelectable(d.featureTag)) continue;
+            if (d.kind == FeatureKind::DatumCsys) csys(d.featureTag, d.csys);
+            else if (d.kind == FeatureKind::DatumAxis) {
+                const double len = std::max(25.0, d.displayHalfSizeMm);
+                consider(d.featureTag, 0, d.csys.origin, d.csys.zAxis, -len, len);
+            }
+        }
+    } else if (!partDoc_ || partDoc_->layers().isLayerSelectable(LayerManager::kLayerDatums)) {
+        csys(kNullTag, CoordinateSystem::worldXY());
+    }
+    return best;
+}
+
+bool Viewport3D::tryPickDatum(const QPoint& pos, bool toggle, bool axesOnly) {
+    if (!datumDisplayVisible_ || (assyDoc_ && !pickingDirection())) return false;
+    if (auto axis = datumAxisAt(pos)) {
+        selectPickedRef(*axis, toggle);
+        return true;
+    }
+    if (axesOnly || sketchPickTarget_ == SketchPickTarget::Path || sketchPickTarget_ == SketchPickTarget::Origin)
+        return false;
+
+    // In an isometric view one principal plane may be covered entirely by the
+    // other two. Rank overlapping hits by distance to each projected center.
+    double nearest = std::numeric_limits<double>::infinity();
+    SafeTag tag = kNullTag;
+    std::optional<CoordinateSystem> picked;
+    QString label;
+    auto consider = [&](SafeTag owner, const CoordinateSystem& frame, double lo, double hi, const QString& name) {
+        auto project = [&](double u, double v) {
+            return worldToScreen(frame.origin + frame.xAxis * u + frame.yAxis * v);
+        };
+        const QPolygonF quad{project(lo, lo), project(hi, lo), project(hi, hi), project(lo, hi)};
+        if (!quad.containsPoint(pos, Qt::OddEvenFill)) return;
+        const double mid = (lo + hi) * 0.5;
+        const auto distance = QLineF(pos, project(mid, mid)).length();
+        if (distance >= nearest) return;
+        nearest = distance;
+        picked = frame;
+        tag = owner;
+        label = name;
+    };
+    auto considerCsys = [&](SafeTag owner, const CoordinateSystem& cs) {
+        const double s = datumAxisLength(camDistance_) * 0.62;
+        consider(owner, principalPlane(cs, 0), 0, s, QStringLiteral("基准平面 XY"));
+        consider(owner, principalPlane(cs, 1), 0, s, QStringLiteral("基准平面 YZ"));
+        consider(owner, principalPlane(cs, 2), 0, s, QStringLiteral("基准平面 ZX"));
+    };
+    if (assyDoc_) considerCsys(kNullTag, assyDoc_->referenceCsys());
+    else if (partDoc_ && !partDoc_->activeDatums().empty()) {
+        for (const auto& d : partDoc_->activeDatums()) {
+            if (!partDoc_->layers().isObjectSelectable(d.featureTag)) continue;
+            if (d.kind == FeatureKind::DatumPlane)
+                consider(d.featureTag, d.csys, -d.displayHalfSizeMm, d.displayHalfSizeMm, QString::fromStdString(d.name));
+            else if (d.kind == FeatureKind::DatumCsys)
+                considerCsys(d.featureTag, d.csys);
+        }
+    } else if (!partDoc_ || partDoc_->layers().isLayerSelectable(LayerManager::kLayerDatums)) {
+        considerCsys(kNullTag, CoordinateSystem::worldXY());
+    }
+    if (!picked) return false;
+    emit statusPromptRequested(QStringLiteral("已选择 %1").arg(label));
+    emit datumPlanePicked(tag, *picked);
+    return true;
 }
 
 QString Viewport3D::liveArrowAt(QPointF pos) const {
@@ -8550,6 +8778,12 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
 
     quickPickHoldTimer_->stop();
     if (event->button() == Qt::LeftButton) {
+        // A rapid second point must still reach the active collector, even
+        // when the projected location also touches the WCS or a datum.
+        if (pickingDirection()) {
+            mousePressEvent(event);
+            return;
+        }
         const auto key = liveArrowAt(pos);
         if (!key.isEmpty()) {
             cancelledButtons_.setFlag(Qt::LeftButton);
@@ -8566,7 +8800,7 @@ void Viewport3D::mouseDoubleClickEvent(QMouseEvent* event) {
     // The projected origin can overlap the peer under the cursor. Resolve that peer first.
     std::optional<SafeTag> partDatum;
     if (event->button() == Qt::LeftButton && datumDisplayVisible_ && !isInSketchTask()) {
-        const double axisLen = std::clamp(camDistance_ * 0.14, 18.0, 65.0);
+        const double axisLen = datumAxisLength(camDistance_);
         auto hitDatumCsys = [&](const CoordinateSystem& cs) {
             bool visO = false;
             const QPointF sO = worldToScreen(cs.origin, &visO);
@@ -8960,10 +9194,10 @@ void Viewport3D::showQuickPickMenu(
         QAction* act = menu.addAction(QStringLiteral("%1. %2").arg(i + 1).arg(label));
         act->setData(QVariant::fromValue(qulonglong(i)));
         connect(act, &QAction::triggered, this, [this, h, multiToggle]() {
-            const SubshapeKind targetKind = (selectionFilter_ == SelectionFilterKind::SolidBody)
+            const SubshapeKind targetKind = (effectiveSelectionFilter() == SelectionFilterKind::SolidBody)
                 ? SubshapeKind::Solid
                 : h.kind;
-            const int targetIdx = (selectionFilter_ == SelectionFilterKind::SolidBody)
+            const int targetIdx = (effectiveSelectionFilter() == SelectionFilterKind::SolidBody)
                 ? 1
                 : h.subshapeIndex;
             const TopoRef ref = pickRef(h, targetKind, targetIdx);
@@ -9036,6 +9270,7 @@ void Viewport3D::clearHover() {
     resetCursorBadge();
     cubeHoverPos_.reset();
     hoverHit_.reset();
+    hoveredDatumAxis_ = {};
     hoverSnapBadge_.clear();
     hoveredSketchRegion_.reset();
     hoveredPoleIndex_ = -1;
@@ -9148,6 +9383,7 @@ void Viewport3D::drawCursorBadge(QPainter& painter, const QRectF& snapLabel) {
 QString Viewport3D::selectionSummaryText() const {
     int faces = 0, edges = 0, vertices = 0, bodies = 0, components = 0;
     for (const auto& ref : selectedRefs_) {
+        if (!ref.pointSnap.empty()) { ++vertices; continue; }
         switch (ref.kind) {
         case SubshapeKind::Face: ++faces; break;
         case SubshapeKind::Edge: ++edges; break;
@@ -9228,8 +9464,11 @@ QString Viewport3D::hoverSummaryText() const {
 }
 
 void Viewport3D::setDatumDisplayVisible(bool visible) {
+    if (datumDisplayVisible_ == visible) return;
     datumDisplayVisible_ = visible;
+    hoveredDatumAxis_ = {};
     hudToolbar_->syncState();
+    emit datumDisplayVisibilityChanged(visible);
     update();
 }
 

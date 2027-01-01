@@ -114,7 +114,7 @@ inline UiPalette palette(ThemeMode mode) {
         p.keycapBg = c("#2A2C29"); p.keycapBorder = c("#4A4D47"); p.keycapText = c("#ECEDE9");
         p.viewportTop = c("#161715"); p.viewportBottom = c("#232422");
         p.deskTop = c("#1E1F1D"); p.deskBottom = c("#151614");
-        p.axisX = c("#F26D6D"); p.axisY = c("#5CC58A"); p.axisZ = c("#C98BE6");
+        p.axisX = c("#F26D6D"); p.axisY = c("#5CC58A");
     } else {
         p.dark = false;
         p.window = c("#FDFCF9"); p.chrome = c("#F9F8F4"); p.ribbon = c("#FFFFFF"); p.ribbonTabBar = c("#FFFFFF");
@@ -134,8 +134,9 @@ inline UiPalette palette(ThemeMode mode) {
         p.keycapBg = c("#FFFFFF"); p.keycapBorder = c("#DCD9D0"); p.keycapText = c("#3A3D38");
         p.viewportTop = c("#F4F2EB"); p.viewportBottom = c("#FDFCF9");
         p.deskTop = c("#EFEDE6"); p.deskBottom = c("#E4E1D8");
-        p.axisX = c("#D93636"); p.axisY = c("#2E9A4F"); p.axisZ = c("#8B3FA8");
+        p.axisX = c("#D93636"); p.axisY = c("#2E9A4F");
     }
+    p.axisZ = p.warning; // Amber on the viewport triad and coordinate-system icons.
     return p;
 }
 

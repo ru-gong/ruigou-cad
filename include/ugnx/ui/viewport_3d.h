@@ -221,6 +221,8 @@ public:
     void setRenderStyle(RenderStyleMode style);
     [[nodiscard]] RenderStyleMode renderStyle() const noexcept { return renderStyle_; }
     void setSelectionFilter(SelectionFilterKind filter) noexcept { selectionFilter_ = filter; }
+    void setAdaptiveDirectionPicking(bool enabled);
+    void setModelSketchRegionPickingAllowed(bool allowed);
     void setEdgeChainIntent(EdgeChainIntent intent) noexcept { edgeChainIntent_ = intent; }
     void setFaceSelectionRule(FaceSelectionRule rule) noexcept { faceSelectionRule_ = rule; }
     [[nodiscard]] FaceSelectionRule faceSelectionRule() const noexcept { return faceSelectionRule_; }
@@ -264,6 +266,10 @@ public:
     void setPreviewCsys(const std::optional<CoordinateSystem>& csys, SafeTag editingDatumTag = kNullTag);
     void clearPreviewCsys();
     [[nodiscard]] const std::optional<CoordinateSystem>& previewCsys() const noexcept { return previewCsys_; }
+    void setSketchPlacementPreview(const std::optional<CoordinateSystem>& frame);
+    void clearSketchPlacementPreview();
+    [[nodiscard]] std::optional<CoordinateSystem> sketchPlacementPreview() const noexcept { return sketchPlacementPreview_; }
+    void setSketchPlacementCollector(const QString& key);
     void setPartMoveBodyTag(SafeTag sceneBodyTag);
     [[nodiscard]] SafeTag partMoveBodyTag() const noexcept { return partMoveBodyTag_; }
     [[nodiscard]] const RigidTransform& partMovePreviewTransform() const noexcept { return partMoveDeltaXf_; }
@@ -360,6 +366,7 @@ signals:
     void entityPicked(const TopoRef& ref, bool multiSelectToggle);
     void boxSelectionCompleted(const std::vector<TopoRef>& refs, bool additive);
     void datumPlanePicked(SafeTag datumFeatureTag, const CoordinateSystem& plane);
+    void datumDisplayVisibilityChanged(bool visible);
     void manipulatorDragged(const QString& parameterKey, double newValue);
     void sketchRegionPicked(SafeTag sketchFeatureTag, int regionId, bool additive);
     void sketchModified(const SketchSolveReport& report);
@@ -391,6 +398,7 @@ protected:
 
 private:
     friend class UX_WP2;
+    friend class SketchPlacement;
     void repositionHud();
     void syncSelectionChip();
     void syncContextBanner();
@@ -420,6 +428,7 @@ private:
     void drawViewCubeHud(QPainter& painter);
     void drawWcsTriadHud(QPainter& painter);
     void drawDatumCsysOverlay(QPainter& painter);
+    void drawSketchPlacementPreview(QPainter& painter);
     void drawManipulatorOverlay(QPainter& painter);
     void drawMeasurementOverlay(QPainter& painter);
     struct OverlayLayout;
@@ -455,9 +464,14 @@ private:
     int hitTestTriad(const QPoint& pos, TriadTarget target) const;
     void dragTriad(const QPoint& pos, bool smooth);
     enum class PickPurpose { Select, QuickPick, Camera, SketchProjection, Activation };
+    enum class SketchPickTarget { None, Plane, Path, Direction, Origin };
+    bool pickingDirection() const noexcept;
+    SelectionFilterKind effectiveSelectionFilter() const noexcept;
     std::vector<PickHit> hitsAt(const QPoint& pos, PickPurpose purpose = PickPurpose::Select) const;
     RigidTransform partPlacement(SafeTag bodyTag) const;
     TopoRef pickRef(const PickHit& hit, SubshapeKind kind, int index) const;
+    std::optional<TopoRef> datumAxisAt(const QPoint& pos, QLineF* projected = nullptr) const;
+    bool tryPickDatum(const QPoint& pos, bool toggle, bool axesOnly = false);
     void selectPickedRef(const TopoRef& ref, bool toggle);
     void quickPickHeld();
     [[nodiscard]] Vec3 resolveOrbitPivotAt(const QPoint& pos) const;
@@ -481,6 +495,9 @@ private:
     ds::UiPalette hudPalette_ = ds::palette(themeMode_);
     RenderStyleMode renderStyle_ = RenderStyleMode::ShadedWithEdges;
     SelectionFilterKind selectionFilter_ = SelectionFilterKind::NoFilter;
+    SketchPickTarget sketchPickTarget_ = SketchPickTarget::None;
+    bool adaptiveDirectionPicking_ = false;
+    bool modelSketchRegionPickingAllowed_ = true;
     EdgeChainIntent edgeChainIntent_ = EdgeChainIntent::SingleEdge;
     FaceSelectionRule faceSelectionRule_ = FaceSelectionRule::SingleFace;
     PointSnapMode pointSnapMode_ = PointSnapMode::AutoInfer;
@@ -570,6 +587,7 @@ private:
     std::vector<TopoRef> slot2Refs_;
     std::vector<TopoRef> constructionRefs_;
     std::optional<PickHit> hoverHit_;
+    QLineF hoveredDatumAxis_;
     std::string hoverSnapBadge_;
 
     // 3D Handle + On-Canvas Floating Input + Assembly 6-DOF Move Triad
@@ -581,6 +599,7 @@ private:
     CoordinateSystem wcs_;
     bool wcsVisible_ = false, wcsDynamicsActive_ = false;
     std::optional<CoordinateSystem> previewCsys_;
+    std::optional<CoordinateSystem> sketchPlacementPreview_;
     SafeTag previewCsysEditingTag_ = kNullTag;
     TriadTarget dragTarget_ = TriadTarget::Assembly;
     int triadHandle_ = 0; // 1..3 translate, 4..6 rotate

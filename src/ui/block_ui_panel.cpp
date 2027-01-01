@@ -249,22 +249,32 @@ void SelectionCollectorWidget::setSlotColorIndex(int index) {
     updateVisuals();
 }
 
+void SelectionCollectorWidget::setAdaptiveDirection(bool enabled) {
+    adaptiveDirection_ = enabled;
+    updateVisuals();
+}
+
 void SelectionCollectorWidget::setSelectedRefs(const std::vector<TopoRef>& refs) {
     std::vector<TopoRef> next = refs;
-    if (!allowMultiple_ && next.size() > 1) {
+    if (adaptiveDirection_ && next.size() > 1) {
+        const auto& a = next[next.size() - 2];
+        const auto& b = next.back();
+        if (a.isDirectionPoint() && b.isDirectionPoint()) next = {a, b};
+        else next = {b};
+    } else if (!allowMultiple_ && next.size() > 1) {
         next = {next.back()};
     }
 
     bool same = (next.size() == refs_.size());
     if (same) {
         for (std::size_t i = 0; i < next.size(); ++i) {
-            if (!sameTopoRef(next[i], refs_[i])) {
+            if (next[i].pointSnap != refs_[i].pointSnap || !sameTopoRef(next[i], refs_[i])) {
                 same = false;
                 break;
             }
             if (next[i].hasExactPickPoint != refs_[i].hasExactPickPoint ||
                 (next[i].hasExactPickPoint &&
-                 (next[i].exactPickPoint - refs_[i].exactPickPoint).lengthSq() > 1e-6)) {
+                 (next[i].exactPickPoint - refs_[i].exactPickPoint).lengthSq() > 1e-12)) {
                 same = false;
                 break;
             }
@@ -280,6 +290,29 @@ void SelectionCollectorWidget::setSelectedRefs(const std::vector<TopoRef>& refs)
 }
 
 void SelectionCollectorWidget::addOrToggleRef(const TopoRef& ref) {
+    if (adaptiveDirection_) {
+        // Only a pending point can extend the current direction. Every other
+        // pick starts a replacement, including the next point after a pair.
+        if (pendingSecondPoint() && ref.isDirectionPoint()) {
+            const auto& start = refs_.front();
+            // Geometric snaps are resolved by the owner in design space. A
+            // stale display coordinate cannot identify two different snaps.
+            const bool samePick = sameTopoRef(start, ref) && start.pointSnap == ref.pointSnap;
+            const bool coincident = samePick && (!start.hasExactPickPoint || !ref.hasExactPickPoint ||
+                (start.exactPickPoint - ref.exactPickPoint).lengthSq() <= 1e-12);
+            if (coincident) {
+                emit pickRejected(QStringLiteral("两点重合，请选择另一个不同的点作为终点"));
+                return;
+            }
+            refs_.push_back(ref);
+        } else {
+            refs_ = {ref};
+        }
+        updateVisuals();
+        if (!pendingSecondPoint()) emit singlePickSatisfied(slotKey_);
+        emit selectionModified();
+        return;
+    }
     if (!allowMultiple_) {
         if (refs_.size() == 1 && sameTopoRef(refs_.front(), ref)) {
             if (ref.hasExactPickPoint &&
@@ -381,7 +414,8 @@ void SelectionCollectorWidget::updateVisuals() {
         lastGlyphDpr_ = dpr;
     }
     if (themeChanged) clearBtn_->setIcon(VectorIcons::icon(CadIconId::UiClose, mode_ == ThemeMode::HorizonDark));
-    const QString count = filled ? QStringLiteral("已选 %1").arg(refs_.size())
+    const QString count = pendingSecondPoint() ? QStringLiteral("P1 / 2") :
+        adaptiveDirection_ && refs_.size() == 2 ? QStringLiteral("P1 → P2") : filled ? QStringLiteral("已选 %1").arg(refs_.size())
         : !active_ ? QStringLiteral("未选") : optional_ ? QStringLiteral("可选") : QStringLiteral("待选择");
     countBadge_->setText(count);
     setAccessibleName(promptLabel_ + QLatin1Char(' ') + count);
@@ -520,6 +554,7 @@ BlockUiDialogPanel::BlockUiDialogPanel(QWidget* parent)
         }
         for (auto* col : collectorOrder_) {
             if (!col) continue;
+            if (col->isAdaptiveDirection() && !col->selectedRefs().empty()) emit directionSelectionChanged({});
             QSignalBlocker blk(col);
             col->clearRefs();
         }
@@ -674,9 +709,19 @@ QVBoxLayout* BlockUiDialogPanel::addBlockGroup(const QString& groupTitle, const 
     return layout;
 }
 
+void BlockUiDialogPanel::beginBatchUpdate() {
+    // Showing a group normally forces a layout of the entire scroll area.
+    // Let Qt lay out the final set of groups once, after the outermost batch.
+    if (batchUpdateDepth_++ == 0)
+        groupsContainerLayout_->parentWidget()->layout()->setEnabled(false);
+}
+
 void BlockUiDialogPanel::endBatchUpdate() {
     Q_ASSERT(batchUpdateDepth_ > 0);
     if (--batchUpdateDepth_ == 0) {
+        auto* layout = groupsContainerLayout_->parentWidget()->layout();
+        layout->setEnabled(true);
+        layout->invalidate();
         updateVisibleCollector();
         emitDualSlotState();
     }
@@ -749,6 +794,9 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(QVBoxLayout* group, c
     fieldRows_[key] = col;
 
     connect(col, &SelectionCollectorWidget::activated, this, &BlockUiDialogPanel::activateCollector);
+    connect(col, &SelectionCollectorWidget::pickRejected, this, [this](const QString& reason) {
+        setStatusBanner(reason, true);
+    });
     connect(col, &SelectionCollectorWidget::singlePickSatisfied, this, [this,col](const QString&) {
         if (!isCollectorLogicallyVisible(col)) return;
         // Complete the current vector's inputs before its solver can advance to another owner.
@@ -762,9 +810,20 @@ SelectionCollectorWidget* BlockUiDialogPanel::addCollector(QVBoxLayout* group, c
             }
             return;
         }
+        if (col->isAdaptiveDirection()) {
+            // An optional slot must not steal subsequent direction corrections.
+            for (auto* next : collectorOrder_) {
+                if (!next->optional_ && next->selectedRefs().empty() && isCollectorLogicallyVisible(next)) {
+                    activateCollector(next->slotKey());
+                    break;
+                }
+            }
+            return;
+        }
         advanceToNextUnfilledCollector();
     });
-    connect(col, &SelectionCollectorWidget::selectionModified, this, [this]() {
+    connect(col, &SelectionCollectorWidget::selectionModified, this, [this, col]() {
+        if (col->isAdaptiveDirection()) emit directionSelectionChanged(col->selectedRefs());
         hint_.clear();
         refreshCue();
         emitDualSlotState();
@@ -799,7 +858,7 @@ void BlockUiDialogPanel::setCollectorExpectedKind(const QString& key, SubshapeKi
 void BlockUiDialogPanel::setCollectorAllowMultiple(const QString& key, bool multi) {
     if (auto* col = collectors_.value(key)) {
         col->allowMultiple_ = multi;
-        if (!multi && col->refs_.size() > 1) col->setSelectedRefs({col->refs_.back()});
+        if (!multi && !col->isAdaptiveDirection() && col->refs_.size() > 1) col->setSelectedRefs({col->refs_.back()});
         refreshCue();
     }
 }
@@ -1115,7 +1174,8 @@ bool BlockUiDialogPanel::hasInvalidExpressions(QString* firstInvalidKeyOut) cons
 bool BlockUiDialogPanel::hasUnfilledRequiredCollectors(QString* firstMissingSlotOut) const {
     if (firstMissingSlotOut) firstMissingSlotOut->clear();
     for (const auto* col : collectorOrder_) {
-        if (col->optional_ || !col->selectedRefs().empty() || !activeForValidation(col, this)) continue;
+        if (!activeForValidation(col, this)) continue;
+        if (!col->pendingSecondPoint() && (col->optional_ || !col->selectedRefs().empty())) continue;
         if (firstMissingSlotOut) *firstMissingSlotOut = col->slotKey();
         return true;
     }
@@ -1361,6 +1421,12 @@ void BlockUiDialogPanel::setCollectorOptional(const QString& key, bool optional)
     refreshCue();
 }
 
+SelectionCollectorWidget* BlockUiDialogPanel::pendingDirection() const {
+    for (auto* col : collectorOrder_)
+        if (col->pendingSecondPoint() && activeForValidation(col, this)) return col;
+    return nullptr;
+}
+
 StepCueState BlockUiDialogPanel::currentStepCue() const {
     StepCueState cue;
     if (!isCommandActive()) return cue;
@@ -1376,6 +1442,15 @@ StepCueState BlockUiDialogPanel::currentStepCue() const {
         }
     }
     ++cue.stepCount;
+    if (pendingDirection()) {
+        cue.ready = false;
+        cue.stepIndex = activeIndex ? activeIndex : cue.stepCount;
+        cue.instruction = activeCommandId_ == "UG_ANALYZE_MEASURE"
+            ? QStringLiteral("已选起点，请继续选择第 2 个点建立矢量")
+            : QStringLiteral("已选参考起点，请继续选择第 2 个点以建立方向向量");
+        cue.nextHint = QStringLiteral("选择面或边可直接替换方向，清除可重新选择");
+        return cue;
+    }
     cue.ready = !firstMissing;
     if (cue.ready) {
         cue.stepIndex = cue.stepCount;
@@ -1430,6 +1505,17 @@ void BlockUiDialogPanel::updateVisibleCollector() {
 
 bool BlockUiDialogPanel::advanceOrConfirm() {
     if (!isCommandActive()) return false;
+    if (auto* pending = pendingDirection()) {
+        activateCollector(pending->slotKey());
+        setStatusBanner("已选第 1 个参考点，请继续选择第 2 个点建立方向向量（或清除参考方向）", true);
+        return true;
+    }
+    if (activeCollector_ && (activeCollector_->isAdaptiveDirection() || activeCommandId_ == "UG_DATUM_AXIS") && extraReadyGate_) {
+        if (const auto reason = extraReadyGate_()) {
+            setStatusBanner(*reason, true);
+            return true;
+        }
+    }
     if (!currentStepCue().ready && (!activeCollector_ || !activeCollector_->selectedRefs().empty() || activeCollector_->optional_)) {
         const auto* previous = activeCollector_;
         advanceToNextUnfilledCollector();

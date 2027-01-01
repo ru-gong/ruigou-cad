@@ -369,6 +369,7 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QTabWidget#UgRibbonTabs::pane {
             background: %3; border: none; border-top: 1px solid %4; border-bottom: 1px solid %4;
         }
+        QTabWidget#UgRibbonTabs::tab-bar { alignment: left; }
         QTabWidget#UgRibbonTabs > QTabBar { background: %5; }
         QTabWidget#UgRibbonTabs > QTabBar::tab {
             height: 25px; padding: 0 14px; border-bottom: 3px solid transparent; font-weight: 600;
@@ -383,11 +384,12 @@ QString HorizonTheme::buildStyleSheet(ThemeMode mode) {
         QToolButton[ribbonLarge="true"]:hover, QToolButton[ribbonSmall="true"]:hover {
             background: %2; border-color: %4;
         }
+        QToolButton[ribbonLarge="true"]:checked { background: %10; border-color: %6; }
         QToolButton[ribbonLarge="true"]:pressed, QToolButton[ribbonSmall="true"]:pressed { background: %9; }
         QScrollArea#RibbonScroller QScrollBar:horizontal { height: 0px; }
         QStatusBar QLabel { padding: 0 8px; }
     )").arg(p.ribbon.name(), p.hover.name(), p.ribbon.name(), p.borderSubtle.name(), p.ribbonTabBar.name(),
-            p.focusRing.name(), p.textTertiary.name(), p.divider.name(), p.pressed.name());
+            p.focusRing.name(), p.textTertiary.name(), p.divider.name(), p.pressed.name(), p.checked.name());
     qss += QStringLiteral(R"(
         QTabBar#UgDocTabs::scroller { width: 40px; }
         QTabBar#UgDocTabs QToolButton { background: %1; border: none; border-left: 1px solid %2; width: 20px; padding: 0; }
@@ -2080,8 +2082,8 @@ QPixmap VectorIcons::pixmap(CadIconId id, int logicalSizePx, qreal dpr, bool dar
     case CadIconId::AnalyzeCurvature:
     case CadIconId::AnalyzeDeviation: {
         QLinearGradient rainbow(5, 6, 27, 26);
-        rainbow.setColorAt(0.0, QColor("#8B3FA8"));
-        // Route the purple-to-green interpolation through warm platinum.
+        const auto theme = ds::palette(darkTheme ? ThemeMode::HorizonDark : ThemeMode::HorizonLight);
+        rainbow.setColorAt(0.0, darkTheme ? theme.warningBg : theme.accent);
         rainbow.setColorAt(0.125, pal.steelLeft);
         rainbow.setColorAt(0.25, QColor("#2F855A"));
         rainbow.setColorAt(0.5, QColor("#A3C93A"));
@@ -2295,70 +2297,83 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         const std::vector<W> all3D{
             W::Modeling, W::ShapeStudio, W::SheetMetal, W::Assemblies, W::PmiAnalysis};
 
-        std::vector<CommandDef> v;
-        v.reserve(130);
+        const std::vector<W> viewWbs{
+            W::Modeling, W::SketchTask, W::ShapeStudio, W::SheetMetal,
+            W::Assemblies, W::PmiAnalysis, W::Drafting};
+        const std::vector<W> modelAndSketchWbs{
+            W::Modeling, W::SketchTask, W::ShapeStudio, W::SheetMetal, W::Assemblies, W::PmiAnalysis};
+        const std::vector<W> synchronousWbs{W::Modeling, W::SheetMetal, W::ShapeStudio};
+        // The finder uses the first working environment as its default destination.
+        const std::vector<W> assemblyWbs{
+            W::Assemblies, W::Modeling, W::SheetMetal, W::ShapeStudio, W::PmiAnalysis};
+        const std::vector<W> applicationWbs{
+            W::Gateway, W::Modeling, W::ShapeStudio, W::SheetMetal,
+            W::Assemblies, W::PmiAnalysis, W::Drafting};
 
-        // --- 1. File, Exchange & Edit (Gateway + Global) ---
+        std::vector<CommandDef> v;
+        v.reserve(280);
+
+        // --- 1. File, Exchange & Edit (Gateway ribbon, global actions) ---
         v.push_back(makeCmd("UG_FILE_NEW", "新建部件", "New Part", "创建新的参数化 .rgcad 部件文档 (Ctrl+N)", "Ctrl+N",
             CadIconId::FileNew, true, "文件", "File", "文档", "Document",
-            {"new", "新建", "part", "部件", "xj"}, {W::Gateway, W::Modeling}));
+            {"new", "新建", "part", "部件", "xj"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_OPEN", "打开", "Open Document", "打开本地 .rgcad / .ugnx 参数化工程存档 (Ctrl+O)", "Ctrl+O",
             CadIconId::FileOpen, true, "文件", "File", "文档", "Document",
-            {"open", "打开", "load", "ugnx", "dk"}, {W::Gateway, W::Modeling}));
+            {"open", "打开", "load", "rgcad", "dk"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_SAVE", "保存工程", "Save Workspace", "保存完整特征历史、表达式、草图与 PMI 到 .rgcad (Ctrl+S)", "Ctrl+S",
             CadIconId::FileSave, true, "文件", "File", "文档", "Document",
-            {"save", "保存", "ugnx", "bc"}, {W::Gateway, W::Modeling}));
+            {"save", "保存", "rgcad", "bc"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_IMPORT_STEP", "导入 STEP", "Import STEP", "通过 OpenCASCADE STEP 转换器导入工业 B-Rep 实体 (.step/.stp/.iges)", "",
             CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
-            {"import", "step", "stp", "iges", "igs", "导入"}, {W::Gateway, W::Modeling, W::Assemblies}));
+            {"import", "step", "stp", "iges", "igs", "导入"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_OPEN_CREO_FOLDER", "打开 Creo 文件夹", "Open Creo Folder",
             "扫描 Creo 工程文件夹 (.asm.* / .prt.* / .pvz)，自动选取最高版本，默认在本机离线打开", "",
             CadIconId::UiDocAssembly, false, "文件", "File", "数据交换", "Exchange",
-            {"creo", "folder", "asm", "prt", "pvz", "ptc"}, {W::Gateway, W::Modeling, W::Assemblies}));
+            {"creo", "folder", "asm", "prt", "pvz", "ptc"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_CREO_BRIDGE_SETTINGS", "Creo 导入设置", "Creo Import Settings",
             "配置本机离线 Creo 直读引擎 (默认) 或远程 Windows Creo 桥接", "",
             CadIconId::Preferences, false, "文件", "File", "数据交换", "Exchange",
-            {"creo", "cadmpeg", "bridge", "settings", "ptc", "桥接"}, {W::Gateway, W::Modeling, W::Assemblies}));
+            {"creo", "cadmpeg", "bridge", "settings", "ptc", "桥接"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_EXPORT_STEP", "导出 STEP", "Export STEP", "导出精确 AP214/AP242 STEP 实体交换文件 (.step)", "",
             CadIconId::ExportStep, true, "文件", "File", "数据交换", "Exchange",
-            {"export", "step", "stp", "导出"}, {W::Gateway, W::Modeling, W::SheetMetal, W::Assemblies}));
+            {"export", "step", "stp", "导出"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_EXPORT_DXF", "导出 DXF", "Export DXF", "导出工程图或钣金展开轮廓为 AutoCAD R14/2018 DXF (.dxf)", "",
             CadIconId::ExportDxf, false, "文件", "File", "数据交换", "Exchange",
-            {"export", "dxf", "dwg", "flat", "展开", "导出"}, {W::Gateway, W::SheetMetal, W::Drafting}));
+            {"export", "dxf", "dwg", "flat", "展开", "导出"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_EXPORT_PDF", "导出 PDF", "Export PDF", "导出国标矢量工程图 PDF 图档 (.pdf)", "",
             CadIconId::ExportPdf, false, "文件", "File", "数据交换", "Exchange",
-            {"export", "pdf", "print", "打印", "工程图"}, {W::Gateway, W::Drafting}));
+            {"export", "pdf", "print", "打印", "工程图"}, {W::Gateway}));
         v.push_back(makeCmd("UG_FILE_EXPORT_STL", "导出 STL", "Export STL", "导出高精度三角网格供 3D 打印 (.stl)", "",
             CadIconId::ExportStep, false, "文件", "File", "数据交换", "Exchange",
-            {"export", "stl", "mesh", "3d打印"}, {W::Gateway, W::Modeling}));
+            {"export", "stl", "mesh", "3d打印"}, {W::Gateway}));
         v.push_back(makeCmd("UG_EDIT_UNDO", "撤销", "Undo", "回退上一步参数化建模操作 (Ctrl+Z)", "Ctrl+Z",
             CadIconId::Undo, false, "文件", "File", "编辑", "Edit",
-            {"undo", "撤销", "回退"}, allWbs));
+            {"undo", "撤销", "回退"}, {W::Gateway}));
         v.push_back(makeCmd("UG_EDIT_REDO", "重做", "Redo", "恢复已撤销的建模操作 (Ctrl+Y)", "Ctrl+Y",
             CadIconId::Redo, false, "文件", "File", "编辑", "Edit",
-            {"redo", "重做", "恢复"}, allWbs));
+            {"redo", "重做", "恢复"}, {W::Gateway}));
         v.push_back(makeCmd("UG_UI_THEME_TOGGLE", "切换主题", "Toggle Theme", "在 Horizon 浅色工业银蓝与深色工作室主题间切换", "",
             CadIconId::ThemeSwitch, false, "视图", "View", "界面", "Interface",
-            {"theme", "dark", "light", "主题", "深色", "浅色"}, allWbs));
+            {"theme", "dark", "light", "主题", "深色", "浅色"}, viewWbs));
 
-        // --- 2. Showcase Builders (Gateway + All) ---
+        // --- 2. Showcase Builders (Gateway ribbon, global actions) ---
         v.push_back(makeCmd("UG_DEMO_GEARBOX", "减速箱体样板", "Gearbox Housing Demo", "一键生成全参数化减速器轴承座箱体（草图+拉伸+凸台+沉头孔群+筋板+抽壳+圆角+倒角）", "",
             CadIconId::AppModeling, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
-            {"demo", "gearbox", "减速器", "箱体", "样板", "示例"}, {W::Gateway, W::Modeling}));
+            {"demo", "gearbox", "减速器", "箱体", "样板", "示例"}, {W::Gateway}));
         v.push_back(makeCmd("UG_DEMO_SHEETMETAL", "电控机箱钣金样板", "Sheet Metal Enclosure Demo", "一键生成钣金电控盒（基体突出块+四边折弯边+卷边+百叶冲孔+折弯展开图）", "",
             CadIconId::AppSheetMetal, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
-            {"demo", "sheetmetal", "钣金", "机箱", "展开"}, {W::Gateway, W::SheetMetal}));
+            {"demo", "sheetmetal", "钣金", "机箱", "展开"}, {W::Gateway}));
         v.push_back(makeCmd("UG_DEMO_ASSEMBLY", "齿轮传动装配样板", "Gear Assembly Demo", "一键构建渐开线齿轮副+深沟球轴承+GB5783六角螺栓装配体及约束求解/爆炸视图", "",
             CadIconId::ReuseGear, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
-            {"demo", "assembly", "gear", "装配", "齿轮", "螺栓", "爆炸图"}, {W::Gateway, W::Assemblies}));
+            {"demo", "assembly", "gear", "装配", "齿轮", "螺栓", "爆炸图"}, {W::Gateway}));
         v.push_back(makeCmd("UG_DEMO_DRAWING", "国标工程图样板", "GB Standard Drawing Demo", "一键生成 A3 国标三视图+全剖视图+智能尺寸+形位公差+表面粗糙度+BOM明细表", "",
             CadIconId::AppDrafting, true, "样板工程", "Showcases", "工业样板", "Industrial Demos",
-            {"demo", "drawing", "gb", "工程图", "三视图", "剖视图", "bom"}, {W::Gateway, W::Drafting}));
+            {"demo", "drawing", "gb", "工程图", "三视图", "剖视图", "bom"}, {W::Gateway}));
 
         // --- 3. Sketch Task Environment (UG_SKETCH_*) ---
         v.push_back(makeCmd("UG_SKETCH_CREATE", "草图", "Sketch", "在基准平面或实体平面上新建/进入任务环境草图", "S",
             CadIconId::SketchCreate, true, "主页", "Home", "基本体与草图", "Base & Sketch",
-            {"sketch", "草图", "ct", "2d"}, {W::Modeling, W::ShapeStudio, W::SheetMetal}));
+            {"sketch", "草图", "ct", "2d"}, {W::Modeling, W::ShapeStudio, W::SheetMetal, W::PmiAnalysis}));
         v.push_back(makeCmd("UG_SKETCH_FINISH", "完成草图", "Finish Sketch", "求解草图约束并退出草图任务环境返回三维建模 (Ctrl+Q)", "Ctrl+Q",
             CadIconId::SketchFinish, true, "草图", "Sketch", "任务", "Task",
             {"finish", "exit", "完成草图", "退出草图"}, {W::SketchTask}));
@@ -2463,13 +2478,13 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         // --- 4. Datums & Parametric Solid Modeling (UG_MODELING_* / UG_DATUM_*) ---
         v.push_back(makeCmd("UG_DATUM_PLANE", "基准平面", "Datum Plane", "按偏置距离、角度或两面中分面创建参数化基准平面", "",
             CadIconId::DatumPlane, false, "主页", "Home", "基本体与草图", "Base & Sketch",
-            {"datum plane", "基准平面", "参考面"}, {W::Modeling, W::ShapeStudio, W::SheetMetal}));
+            {"datum plane", "基准平面", "参考面"}, {W::Modeling, W::ShapeStudio, W::SheetMetal, W::PmiAnalysis}));
         v.push_back(makeCmd("UG_DATUM_AXIS", "基准轴", "Datum Axis", "通过圆柱轴心、两平面交线或两点创建基准轴", "",
             CadIconId::DatumAxis, false, "主页", "Home", "基本体与草图", "Base & Sketch",
-            {"datum axis", "基准轴", "中心轴"}, {W::Modeling, W::ShapeStudio}));
+            {"datum axis", "基准轴", "中心轴"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
         v.push_back(makeCmd("UG_DATUM_CSYS", "基准坐标系", "Datum CSYS", "创建右手正交 XC-YC-ZC 参数化基准坐标系", "",
             CadIconId::DatumCsys, false, "主页", "Home", "基本体与草图", "Base & Sketch",
-            {"datum csys", "基准坐标系", "wcs"}, {W::Modeling, W::ShapeStudio}));
+            {"datum csys", "基准坐标系", "wcs"}, {W::Modeling, W::ShapeStudio, W::PmiAnalysis}));
 
         v.push_back(makeCmd("UG_MODELING_EXTRUDED_FEATURE", "拉伸", "Extrude", "将草图截面沿方向拉伸（支持对称、拔模、薄壁及布尔求并/求差/求交）(X)", "X",
             CadIconId::Extrude, true, "主页", "Home", "设计特征", "Design Features",
@@ -2582,19 +2597,19 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         // --- 5. Synchronous Modeling (ADM: UG_ADM_*) ---
         v.push_back(makeCmd("UG_ADM_MOVE_FACE", "移动面", "Move Face", "同步建模：无需历史树直接平移/旋转选定面并自动延伸邻接拓扑", "",
             CadIconId::SyncMoveFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {"move face", "adm", "同步建模", "移动面"}, {W::Modeling}));
+            {"move face", "adm", "同步建模", "移动面"}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_PULL_FACE", "拉出面", "Pull Face", "同步建模：沿面法向直接偏置推拉平面或曲面（支持外部 STEP 模型！）", "",
             CadIconId::SyncPullFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {"pull face", "offset region", "拉出面", "偏置区域"}, {W::Modeling}));
+            {"pull face", "offset region", "拉出面", "偏置区域"}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_DELETE_FACE", "删除面", "Delete Face", "同步建模：移除圆角、孔或凹槽面并自动愈合延伸相邻面 (Defeaturing)", "",
             CadIconId::SyncDeleteFace, true, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {"delete face", "heal", "删除面", "去特征"}, {W::Modeling}));
+            {"delete face", "heal", "删除面", "去特征"}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RESIZE_BLEND", "调整圆角大小", "Resize Blend", "同步建模：直接修改已有圆角面（含无历史导入 STEP 圆角）的半径", "",
             CadIconId::SyncResizeBlend, true, "同步建模", "Synchronous", "细节重设", "Resize",
-            {"resize blend", "调整圆角", "改圆角半径"}, {W::Modeling}));
+            {"resize blend", "调整圆角", "改圆角半径"}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RESIZE_FACE", "调整面大小", "Resize Face", "同步建模：直接修改圆柱孔或轴外圆面的直径尺寸", "",
             CadIconId::SyncResizeFace, true, "同步建模", "Synchronous", "细节重设", "Resize",
-            {"resize face", "diameter", "调整面大小", "改孔径"}, {W::Modeling}));
+            {"resize face", "diameter", "调整面大小", "改孔径"}, synchronousWbs));
 
         // --- 6. 3D Curves & Shape Studio Surfaces (UG_CURVE_* / UG_SURF_*) ---
         v.push_back(makeCmd("UG_CURVE_HELIX", "螺旋线", "Helix", "按螺距、圈数、直径与锥度生成精确三维螺旋曲线", "",
@@ -2635,7 +2650,7 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         // --- 7. Sheet Metal (UG_SMD_*) ---
         v.push_back(makeCmd("UG_SMD_TAB", "突出块", "Tab", "由闭合轮廓按板厚 t 创建钣金基础平板特征", "",
             CadIconId::SmdTab, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
-            {"tab", "base", "突出块", "钣金基体"}, {W::SheetMetal, W::Modeling}));
+            {"tab", "base", "突出块", "钣金基体"}, {W::SheetMetal}));
         v.push_back(makeCmd("UG_SMD_FLANGE", "弯边", "Flange", "选择基板或一级、二级立壁的直边创建多级 C 形槽或 U 形回边", "",
             CadIconId::SmdFlange, true, "钣金", "Sheet Metal", "基体与折弯", "Base & Bend",
             {"flange", "bend", "弯边", "折弯"}, {W::SheetMetal}));
@@ -2661,59 +2676,59 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         // --- 8. Assemblies & GB/ISO Standard Reuse Library (UG_ASSY_* / UG_REUSE_*) ---
         v.push_back(makeCmd("UG_ASSY_ADD_COMPONENT", "添加组件", "Add Component", "将当前部件或外部 .rgcad/.ugnx/.step 零件实例化装入装配体", "",
             CadIconId::AssyAddComp, true, "装配", "Assemblies", "组件", "Components",
-            {"add component", "添加组件", "装入零件"}, {W::Assemblies}));
+            {"add component", "添加组件", "装入零件"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MOVE_COMPONENT", "移动组件", "Move Component", "调整选定装配组件的六自由度空间位姿", "",
             CadIconId::AssyMoveComp, true, "装配", "Assemblies", "组件", "Components",
-            {"move component", "移动组件"}, {W::Assemblies}));
+            {"move component", "移动组件"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MATE_TOUCH", "接触对齐", "Touch / Align", "添加两平面贴合接触或共面法向对齐装配约束", "",
             CadIconId::AssyMateTouch, true, "装配", "Assemblies", "装配约束", "Assembly Constraints",
-            {"touch", "align", "mate", "接触对齐", "贴合"}, {W::Assemblies}));
+            {"touch", "align", "mate", "接触对齐", "贴合"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MATE_CONCENTRIC", "同心约束", "Concentric", "使两个圆柱孔/轴或圆边同轴共心配合", "",
             CadIconId::AssyMateConcentric, true, "装配", "Assemblies", "装配约束", "Assembly Constraints",
-            {"concentric", "coaxial", "同心", "同轴"}, {W::Assemblies}));
+            {"concentric", "coaxial", "同心", "同轴"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MATE_DISTANCE", "距离约束", "Distance Mate", "控制两个组件基准面或平面之间的精确偏置间距", "",
             CadIconId::AssyMateDistance, false, "装配", "Assemblies", "装配约束", "Assembly Constraints",
-            {"distance mate", "距离约束", "间隙配合"}, {W::Assemblies}));
+            {"distance mate", "距离约束", "间隙配合"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_EXPLODE_TOGGLE", "爆炸图切换", "Exploded View", "自动计算轴向/径向拆装矢量并切换三维爆炸视图显示", "",
             CadIconId::AssyExplode, true, "装配", "Assemblies", "爆炸与检验", "Explode & Check",
-            {"explode", "爆炸图", "分解视图"}, {W::Assemblies}));
+            {"explode", "爆炸图", "分解视图"}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_INTERFERENCE", "间隙与干涉检查", "Clearance & Interference", "对所有可见组件执行精确布尔求交干涉检查并用亮红色高亮干涉体积", "",
             CadIconId::AssyInterference, true, "装配", "Assemblies", "爆炸与检验", "Explode & Check",
-            {"interference", "clearance", "clash", "干涉检查", "碰撞检查"}, {W::Assemblies, W::PmiAnalysis}));
+            {"interference", "clearance", "clash", "干涉检查", "碰撞检查"}, assemblyWbs));
 
         v.push_back(makeCmd("UG_REUSE_HEX_BOLT", "外六角螺栓 GB5783", "Hex Bolt GB/T 5783", "重用库：参数化生成国标 GB/T 5783 外六角全螺纹螺栓 (M4~M24)", "",
             CadIconId::ReuseBolt, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
-            {"bolt", "gb5783", "六角螺栓", "标准件", "紧固件"}, {W::Assemblies, W::Modeling}));
+            {"bolt", "gb5783", "六角螺栓", "标准件", "紧固件"}, assemblyWbs));
         v.push_back(makeCmd("UG_REUSE_SOCKET_SCREW", "内六角螺钉 GB70", "Socket Cap Screw GB/T 70.1", "重用库：参数化生成国标 GB/T 70.1 圆柱头内六角螺钉 (M3~M20)", "",
             CadIconId::ReuseBolt, false, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
-            {"socket screw", "gb70", "内六角螺钉", "标准件"}, {W::Assemblies, W::Modeling}));
+            {"socket screw", "gb70", "内六角螺钉", "标准件"}, assemblyWbs));
         v.push_back(makeCmd("UG_REUSE_HEX_NUT", "六角螺母 GB6170", "Hex Nut GB/T 6170", "重用库：参数化生成国标 GB/T 6170 I型六角螺母 (M4~M24)", "",
             CadIconId::ReuseNut, false, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
-            {"nut", "gb6170", "六角螺母", "螺母"}, {W::Assemblies, W::Modeling}));
+            {"nut", "gb6170", "六角螺母", "螺母"}, assemblyWbs));
         v.push_back(makeCmd("UG_REUSE_BEARING", "深沟球轴承 GB276", "Deep Groove Bearing GB/T 276", "重用库：参数化生成内外圈滚道+球组深沟球轴承 (6000~6308)", "",
             CadIconId::ReuseBearing, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
-            {"bearing", "gb276", "轴承", "深沟球轴承"}, {W::Assemblies, W::Modeling}));
+            {"bearing", "gb276", "轴承", "深沟球轴承"}, assemblyWbs));
         v.push_back(makeCmd("UG_REUSE_SPUR_GEAR", "渐开线直齿轮", "Involute Spur Gear", "重用库：按模数 m、齿数 z、压力角 α=20° 精确生成渐开线齿廓直齿圆柱齿轮", "",
             CadIconId::ReuseGear, true, "装配", "Assemblies", "国标标准件重用库", "GB/ISO Reuse Library",
-            {"gear", "involute", "spur gear", "齿轮", "渐开线齿轮"}, {W::Assemblies, W::Modeling}));
+            {"gear", "involute", "spur gear", "齿轮", "渐开线齿轮"}, assemblyWbs));
 
         // --- 9. Tools, Engineering Analysis & 3D PMI (UG_TOOLS_* / UG_ANALYZE_* / UG_PMI_*) ---
         v.push_back(makeCmd("UG_TOOLS_EXPRESSIONS", "表达式", "Expressions", "打开参数化公式编辑器（支持变量依赖拓扑重算、单位换算与条件函数）(Ctrl+E)", "Ctrl+E",
             CadIconId::Expressions, true, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
-            {"expressions", "formula", "表达式", "参数", "公式"}, all3D));
+            {"expressions", "formula", "表达式", "参数", "公式"}, modelAndSketchWbs));
         v.push_back(makeCmd("UG_TOOLS_MATERIAL", "指派材料", "Assign Material", "从内置金属/工程塑料材料库指派密度、弹性模量与屈服强度并计算质量属性", "",
             CadIconId::MaterialAssign, true, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"material", "density", "mass", "指派材料", "材质", "密度"}, all3D));
         v.push_back(makeCmd("UG_TOOLS_LAYERS", "图层设置", "Layer Settings", "管理 1~256 图层可见性、可选性与分类分配 (Ctrl+L)", "Ctrl+L",
             CadIconId::Layers, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
-            {"layer", "图层", "图层设置", "隐藏"}, all3D));
+            {"layer", "图层", "图层设置", "隐藏"}, modelAndSketchWbs));
         v.push_back(makeCmd("UG_TOOLS_JOURNAL_RECORD", "录制/回放日志", "Journal Macro", "导出或回放 JSON 自动化建模事务脚本 (Journal)", "Alt+F8",
             CadIconId::JournalMacro, false, "工具与分析", "Tools & Analysis", "工程参数", "Parameters",
             {"journal", "macro", "script", "日志", "宏"}, all3D));
 
         v.push_back(makeCmd("UG_ANALYZE_MEASURE", "测量", "Measure", "精确测量点/边/面/体最小距离、法向夹角、直径、面积、体积与重心坐标 (M)", "M",
             CadIconId::Measure, true, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
-            {"measure", "distance", "mass", "测量", "距离", "体积", "重量"}, all3D));
+            {"measure", "distance", "mass", "测量", "距离", "体积", "重量"}, modelAndSketchWbs));
         v.push_back(makeCmd("UG_ANALYZE_MASS_PROPS", "质量属性", "Mass Properties", "计算当前实体的精确体积、表面积、质量、重心 (COG) 与惯性张量", "",
             CadIconId::MaterialAssign, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
             {"mass", "volume", "inertia", "cog", "质量属性", "重心", "转动惯量"}, all3D));
@@ -2735,30 +2750,30 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
 
         v.push_back(makeCmd("UG_PMI_LINEAR_DIM", "PMI 三维尺寸", "PMI Linear Dimension", "在三维模型空间直接创建带引线的 MBD 三维产品制造尺寸标注", "",
             CadIconId::PmiDimension, true, "三维标注 PMI", "3D PMI", "MBD 标注", "MBD Annotations",
-            {"pmi", "mbd", "3d dimension", "三维尺寸", "三维标注"}, {W::PmiAnalysis, W::Modeling}));
+            {"pmi", "mbd", "3d dimension", "三维尺寸", "三维标注"}, {W::PmiAnalysis, W::Modeling, W::Assemblies}));
         v.push_back(makeCmd("UG_PMI_GDT_FCF", "PMI 形位公差", "PMI GD&T Frame", "在三维实体上附加 ISO/GB 14类几何特征公差控制框 (FCF) 与基准符号", "",
             CadIconId::PmiGdt, true, "三维标注 PMI", "3D PMI", "MBD 标注", "MBD Annotations",
-            {"pmi", "gdt", "fcf", "形位公差", "几何公差", "位置度", "平面度"}, {W::PmiAnalysis, W::Modeling}));
+            {"pmi", "gdt", "fcf", "形位公差", "几何公差", "位置度", "平面度"}, {W::PmiAnalysis, W::Modeling, W::Assemblies}));
 
         // --- 10. View & Section Controls (UG_VIEW_*) ---
         v.push_back(makeCmd("UG_VIEW_FIT", "适合窗口", "Fit View", "自动缩放并居中相机以完整显示全部三维几何体或图纸 (Ctrl+F)", "Ctrl+F",
             CadIconId::ViewFit, true, "视图", "View", "视图导航", "Navigation",
-            {"fit", "zoom", "适合窗口", "全屏居中"}, allWbs));
+            {"fit", "zoom", "适合窗口", "全屏居中"}, viewWbs));
         v.push_back(makeCmd("UG_VIEW_SNAP_ORTHO", "捕捉正交视图", "Snap Orthographic", "将当前相机姿态自动对齐至最近的标准正交平面视图 (F8)", "F8",
             CadIconId::ViewFit, false, "视图", "View", "视图导航", "Navigation",
-            {"f8", "ortho", "正交", "摆正视图"}, all3D));
+            {"f8", "ortho", "正交", "摆正视图"}, viewWbs));
         v.push_back(makeCmd("UG_VIEW_SECTION_TOGGLE", "动态截面", "Dynamic Section", "开启或关闭 GLSL 实时剖切平面裁剪透视腔体内部结构 (Ctrl+H)", "Ctrl+H",
             CadIconId::ViewSection, true, "视图", "View", "显示样式", "Display Style",
-            {"section", "clip", "动态截面", "剖切"}, all3D));
+            {"section", "clip", "动态截面", "剖切"}, viewWbs));
         v.push_back(makeCmd("UG_VIEW_SHADED_EDGES", "带边着色", "Shaded with Edges", "切换为标准工作室金属光照带锐边着色显示模式", "",
             CadIconId::ViewShadedEdges, false, "视图", "View", "显示样式", "Display Style",
-            {"shaded", "edges", "带边着色"}, all3D));
+            {"shaded", "edges", "带边着色"}, viewWbs));
         v.push_back(makeCmd("UG_VIEW_WIREFRAME", "静态线框", "Static Wireframe", "切换为纯 B-Rep 拓扑边界线框透视显示模式", "",
             CadIconId::ViewWireframe, false, "视图", "View", "显示样式", "Display Style",
-            {"wireframe", "线框", "静态线框"}, all3D));
+            {"wireframe", "线框", "静态线框"}, viewWbs));
         v.push_back(makeCmd("UG_VIEW_XRAY", "半透明透视", "Translucent X-Ray", "切换为半透明透视 X-Ray 模式以观察内部孔道与装配配合", "",
             CadIconId::ViewShadedEdges, false, "视图", "View", "显示样式", "Display Style",
-            {"xray", "translucent", "半透明", "透视"}, all3D));
+            {"xray", "translucent", "半透明", "透视"}, viewWbs));
 
         // --- 11. 2D Engineering Drafting (UG_DRAFT_*) ---
         v.push_back(makeCmd("UG_DRAFT_NEW_SHEET", "新建图纸页", "New Sheet", "创建符合 GB/T 14689 标准图框与标题栏的 A4~A0 图纸页", "",
@@ -2800,43 +2815,43 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
 
         v.push_back(makeCmd("UG_ADM_REPLACE_FACE", "替换面", "Replace Face", "用参考平面或自由曲面替换选定面", "",
             CadIconId::SyncReplaceFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_MAKE_COPLANAR", "设为共面", "Make Coplanar", "移动面至固定目标平面", "",
             CadIconId::SyncCoplanar, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_MAKE_COAXIAL", "设为同轴", "Make Coaxial", "对齐孔或轴的中心线", "",
             CadIconId::SyncCoaxial, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RELATION_OTHER", "平行/垂直/相切/对称", "Geometric Face Relations", "在两个面之间建立几何关系", "",
             CadIconId::SyncRelation, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_LINEAR_DIM", "同步线性尺寸", "Synchronous Linear Dimension", "测量固定面与移动面的距离并驱动移动面", "",
             CadIconId::SyncLinearDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_ANGULAR_DIM", "同步角度尺寸", "Synchronous Angular Dimension", "通过目标夹角驱动移动面", "",
             CadIconId::SyncAngularDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RADIAL_DIM", "同步径向/直径尺寸", "Synchronous Radial Dimension", "通过目标半径或直径驱动圆柱面", "",
             CadIconId::SyncRadialDim, false, "同步建模", "Synchronous", "驱动尺寸", "Driving Dimensions",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_COPY_PASTE_FACE", "复制粘贴面", "Copy & Paste Face", "平移或旋转复制孔、凹槽或凸台", "",
             CadIconId::SyncCopyPasteFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_MIRROR_FACE", "镜像面", "Mirror Face", "跨平面镜像选定特征面", "",
             CadIconId::SyncMirrorFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_PATTERN_FACE", "阵列面", "Pattern Face", "线性或圆周阵列选定特征面", "",
             CadIconId::SyncPatternFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RESIZE_CHAMFER", "调整倒斜角大小", "Resize Chamfer", "输入新的倒斜角距离", "",
             CadIconId::SyncResizeChamfer, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_RADIATE_FACE", "辐射面", "Radiate Face", "相对指定轴径向移动选定面", "",
             CadIconId::SyncRadiateFace, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_ADM_OPTIMIZE_FACE", "优化与简化面", "Optimize Face", "合并冗余拓扑并简化实体", "",
             CadIconId::SyncOptimizeBody, false, "同步建模", "Synchronous", "直接编辑", "Direct Edit",
-            {}, {W::Modeling}));
+            {}, synchronousWbs));
         v.push_back(makeCmd("UG_CURVE_LINE_ARC", "空间直线与圆弧", "3D Line / Arc / Circle / Point Set", "指定空间点构造直线、圆弧、圆或等弧长点集", "",
             CadIconId::CurveLineArc, false, "曲线与曲面", "Curves & Surfaces", "三维曲线", "3D Curves",
             {}, {W::Modeling, W::ShapeStudio}));
@@ -2903,40 +2918,40 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
 
         v.push_back(makeCmd("UG_ASSY_MAKE_WORK_PART", "设为工作部件 / 返回总成", "Make Work Part / Return", "原位编辑所选零件，再次执行返回总成", "",
             CadIconId::AssyWorkPart, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies, W::Modeling}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_RETURN_PARENT", "返回总成装配", "Return to Assembly", "结束原位编辑并更新关联几何链接", "",
             CadIconId::AppAssembly, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies, W::Modeling}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_NEW_SUBASSEMBLY", "新建子装配", "Create Sub-Assembly", "在装配层级中新建组件分组", "",
             CadIconId::AssySubAssembly, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_PATTERN_COMPONENT", "组件阵列", "Pattern Component", "沿直线、圆周或宿主孔位复制组件", "",
             CadIconId::PatternLinear, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MIRROR_COMPONENT", "镜像装配组件", "Mirror Component", "关于指定平面镜像组件实例", "",
             CadIconId::MirrorBody, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_REPLACE_COMPONENT", "替换组件", "Replace Component", "替换实例的零件并保留现有装配配合", "",
             CadIconId::AssyAddComp, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_WAVE_LINKER", "关联几何链接器", "Inter-part Geometry Linker", "关联源组件几何到目标零件", "",
             CadIconId::CurveComposite, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_CUT", "装配切除", "Assembly Cut", "用同一孔或型腔切除所选组件", "",
             CadIconId::BoolSubtract, false, "装配", "Assemblies", "组件设计", "Component Design",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_EDIT_EXPLOSION", "手动编辑爆炸步", "Edit Explosion Step", "设置组件的 X、Y、Z 爆炸位移", "",
             CadIconId::AssyExplode, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_SHOW_DOF", "显示自由度", "Show Degrees of Freedom", "分析剩余平移和转动自由度", "",
             CadIconId::AssyMoveComp, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_ARRANGEMENTS", "装配布置方案", "Arrangements", "保存或恢复具有名称的装配位置与状态", "",
             CadIconId::Layers, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_ASSY_MOTION_PREVIEW", "机构运动与齿轮啮合预览", "Kinematic Motion / Gear Coupler", "按角度步进驱动组件并实时检查干涉", "",
             CadIconId::ReuseGear, false, "装配", "Assemblies", "装配状态与运动", "State & Motion",
-            {}, {W::Assemblies}));
+            {}, assemblyWbs));
         v.push_back(makeCmd("UG_DRAFT_HALF_SECTION", "半剖视图", "Half Section View", "放置半剖投影视图", "",
             CadIconId::DraftSectionView, false, "制图", "Drafting", "图纸与视图", "Sheet & Views",
             {}, {W::Drafting}));
@@ -2982,6 +2997,30 @@ const std::vector<CommandDef>& CommandRegistry::allCommands() {
         v.push_back(makeCmd("UG_ANALYZE_MIN_RADIUS", "最小曲率半径检测", "Minimum Radius CNC Check", "测量最小凹面半径及最大安全刀具直径", "",
             CadIconId::AnalyzeCurvature, false, "工具与分析", "Tools & Analysis", "检验与云图", "Inspect & Cloud",
             {}, all3D));
+
+        // Sketch is a modal task. Its Finish command returns to the application.
+        auto application = [&](W target, const char* id, const char* zh, const char* en, const char* tip,
+                               const char* shortcut, CadIconId icon, const char* groupZh, const char* groupEn) {
+            auto cmd = makeCmd(id, zh, en, tip, shortcut, icon, true, "应用模块", "Application",
+                               groupZh, groupEn, {"应用模块", "application"}, applicationWbs);
+            cmd.applicationTarget = target;
+            v.push_back(std::move(cmd));
+        };
+        application(W::Modeling, "UG_APP_MODELING", "建模", "Modeling",
+                    "切换到三维参数化实体与特征建模环境 (Ctrl+Alt+M)", "Ctrl+Alt+M", CadIconId::AppModeling, "设计", "Design");
+        application(W::Assemblies, "UG_APP_ASSEMBLIES", "装配", "Assemblies",
+                    "切换到装配总成结构、配合约束与爆炸图环境", "", CadIconId::AppAssembly, "设计", "Design");
+        application(W::SheetMetal, "UG_APP_SBSM", "钣金", "Sheet Metal",
+                    "切换到钣金折弯特征与激光展开环境 (Ctrl+Alt+N)", "Ctrl+Alt+N", CadIconId::AppSheetMetal, "设计", "Design");
+        application(W::ShapeStudio, "UG_APP_STUDIO", "外观造型", "Shape Studio",
+                    "切换到自由曲线曲面造型与连续性分析环境", "", CadIconId::AppSurface, "设计", "Design");
+        application(W::Drafting, "UG_APP_DRAFTING", "制图", "Drafting",
+                    "切换到国标二维工程图投影、标注与明细表环境 (Ctrl+Shift+D)", "Ctrl+Shift+D", CadIconId::AppDrafting,
+                    "制图与标注", "Drafting & PMI");
+        application(W::PmiAnalysis, "UG_APP_PMI", "三维标注", "3D PMI",
+                    "切换到三维产品制造信息标注与工程检验环境", "", CadIconId::AppPmi, "制图与标注", "Drafting & PMI");
+        application(W::Gateway, "UG_APP_GATEWAY", "基本环境", "Gateway",
+                    "返回开始门户与最近打开工程页", "", CadIconId::AppGateway, "门户", "Gateway");
 
         auto classic = [&](const char* id, const char* zh, const char* en, const char* shortcut, CadIconId icon) {
             auto cmd = makeCmd(id, zh, en, zh, shortcut, icon, false, "", "", "", "", {}, allWbs);

@@ -20,6 +20,7 @@
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QThreadPool>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -119,6 +120,7 @@ private:
     void showEvent(QShowEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void setupDocumentTabBar();
+    void updateWindowTitleForContext();
     void refreshDocTabDecorations();
     QString documentPath(int index) const;
     void renameDocumentTab(int index);
@@ -131,6 +133,7 @@ private:
     void applyShellTheme();
     void toggleBodyVisibility(SafeTag tag);
     void setStatusPrompt(const QString& text);
+    void acceptCollectorPick(const TopoRef& ref, bool multi = false);
     void updateSketchConstraintPanel(const std::vector<std::pair<int, bool>>& picked);
     int appendTab(WorkspaceDocumentTab tab);
     int appendDrawingSheet(DrawingSheet sheet);
@@ -184,6 +187,7 @@ private:
     Result<BrepBody> evaluateModelingPanel(FeatureKind kind, FeatureRecord* outRecord,
                                            std::optional<FeatureRecord>* inputFeature = nullptr);
     bool applySketchPanel(const QString& command);
+    void endSketchPlacement();
     void updateMeasurePanelAndOverlay();
     void openLayerManagerDialog();
     void openJournalMacroDialog();
@@ -220,7 +224,7 @@ private:
 
     // UI Chrome
     QAction* trackpadModeAction_ = nullptr;
-    QWidget* topChromeWidget_ = nullptr;
+    std::map<AppWorkbench, QAction*> applicationActions_;
     RibbonBar* ribbonTabs_ = nullptr;
     QLineEdit* commandFinderEdit_ = nullptr;
     QList<QToolButton*> secondaryQuickButtons_;
